@@ -213,6 +213,12 @@ final class VideoSRViewModel: ObservableObject {
                 detail = "\(self.srcW)×\(self.srcH) · \(String(format: "%.1f 秒", dur))"
             }
             self.inputDetail = detail
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            if let result = try? await gen.image(at: CMTime(seconds: 0.05, preferredTimescale: 600)) {
+                let poster = UIImage(cgImage: result.image)
+                await MainActor.run { self.origImage = poster }
+            }
         }
         appendLog("已添加素材：\(url.lastPathComponent)")
     }
@@ -539,6 +545,20 @@ struct ContentView: View {
     @State private var modelURLText = ""
     @State private var modelToDelete: SRModelSpec?
     @State private var photoItem: PhotosPickerItem?
+    @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
+    private var preferredScheme: ColorScheme? {
+        appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil)
+    }
+    private var testInitDivider: CGFloat {
+        let a = ProcessInfo.processInfo.arguments
+        if let i = a.firstIndex(of: "-initDivider"), i + 1 < a.count, let v = Double(a[i + 1]) { return CGFloat(v) }
+        return 0.5
+    }
+    private var testInitZoom: CGFloat {
+        let a = ProcessInfo.processInfo.arguments
+        if let i = a.firstIndex(of: "-initZoom"), i + 1 < a.count, let v = Double(a[i + 1]) { return CGFloat(v) }
+        return 1.0
+    }
     @State private var autoTested = false
     @Namespace private var resNS
     @Namespace private var durNS
@@ -551,7 +571,7 @@ struct ContentView: View {
         NavigationStack {
             ScrollViewReader { scrollProxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 13) {
                     headerSection
                     sourceSection
                     resolutionSection
@@ -593,6 +613,7 @@ struct ContentView: View {
                 }
             }
         }
+        .preferredColorScheme(preferredScheme)
         .animation(VSRAnim.morph, value: vm.selectedRes)
         .animation(VSRAnim.morph, value: vm.selectedModel)
         .animation(VSRAnim.morph, value: vm.durationIndex)
@@ -642,10 +663,34 @@ struct ContentView: View {
 
     // MARK: 子视图
 
+    private var appearanceButton: some View {
+        Button {
+            withAnimation(VSRAnim.snappy) { appearanceMode = (appearanceMode + 1) % 3 }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: appearanceMode == 1 ? "sun.max.fill" : (appearanceMode == 2 ? "moon.fill" : "circle.lefthalf.filled"))
+                    .font(.caption)
+                Text(appearanceMode == 1 ? "浅色" : (appearanceMode == 2 ? "深色" : "外观"))
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundColor(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(AppearanceGlassButtonStyle())
+        .accessibilityLabel("切换外观深浅色模式")
+    }
+
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("VideoSR")
-                .font(.system(size: 34, weight: .bold, design: .rounded))
+            HStack(alignment: .center) {
+                Text("VideoSR")
+                    .font(.system(size: 27, weight: .bold, design: .rounded))
+                Spacer()
+                appearanceButton
+            }
             HStack(spacing: 8) {
                 Text("本地 AI 超分 · 不上传任何数据")
                     .font(.subheadline)
@@ -780,7 +825,7 @@ struct ContentView: View {
     ]
 
     private var modelSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("AI 模型", systemImage: "cpu")
                     .font(.headline)
@@ -790,7 +835,7 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
             }
 
-            VStack(spacing: 10) {
+            VStack(spacing: 6) {
                 ForEach(vm.allModels) { spec in
                     modelRow(spec)
                 }
@@ -874,7 +919,7 @@ struct ContentView: View {
                 .transition(.opacity)
             }
 
-            Text("支持 .mlmodelc / .mlpackage / .zip。也可在「文件」App 中把模型放进 VideoSR › CustomModels 文件夹后自动识别；模型保存在本机，不会打进安装包。")
+            Text("支持 zip / .mlmodelc / .mlpackage，保存在本机")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -906,8 +951,7 @@ struct ContentView: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.09)))
                                 .foregroundColor(.primary)
                         }
-                        Text(spec.detail).font(.caption).foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(spec.detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
                 }
@@ -929,7 +973,7 @@ struct ContentView: View {
                 .disabled(vm.isRunning)
             }
         }
-        .padding(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: isCustom ? 6 : 14))
+        .padding(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: isCustom ? 4 : 12))
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(ModelCardGlassModifier(isSelected: selected))
         .disabled(vm.isRunning && !isCustom)
@@ -1031,7 +1075,7 @@ struct ContentView: View {
     }
 
     private var statusSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Circle()
                     .fill(vm.isRunning ? Color.primary : (vm.percent >= 100 ? Color.primary : Color.secondary.opacity(0.4)))
@@ -1057,16 +1101,28 @@ struct ContentView: View {
                 Text(vm.outSizeLine).font(.caption2).foregroundColor(.secondary)
             }
 
-            HStack(spacing: 8) {
-                previewTab(title: "整帧对比", icon: "rectangle.split.2x1", index: 0)
-                previewTab(title: "1:1 细节", icon: "magnifyingglass", index: 1)
-                Spacer()
+            HStack(spacing: 6) {
+                previewTab(title: "滑块对比", icon: "slider.horizontal.below.rectangle", index: 0)
+                previewTab(title: "1:1 滑块", icon: "magnifyingglass", index: 1)
+                previewTab(title: "双图并排", icon: "rectangle.split.2x1", index: 2)
+                Spacer(minLength: 0)
             }
             .padding(.top, 2)
 
-            HStack(spacing: 10) {
-                previewBox(vm.previewMode == 0 ? "原图" : "原图放大", vm.previewMode == 0 ? vm.origImage : vm.cropOrigImage)
-                previewBox(vm.previewMode == 0 ? "超分后" : "AI 细节", vm.previewMode == 0 ? vm.srImage : vm.cropSrImage)
+            if vm.previewMode == 0 {
+                BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分",
+                                       height: 205, initialDivider: testInitDivider, initialZoom: testInitZoom)
+                    .transition(.opacity)
+            } else if vm.previewMode == 1 {
+                BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 细节 1:1",
+                                       height: 195, initialDivider: testInitDivider, initialZoom: testInitZoom)
+                    .transition(.opacity)
+            } else {
+                HStack(spacing: 10) {
+                    previewBox("原图", vm.origImage)
+                    previewBox("超分后", vm.srImage)
+                }
+                .transition(.opacity)
             }
 
             if let out = vm.outputURL {
@@ -1099,9 +1155,9 @@ struct ContentView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(16)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vsrGlassCard(cornerRadius: 28)
+        .vsrGlassCard(cornerRadius: 24)
     }
 
     private func previewTab(title: String, icon: String, index: Int) -> some View {
@@ -1112,7 +1168,7 @@ struct ContentView: View {
             Label(title, systemImage: icon)
                 .font(.footnote.weight(selected ? .semibold : .medium))
                 .foregroundColor(selected ? .primary : .secondary)
-                .padding(.horizontal, 12).padding(.vertical, 7)
+                .padding(.horizontal, 10).padding(.vertical, 7)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1256,6 +1312,16 @@ private struct SelectedOnlyThumb<M: ViewModifier>: ViewModifier {
             content.modifier(modifier)
         } else {
             content
+        }
+    }
+}
+
+private struct AppearanceGlassButtonStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content.background(Capsule().fill(Color.primary.opacity(0.08)))
         }
     }
 }

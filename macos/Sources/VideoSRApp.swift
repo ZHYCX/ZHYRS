@@ -891,6 +891,13 @@ private struct ImportGlassBtnStyle: ViewModifier {
 
 struct ContentView: View {
     @Namespace private var resNS
+    @AppStorage("mac_appearance_mode") private var appearanceMode: Int = 0
+    private var preferredScheme: ColorScheme? { appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil) }
+    private func testArgVal(_ key: String, _ def: CGFloat) -> CGFloat {
+        let a = ProcessInfo.processInfo.arguments
+        if let i = a.firstIndex(of: key), i + 1 < a.count, let v = Double(a[i + 1]) { return CGFloat(v) }
+        return def
+    }
     @StateObject private var vm = VideoSRViewModel()
 
     private var cardBg: Color { Color(NSColor.textBackgroundColor) }
@@ -898,11 +905,21 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                // 标题
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("VideoSR").font(.system(size: 28, weight: .bold))
-                    Text("本地 AI 视频超分 · 不联网不上传 · 完成后自动复制到桌面")
-                        .font(.subheadline).foregroundColor(.secondary)
+                // 标题（紧凑 + 外观切换）
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("VideoSR").font(.system(size: 26, weight: .bold))
+                        Text("本地 AI 视频超分 · 完成后自动复制到桌面").font(.subheadline).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { appearanceMode = (appearanceMode + 1) % 3 }
+                    } label: {
+                        Label(appearanceMode == 1 ? "浅色" : (appearanceMode == 2 ? "深色" : "跟随系统"),
+                              systemImage: appearanceMode == 1 ? "sun.max.fill" : (appearanceMode == 2 ? "moon.fill" : "circle.lefthalf.filled"))
+                            .font(.caption.weight(.medium))
+                    }
+                    .modifier(ImportGlassBtnStyle())
                 }
 
                 // 1. 视频
@@ -1014,7 +1031,7 @@ struct ContentView: View {
                 }
 
                 // 4. 进度与画面
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Spacer()
@@ -1034,14 +1051,18 @@ struct ContentView: View {
                             .font(.caption).foregroundColor(vm.bannerIsError ? .red : .primary)
                     }
 
-                    HStack {
-                        Button { vm.previewMode = 0 } label: {
-                            Text("整帧对比").font(.system(size: 13, weight: vm.previewMode == 0 ? .bold : .regular))
+                    HStack(spacing: 12) {
+                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 0 } } label: {
+                            Text("滑块对比").font(.system(size: 12, weight: vm.previewMode == 0 ? .semibold : .regular))
                                 .foregroundColor(vm.previewMode == 0 ? .primary : .secondary)
                         }.buttonStyle(.plain)
-                        Button { vm.previewMode = 1 } label: {
-                            Text("1:1 细节").font(.system(size: 13, weight: vm.previewMode == 1 ? .bold : .regular))
+                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 1 } } label: {
+                            Text("1:1 滑块").font(.system(size: 12, weight: vm.previewMode == 1 ? .semibold : .regular))
                                 .foregroundColor(vm.previewMode == 1 ? .primary : .secondary)
+                        }.buttonStyle(.plain)
+                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 2 } } label: {
+                            Text("双图并排").font(.system(size: 12, weight: vm.previewMode == 2 ? .semibold : .regular))
+                                .foregroundColor(vm.previewMode == 2 ? .primary : .secondary)
                         }.buttonStyle(.plain)
                         Spacer()
                         if vm.desktopOutputURL != nil {
@@ -1050,12 +1071,20 @@ struct ContentView: View {
                         }
                     }
 
-                    HStack(spacing: 14) {
-                        PreviewImageCard(title: vm.previewMode == 0 ? "原图" : "原图放大细节", image: vm.previewMode == 0 ? vm.origImage : vm.cropOrigImage, nearest: vm.previewMode == 1)
-                        PreviewImageCard(title: vm.previewMode == 0 ? "超分后（实时）" : "AI 重建细节", image: vm.previewMode == 0 ? vm.srImage : vm.cropSrImage, isActive: vm.isRunning)
+                    if vm.previewMode == 0 {
+                        BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分",
+                                               height: 250, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
+                    } else if vm.previewMode == 1 {
+                        BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 细节 1:1",
+                                               height: 230, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
+                    } else {
+                        HStack(spacing: 12) {
+                            PreviewImageCard(title: "原图", image: vm.origImage, nearest: false)
+                            PreviewImageCard(title: "超分后（实时）", image: vm.srImage, isActive: vm.isRunning)
+                        }
                     }
                 }
-                .padding(16)
+                .padding(12)
                 .macGlassCard(cornerRadius: 18)
 
                 // 可折叠日志
@@ -1096,7 +1125,8 @@ struct ContentView: View {
             }
             .padding(24)
         }
-        .frame(minWidth: 880, minHeight: 780)
+        .preferredColorScheme(preferredScheme)
+        .frame(minWidth: 860, minHeight: 700)
         .background(MacGlassBackdrop())
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: vm.selectedRes)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: vm.selectedModel)

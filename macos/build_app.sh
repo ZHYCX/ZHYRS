@@ -13,11 +13,14 @@ rm -rf "$BUILD"
 mkdir -p "$MACOS" "$RES/engine/models"
 
 echo "==> 编译 SwiftUI 主程序"
+PLUGDIR="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
 swiftc -O -parse-as-library -swift-version 5 \
+  -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libSwiftUIMacros.dylib" \
+  -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libObservationMacros.dylib" \
   -target arm64-apple-macosx14.0 \
   -sdk "$(xcrun --show-sdk-path)" \
   -framework CoreML -framework Foundation \
-  "$ROOT/Sources/VideoSRApp.swift" \
+  "$ROOT/Sources/"*.swift \
   -o "$MACOS/VideoSR"
 
 echo "==> 写入 Info.plist"

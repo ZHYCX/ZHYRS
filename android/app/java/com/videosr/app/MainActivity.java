@@ -79,7 +79,9 @@ public class MainActivity extends Activity {
 
     private TextView tvGpuToggle;
     private TextView tvPickMain, tvPickSub, tvResHint, tvModelHint, tvStage, tvPct, tvStats, tvOutPath, tvLog;
-    private TextView tvModeFull, tvModeDetail, tvLogToggle, btnChangePick;
+    private TextView tvModeFull, tvModeDetail, tvModeSplit, tvLogToggle, btnChangePick;
+    private CompareView compareView;
+    private LinearLayout pvRow;
     private Button btnStart, btnStop, btnPlay, btnShare;
     private ProgressBar progressBar;
     private ImageView ivThumb, ivOrig, ivSr;
@@ -97,8 +99,9 @@ public class MainActivity extends Activity {
     // ---------------- 基础样式工具 ----------------
 
     private void initColors() {
+        int appMode = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
         int nightFlag = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        isNight = nightFlag == Configuration.UI_MODE_NIGHT_YES;
+        isNight = appMode == 1 ? false : (appMode == 2 ? true : (nightFlag == Configuration.UI_MODE_NIGHT_YES));
         if (isNight) {
             BG = Color.parseColor("#000000");
             CARD = Color.parseColor("#000000");
@@ -157,7 +160,7 @@ public class MainActivity extends Activity {
     private LinearLayout section(String title) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(0, dp(18), 0, dp(4));
+        wrap.setPadding(0, dp(13), 0, dp(4));
         TextView h = tv(title, 16, TEXT, true);
         h.setPadding(0, 0, 0, dp(10));
         wrap.addView(h);
@@ -208,12 +211,28 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(24), dp(20), dp(36));
+        root.setPadding(dp(18), dp(16), dp(18), dp(28));
         pageScroll.addView(root);
 
-        // 头部
-        root.addView(tv("VideoSR", 28, TEXT, true));
-        TextView sub = tv("本地 AI 视频超分 · 不上传任何数据 · 自动保存到相册", 13, SUB, false);
+        // 头部（紧凑）
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView titleTv = tv("VideoSR", 24, TEXT, true);
+        titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        titleRow.addView(titleTv);
+        int appMode = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
+        TextView appBtn = tv(appMode == 1 ? "浅色" : (appMode == 2 ? "深色" : "外观"), 11, TEXT, true);
+        appBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        appBtn.setBackground(bg(CHIP_BG, 16, BORDER));
+        appBtn.setOnClickListener(v -> {
+            int cur = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
+            getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("appearance", (cur + 1) % 3).apply();
+            recreate();
+        });
+        titleRow.addView(appBtn);
+        root.addView(titleRow);
+        TextView sub = tv("本地 AI 视频超分 · 不上传任何数据 · 自动保存到相册", 12, SUB, false);
         sub.setPadding(0, dp(4), 0, 0);
         root.addView(sub);
 
@@ -355,7 +374,7 @@ public class MainActivity extends Activity {
         LinearLayout progCard = section("");
         progCard.removeAllViews();
         progCard.setBackground(bg(CHIP_BG, 14, BORDER));
-        progCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        progCard.setPadding(dp(12), dp(12), dp(12), dp(12));
         LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(-1, -2);
         pcLp.setMargins(0, dp(20), 0, 0);
         progCard.setLayoutParams(pcLp);
@@ -395,18 +414,31 @@ public class MainActivity extends Activity {
         mLp.setMargins(0, dp(14), 0, dp(10));
         modeRow.setLayoutParams(mLp);
 
-        tvModeFull = tv("整帧对比", 13, TEXT, true);
-        tvModeFull.setPadding(0, dp(6), dp(22), dp(6));
+        tvModeFull = tv("滑块对比", 12, TEXT, true);
+        tvModeFull.setPadding(0, dp(4), dp(16), dp(4));
         tvModeFull.setOnClickListener(v -> switchPreviewMode(0));
         modeRow.addView(tvModeFull);
 
-        tvModeDetail = tv("1:1 细节", 13, SUB, false);
-        tvModeDetail.setPadding(0, dp(6), 0, dp(6));
+        tvModeDetail = tv("1:1 滑块", 12, SUB, false);
+        tvModeDetail.setPadding(0, dp(4), dp(16), dp(4));
         tvModeDetail.setOnClickListener(v -> switchPreviewMode(1));
         modeRow.addView(tvModeDetail);
+
+        tvModeSplit = tv("双图并排", 12, SUB, false);
+        tvModeSplit.setPadding(0, dp(4), 0, dp(4));
+        tvModeSplit.setOnClickListener(v -> switchPreviewMode(2));
+        modeRow.addView(tvModeSplit);
         progCard.addView(modeRow);
 
-        LinearLayout pvRow = new LinearLayout(this);
+        compareView = new CompareView(this);
+        LinearLayout.LayoutParams cvLp = new LinearLayout.LayoutParams(-1, dp(215));
+        cvLp.setMargins(0, dp(6), 0, dp(2));
+        compareView.setLayoutParams(cvLp);
+        compareView.setBackground(bg(Color.BLACK, 12));
+        compareView.setClipToOutline(true);
+        progCard.addView(compareView);
+
+        pvRow = new LinearLayout(this);
         pvRow.setOrientation(LinearLayout.HORIZONTAL);
         pvRow.addView(previewCol("原图", true));
         pvRow.addView(previewCol("超分后", false));
@@ -421,6 +453,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams obLp = new LinearLayout.LayoutParams(-1, dp(46));
         obLp.setMargins(0, dp(12), 0, 0);
         outBtns.setLayoutParams(obLp);
+        outBtns.setVisibility(View.GONE);
 
         btnPlay = makePrimaryBtn("播放");
         LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, -1, 1f);
@@ -559,21 +592,26 @@ public class MainActivity extends Activity {
 
     private void switchPreviewMode(int mode) {
         previewMode = mode;
-        boolean full = mode == 0;
-        tvModeFull.setTextColor(full ? TEXT : SUB);
-        tvModeDetail.setTextColor(!full ? TEXT : SUB);
-        tvModeFull.setTypeface(full ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tvModeDetail.setTypeface(!full ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        if (tvModeFull == null) return;
+        tvModeFull.setTextColor(mode == 0 ? TEXT : SUB);
+        tvModeDetail.setTextColor(mode == 1 ? TEXT : SUB);
+        if (tvModeSplit != null) tvModeSplit.setTextColor(mode == 2 ? TEXT : SUB);
+        tvModeFull.setTypeface(mode == 0 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tvModeDetail.setTypeface(mode == 1 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        if (tvModeSplit != null) tvModeSplit.setTypeface(mode == 2 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        if (compareView != null) compareView.setVisibility(mode == 2 ? View.GONE : View.VISIBLE);
+        if (pvRow != null) pvRow.setVisibility(mode == 2 ? View.VISIBLE : View.GONE);
         refreshPreview();
     }
 
     private void refreshPreview() {
-        if (previewMode == 0) {
+        if (compareView != null && previewMode != 2) {
+            if (previewMode == 0) compareView.setImages(thumbOrig, thumbSr);
+            else compareView.setImages(thumbCropO, thumbCropS);
+        }
+        if (pvRow != null && previewMode == 2) {
             if (thumbOrig != null) ivOrig.setImageBitmap(thumbOrig);
             if (thumbSr != null) ivSr.setImageBitmap(thumbSr);
-        } else {
-            if (thumbCropO != null) ivOrig.setImageBitmap(thumbCropO);
-            if (thumbCropS != null) ivSr.setImageBitmap(thumbCropS);
         }
     }
 
@@ -779,6 +817,8 @@ public class MainActivity extends Activity {
         tvOutPath.setText("");
         btnPlay.setVisibility(View.GONE);
         btnShare.setVisibility(View.GONE);
+        LinearLayout ob = (LinearLayout) btnPlay.getParent();
+        if (ob != null) ob.setVisibility(View.GONE);
         log("已选择视频：" + pickedVideoName);
 
         new Thread(() -> {
@@ -848,6 +888,8 @@ public class MainActivity extends Activity {
         refreshButtons();
         btnPlay.setVisibility(View.GONE);
         btnShare.setVisibility(View.GONE);
+        LinearLayout ob = (LinearLayout) btnPlay.getParent();
+        if (ob != null) ob.setVisibility(View.GONE);
         tvOutPath.setText("");
         progressBar.setProgress(0);
         tvPct.setText("0%");
@@ -894,6 +936,8 @@ public class MainActivity extends Activity {
                                     tvOutPath.setText("✓ 已保存到相册 Movies/VideoSR（点下方播放查看）");
                                     btnPlay.setVisibility(View.VISIBLE);
                                     btnShare.setVisibility(View.VISIBLE);
+                                    LinearLayout ob = (LinearLayout) btnPlay.getParent();
+                                    if (ob != null) ob.setVisibility(View.VISIBLE);
                                     Toast.makeText(MainActivity.this, "超分完成，已保存到相册", Toast.LENGTH_LONG).show();
                                 });
                             }
