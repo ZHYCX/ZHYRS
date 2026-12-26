@@ -218,7 +218,7 @@ public class MainActivity extends Activity {
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView titleTv = tv("ZHY", 24, TEXT, true);
+        TextView titleTv = tv("ZHYRS", 24, TEXT, true);
         titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
         titleRow.addView(titleTv);
         int appMode = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
@@ -505,7 +505,7 @@ public class MainActivity extends Activity {
         selectDuration(0);
         switchPreviewMode(0);
         refreshButtons();
-        log("ZHY 已启动（" + (isNight ? "深色" : "浅色") + "模式，跟随系统）");
+        log("ZHYRS 已启动（" + (isNight ? "深色" : "浅色") + "模式，跟随系统）");
 
         handleIntentExtras(getIntent());
     }

@@ -908,7 +908,7 @@ struct ContentView: View {
                 // 标题（紧凑 + 外观切换）
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("ZHY").font(.system(size: 26, weight: .bold))
+                        Text("ZHYRS").font(.system(size: 26, weight: .bold))
                         Text("本地 AI 视频超分 · 完成后自动复制到桌面").font(.subheadline).foregroundColor(.secondary)
                     }
                     Spacer()
@@ -1133,10 +1133,10 @@ struct ContentView: View {
         .onAppear {
             AppDelegate.sharedVM = vm
             vm.loadCustomModels()
-            vm.appendLog("ZHY 已启动 · 本地 CoreML 神经网络引擎 · 自动跟随系统深浅色模式")
+            vm.appendLog("ZHYRS 已启动 · 本地 CoreML 神经网络引擎 · 自动跟随系统深浅色模式")
             handleArgs()
         }
-        .navigationTitle("ZHY")
+        .navigationTitle("ZHYRS")
         .onOpenURL { url in vm.setInput(url) }
     }
 

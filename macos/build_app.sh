@@ -40,9 +40,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>ZHY</string>
+    <string>ZHYRS</string>
     <key>CFBundleDisplayName</key>
-    <string>ZHY</string>
+    <string>ZHYRS</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -165,17 +165,17 @@ codesign --force --deep --sign - "$APP"
 echo "==> 验证内置 Python 运行时"
 PYTHONHOME="$RES/runtime" PYTHONNOUSERSITE=1 "$RES/runtime/bin/python3" -c "from PIL import Image; from coremltools.models import MLModel; print('Bundled CoreML runtime OK')"
 
-echo "==> 安装到 /Applications/ZHY.app"
-rm -rf /Applications/ZHY.app
-cp -R "$APP" /Applications/ZHY.app
-rm -rf /Applications/VideoSR.app
-codesign --verify --deep --strict /Applications/ZHY.app 2>&1 || true
+echo "==> 安装到 /Applications/ZHYRS.app"
+rm -rf /Applications/ZHYRS.app
+cp -R "$APP" /Applications/ZHYRS.app
+rm -rf /Applications/ZHY.app /Applications/VideoSR.app
+codesign --verify --deep --strict /Applications/ZHYRS.app 2>&1 || true
 
 # 桌面快捷方式（软链接）
 if [ -d "$HOME/Desktop" ]; then
-  rm -f "$HOME/Desktop/VideoSR.app" "$HOME/Desktop/ZHY.app"
-  ln -s /Applications/ZHY.app "$HOME/Desktop/ZHY.app"
+  rm -f "$HOME/Desktop/VideoSR.app" "$HOME/Desktop/ZHY.app" "$HOME/Desktop/ZHYRS.app"
+  ln -s /Applications/ZHYRS.app "$HOME/Desktop/ZHYRS.app"
 fi
 
-du -sh /Applications/ZHY.app
-echo "BUILD SUCCESS: /Applications/ZHY.app"
+du -sh /Applications/ZHYRS.app
+echo "BUILD SUCCESS: /Applications/ZHYRS.app"
