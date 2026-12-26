@@ -80,7 +80,12 @@ final class VideoSRViewModel: ObservableObject {
         let f = Double(se) / Double(max(1, min(srcW, srcH)))
         let w = Int((Double(srcW) * f).rounded()) & ~1
         let h = Int((Double(srcH) * f).rounded()) & ~1
-        return "预计输出 \(w) × \(h)（按原比例）"
+        return "预计输出 \(w) × \(h)"
+    }
+
+    var activeResKey: String {
+        if overrideTargetShortEdge != nil { return "custom" }
+        return selectedRes.id
     }
 
     func appendLog(_ msg: String) {
@@ -233,227 +238,267 @@ final class VideoSRViewModel: ObservableObject {
     }
 }
 
-// MARK: - 黑白简洁界面（颜色用语义色，自动跟随系统深浅色模式）
+// MARK: - Liquid Glass 通用样式（iOS 26+ 原生液态玻璃，iOS 17–25 降级毛玻璃）
 
-private struct BWPrimaryStyle: ButtonStyle {
-    var disabled: Bool = false
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundColor(Color(.systemBackground))
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(disabled ? 0.35 : 1)))
-            .opacity(configuration.isPressed ? 0.8 : 1)
+enum VSRAnim {
+    static let morph = Animation.spring(response: 0.42, dampingFraction: 0.80, blendDuration: 0)
+    static let snappy = Animation.spring(response: 0.30, dampingFraction: 0.86, blendDuration: 0)
+    static let gentle = Animation.spring(response: 0.50, dampingFraction: 0.88, blendDuration: 0)
+}
+
+private extension View {
+    /// 普通液态玻璃容器（卡片用）
+    @ViewBuilder
+    func vsrGlassCard(cornerRadius: CGFloat = 28, tint: Color? = nil) -> some View {
+        if #available(iOS 26.0, *) {
+            if let tint {
+                self.glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            }
+        } else {
+            self
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+        }
+    }
+
+    /// 可交互按压形变的液态玻璃胶囊
+    @ViewBuilder
+    func vsrInteractiveCapsule(tint: Color?) -> some View {
+        if #available(iOS 26.0, *) {
+            if let tint {
+                self.glassEffect(.regular.tint(tint).interactive(), in: Capsule())
+            } else {
+                self.glassEffect(.regular.interactive(), in: Capsule())
+            }
+        } else {
+            self
+                .background(Capsule().fill(.ultraThinMaterial))
+                .background(Capsule().fill(tint ?? Color.clear))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+        }
+    }
+
+    @ViewBuilder
+    func vsrSoftScrollEdge() -> some View {
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
     }
 }
 
+private struct LegacyPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.965 : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(VSRAnim.snappy, value: configuration.isPressed)
+    }
+}
+
+/// 分辨率玻璃胶囊：选中项共享 glassEffectID，切换时液态形变滑过去
+private struct ResolutionCapsuleModifier: ViewModifier {
+    let isSelected: Bool
+    let namespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            if isSelected {
+                content
+                    .glassEffect(.regular.tint(Color.primary).interactive(), in: Capsule())
+                    .glassEffectID("vsr.activeResolution", in: namespace)
+            } else {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .glassEffectTransition(.materialize)
+            }
+        } else {
+            content
+                .background(Capsule().fill(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial)))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(isSelected ? 0 : 0.08), lineWidth: 0.5))
+                .scaleEffect(isSelected ? 1.03 : 1)
+        }
+    }
+}
+
+/// 时长分段选择：玻璃滑块液态移动
+private struct DurationThumbModifier: ViewModifier {
+    let namespace: Namespace.ID
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.tint(Color.primary).interactive(), in: Capsule())
+                .glassEffectID("vsr.activeDuration", in: namespace)
+        } else {
+            content
+                .background(Capsule().fill(Color(.systemBackground)))
+                .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
+        }
+    }
+}
+
+private struct ModelCardGlassModifier: ViewModifier {
+    let isSelected: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            if isSelected {
+                content
+                    .glassEffect(.regular.tint(Color.primary.opacity(0.14)).interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            } else {
+                content
+                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
+        } else {
+            content
+                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial))
+                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(isSelected ? Color.primary.opacity(0.06) : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(isSelected ? Color.primary.opacity(0.85) : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.5 : 0.6))
+                .scaleEffect(isSelected ? 1.0 : 0.995)
+        }
+    }
+}
+
+/// 黑白流光玻璃底衬：给液态玻璃提供柔和可折射的光影（纯黑白，不破坏配色）
+private struct GlassBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isRunning: Bool
+    @State private var drift = false
+
+    private var animating: Bool { drift && !reduceMotion }
+
+    var body: some View {
+        ZStack {
+            (scheme == .dark ? Color.black : Color(white: 0.955))
+                .ignoresSafeArea()
+
+            // 左上珍珠高光
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Color(white: 0.32, opacity: 0.42), Color.clear]
+                    : [Color.white, Color.clear],
+                center: .center, startRadius: 0, endRadius: 260
+            )
+            .frame(width: 540, height: 540)
+            .offset(x: animating ? -90 : -130, y: animating ? -260 : -310)
+            .scaleEffect(animating ? 1.08 : 0.96)
+
+            // 中右银灰雾带
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Color(white: 0.26, opacity: 0.34), Color.clear]
+                    : [Color(white: 0.80, opacity: 0.50), Color.clear],
+                center: .center, startRadius: 0, endRadius: 240
+            )
+            .frame(width: 480, height: 620)
+            .offset(x: animating ? 125 : 90, y: animating ? 40 : 120)
+            .scaleEffect(animating ? 0.95 : 1.06)
+
+            // 下方柔光斑
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Color(white: 0.30, opacity: 0.28), Color.clear]
+                    : [Color.white.opacity(0.95), Color.clear],
+                center: .center, startRadius: 0, endRadius: 250
+            )
+            .frame(width: 500, height: 520)
+            .offset(x: animating ? -70 : -30, y: animating ? 320 : 370)
+            .scaleEffect(animating ? 1.05 : 0.94)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .animation(
+            animating
+                ? .easeInOut(duration: isRunning ? 20 : 12).repeatForever(autoreverses: true)
+                : .easeOut(duration: 0.6),
+            value: animating
+        )
+        .onAppear { drift = true }
+    }
+}
+
+private struct GlassProgressBar: View {
+    let percent: Double
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: [Color.primary.opacity(0.95), Color.primary.opacity(0.72)],
+                        startPoint: .leading, endPoint: .trailing
+                    ))
+                    .frame(width: max(0, min(1, percent / 100)) * geo.size.width)
+            }
+        }
+        .frame(height: 8)
+        .animation(VSRAnim.gentle, value: percent)
+    }
+}
+
+// MARK: - 黑白 Liquid Glass 界面（颜色用语义色，自动跟随系统深浅色模式）
+
 struct ContentView: View {
     @StateObject private var vm = VideoSRViewModel()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showFileImporter = false
     @State private var photoItem: PhotosPickerItem?
     @State private var autoTested = false
+    @Namespace private var resNS
+    @Namespace private var durNS
+    @Namespace private var previewNS
+
+    private var canStart: Bool { !vm.isRunning && vm.inputURL != nil }
+    private var activeResKey: String { vm.activeResKey }
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { scrollProxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    // 头部
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("VideoSR").font(.system(size: 30, weight: .bold))
-                        Text("本地 AI 超分 · 不上传任何数据").font(.subheadline).foregroundColor(.secondary)
-                    }
-
-                    // 选择视频
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("选择视频").font(.headline)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(vm.inputURL == nil ? "点击选择视频" : vm.inputTitle).font(.headline)
-                            Text(vm.inputURL == nil ? "支持相册与文件导入，也可直接分享视频" : vm.inputDetail)
-                                .font(.footnote).foregroundColor(.secondary)
-                            HStack(spacing: 12) {
-                                PhotosPicker(selection: $photoItem, matching: .videos) {
-                                    Text(vm.inputURL == nil ? "从相册选择" : "更换")
-                                        .font(.footnote.weight(.medium))
-                                        .padding(.horizontal, 12).padding(.vertical, 6)
-                                        .background(Capsule().stroke(Color.secondary.opacity(0.4)))
-                                }
-                                .buttonStyle(.plain)
-                                Button("从文件选择") { showFileImporter = true }
-                                    .font(.footnote.weight(.medium))
-                                    .padding(.horizontal, 12).padding(.vertical, 6)
-                                    .background(Capsule().stroke(Color.secondary.opacity(0.4)))
-                                    .foregroundColor(.primary)
-                            }
-                            .padding(.top, 4)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
-                    }
-
-                    // 输出分辨率
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("输出分辨率").font(.headline)
-                            Spacer()
-                            Text(vm.estOutputText).font(.caption).foregroundColor(.secondary)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(ResPreset.all) { opt in
-                                    Button {
-                                        if !vm.isRunning { vm.selectedRes = opt; vm.overrideTargetShortEdge = nil }
-                                    } label: {
-                                        Text(opt.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .padding(.horizontal, 14).padding(.vertical, 9)
-                                            .foregroundColor(vm.selectedRes == opt && vm.overrideTargetShortEdge == nil ? Color(.systemBackground) : .primary)
-                                            .background(Capsule().fill(vm.selectedRes == opt && vm.overrideTargetShortEdge == nil ? Color.primary : Color(.secondarySystemBackground)))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-
-                    // AI 模型
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("AI 模型").font(.headline)
-                        ForEach(SRModelSpec.all) { spec in
-                            Button {
-                                if !vm.isRunning { vm.selectedModel = spec }
-                            } label: {
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(systemName: vm.selectedModel == spec ? "checkmark.circle.fill" : "circle")
-                                        .foregroundColor(vm.selectedModel == spec ? .primary : .secondary)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(spec.title).font(.subheadline.weight(.semibold)).foregroundColor(.primary)
-                                        Text(spec.detail).font(.caption).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                }
-                                .padding(12)
-                                .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
-                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(vm.selectedModel == spec ? Color.primary : Color.clear, lineWidth: 1.2))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    // 处理范围
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("处理范围").font(.headline)
-                        Picker("", selection: $vm.durationIndex) {
-                            ForEach(0..<4, id: \.self) { i in Text(vm.durationTitles[i]).tag(i) }
-                        }
-                        .pickerStyle(.segmented)
-                        .tint(.primary)
-                    }
-
-                    // 开始按钮
-                    Button(vm.isRunning ? "超分中…" : "开始超分") { vm.start() }
-                        .buttonStyle(BWPrimaryStyle(disabled: vm.isRunning || vm.inputURL == nil))
-                        .disabled(vm.isRunning || vm.inputURL == nil)
-
-                    if vm.isRunning {
-                        Button("停止任务") { vm.stop() }
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.primary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
-                            .background(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.4)))
-                    }
-
-                    // 进度与画面
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Spacer()
-                            Text(String(format: "%.0f%%", vm.percent)).font(.title3.bold()).monospacedDigit()
-                        }
-                        ProgressView(value: vm.percent, total: 100).tint(.primary)
-                        Text(vm.statsLine).font(.caption).foregroundColor(.secondary)
-                        if !vm.outSizeLine.isEmpty { Text(vm.outSizeLine).font(.caption2).foregroundColor(.secondary) }
-
-                        HStack(spacing: 20) {
-                            Button("整帧对比") { vm.previewMode = 0 }
-                                .font(.subheadline.weight(vm.previewMode == 0 ? .bold : .regular))
-                                .foregroundColor(vm.previewMode == 0 ? .primary : .secondary)
-                            Button("1:1 细节") { vm.previewMode = 1 }
-                                .font(.subheadline.weight(vm.previewMode == 1 ? .bold : .regular))
-                                .foregroundColor(vm.previewMode == 1 ? .primary : .secondary)
-                            Spacer()
-                        }
-                        .padding(.top, 6)
-                        .buttonStyle(.plain)
-
-                        HStack(spacing: 10) {
-                            previewBox(vm.previewMode == 0 ? "原图" : "原图放大", vm.previewMode == 0 ? vm.origImage : vm.cropOrigImage)
-                            previewBox(vm.previewMode == 0 ? "超分后" : "AI 细节", vm.previewMode == 0 ? vm.srImage : vm.cropSrImage)
-                        }
-
-                        if let out = vm.outputURL {
-                            Text("成品：\(out.lastPathComponent)").font(.caption).foregroundColor(.secondary)
-                            HStack(spacing: 12) {
-                                Button(vm.savedToPhotos ? "已存入相册" : "保存到相册") { vm.saveToPhotos() }
-                                    .font(.subheadline.weight(.medium)).disabled(vm.savedToPhotos)
-                                    .padding(.horizontal, 14).padding(.vertical, 8)
-                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color(.tertiarySystemBackground)))
-                                    .foregroundColor(.primary)
-                                ShareLink(item: out) {
-                                    Text("分享 / 导出").font(.subheadline.weight(.medium))
-                                        .padding(.horizontal, 14).padding(.vertical, 8)
-                                        .background(RoundedRectangle(cornerRadius: 10).fill(Color(.tertiarySystemBackground)))
-                                        .foregroundColor(.primary)
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
-
-                    // 可折叠日志
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            withAnimation { vm.showLogs.toggle() }
-                        } label: {
-                            HStack {
-                                Text("运行日志").font(.headline).foregroundColor(.primary)
-                                Spacer()
-                                Text(vm.showLogs ? "收起" : "展开").font(.caption).foregroundColor(.secondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        if vm.showLogs {
-                            ScrollViewReader { proxy in
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(Array(vm.logs.enumerated()), id: \.offset) { idx, line in
-                                            Text(line).font(.system(size: 11, design: .monospaced))
-                                                .foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading).id(idx)
-                                        }
-                                    }.padding(8)
-                                }
-                                .frame(height: 150)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemBackground)))
-                                .onChange(of: vm.logs.count) { _, n in
-                                    if n > 0 { proxy.scrollTo(n - 1, anchor: .bottom) }
-                                }
-                            }
-                        }
+                VStack(alignment: .leading, spacing: 20) {
+                    headerSection
+                    sourceSection
+                    resolutionSection
+                    modelSection
+                    durationSection
+                    actionButtons
+                    statusSection.id("statusCard")
+                    logsSection
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 32)
+            }
+            .onAppear {
+                if ProcessInfo.processInfo.arguments.contains("-showStatus") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                        withAnimation { scrollProxy.scrollTo("statusCard", anchor: .top) }
                     }
                 }
-                .padding(20)
             }
-            .background(Color(.systemBackground))
+            }
+            .vsrSoftScrollEdge()
+            .scrollContentBackground(.hidden)
+            .background(GlassBackdrop(isRunning: vm.isRunning).ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Text("VideoSR").font(.headline)
+                    HStack(spacing: 6) {
+                        Image(systemName: "drop.fill").font(.caption)
+                        Text("VideoSR").font(.headline)
+                    }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
+        .animation(VSRAnim.morph, value: vm.selectedRes)
+        .animation(VSRAnim.morph, value: vm.selectedModel)
+        .animation(VSRAnim.morph, value: vm.durationIndex)
+        .animation(VSRAnim.morph, value: vm.isRunning)
+        .animation(VSRAnim.snappy, value: vm.previewMode)
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { vm.setInput(url) }
         }
@@ -461,7 +506,7 @@ struct ContentView: View {
             guard let newItem = newItem else { return }
             Task {
                 if let movie = try? await newItem.loadTransferable(type: PickedMovie.self) {
-                    await MainActor.run { vm.setInput(movie.url) }
+                    await MainActor.run { withAnimation(VSRAnim.gentle) { vm.setInput(movie.url) } }
                 }
             }
         }
@@ -471,9 +516,413 @@ struct ContentView: View {
             Text(vm.errorMessage ?? "")
         }
         .onAppear {
-            vm.appendLog("VideoSR iOS 已启动 · 黑白界面自动跟随系统深浅色")
+            vm.appendLog("VideoSR iOS 已启动 · Liquid Glass 液态玻璃界面")
             runAutoTestIfNeeded()
         }
+    }
+
+    // MARK: 子视图
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("VideoSR")
+                .font(.system(size: 34, weight: .bold, design: .rounded))
+            HStack(spacing: 8) {
+                Text("本地 AI 超分 · 不上传任何数据")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                Text("Liquid Glass")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .modifier(PillBadgeStyle())
+            }
+        }
+        .padding(.horizontal, 2)
+        .padding(.top, 4)
+    }
+
+    private var sourceSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("选择视频", systemImage: "film")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle().fill(Color.primary.opacity(0.08)).frame(width: 44, height: 44)
+                        Image(systemName: vm.inputURL == nil ? "video.badge.plus" : "checkmark.circle.fill")
+                            .font(.title3)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(vm.inputURL == nil ? "点击选择视频" : vm.inputTitle)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Text(vm.inputURL == nil ? "支持相册与文件导入，也可直接分享视频" : vm.inputDetail)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 10) {
+                    let hasInput = vm.inputURL != nil
+                    PhotosPicker(selection: $photoItem, matching: .videos) {
+                        Label(hasInput ? "更换视频" : "从相册选择", systemImage: "photo.on.rectangle")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(LegacyPressStyle())
+                    .modifier(SourceChipStyle(tinted: true))
+
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("从文件选择", systemImage: "folder")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(LegacyPressStyle())
+                    .modifier(SourceChipStyle(tinted: false))
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .vsrGlassCard(cornerRadius: 26)
+        }
+    }
+
+    private var resolutionSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("输出分辨率", systemImage: "rectangle.expand.vertical")
+                    .font(.headline)
+                Spacer()
+                Text(vm.estOutputText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .contentTransition(.opacity)
+            }
+
+            if #available(iOS 26.0, *) {
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ForEach(ResPreset.all) { opt in
+                            resolutionButton(opt)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 4)
+            } else {
+                HStack(spacing: 8) {
+                    ForEach(ResPreset.all) { opt in
+                        resolutionButton(opt)
+                    }
+                }
+            }
+        }
+    }
+
+    private func resolutionButton(_ opt: ResPreset) -> some View {
+        let isSelected = activeResKey == opt.id
+        return Button {
+            withAnimation(reduceMotion ? nil : VSRAnim.morph) {
+                vm.selectedRes = opt
+                vm.overrideTargetShortEdge = nil
+            }
+        } label: {
+            Text(opt.title)
+                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                .foregroundColor(isSelected ? Color(.systemBackground) : .primary)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(ResolutionCapsuleModifier(isSelected: isSelected, namespace: resNS))
+        .disabled(vm.isRunning)
+        .opacity(vm.isRunning && !isSelected ? 0.72 : 1)
+    }
+
+    private var modelSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("AI 模型", systemImage: "cpu")
+                .font(.headline)
+            VStack(spacing: 10) {
+                ForEach(SRModelSpec.all) { spec in
+                    modelRow(spec)
+                }
+            }
+        }
+    }
+
+    private func modelRow(_ spec: SRModelSpec) -> some View {
+        let selected = vm.selectedModel == spec
+        return Button {
+            withAnimation(reduceMotion ? nil : VSRAnim.morph) {
+                vm.selectedModel = spec
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(selected ? .primary : .secondary)
+                    .contentTransition(.symbolEffect(.replace))
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(spec.title).font(.subheadline.weight(.semibold)).foregroundColor(.primary)
+                        Text("\(spec.scale)×")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(0.09)))
+                            .foregroundColor(.primary)
+                    }
+                    Text(spec.detail).font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .modifier(ModelCardGlassModifier(isSelected: selected))
+        .disabled(vm.isRunning)
+        .opacity(vm.isRunning && !selected ? 0.78 : 1)
+    }
+
+    private var durationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("处理范围", systemImage: "clock")
+                .font(.headline)
+            if #available(iOS 26.0, *) {
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach(0..<4, id: \.self) { i in
+                            durationButton(i)
+                        }
+                    }
+                    .padding(4)
+                    .glassEffect(.regular, in: Capsule())
+                }
+            } else {
+                HStack(spacing: 4) {
+                    ForEach(0..<4, id: \.self) { i in
+                        durationButton(i)
+                    }
+                }
+                .padding(4)
+                .background(Capsule().fill(Color.primary.opacity(0.06)))
+            }
+        }
+    }
+
+    private func durationButton(_ i: Int) -> some View {
+        let selected = vm.durationIndex == i
+        return Button {
+            withAnimation(reduceMotion ? nil : VSRAnim.morph) {
+                vm.durationIndex = i
+                vm.overrideMaxDuration = nil
+            }
+        } label: {
+            Text(vm.durationTitles[i])
+                .font(.subheadline.weight(selected ? .semibold : .medium))
+                .foregroundColor(selected ? Color(.systemBackground) : .primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(SelectedOnlyThumb(selected: selected, modifier: DurationThumbModifier(namespace: durNS)))
+        .disabled(vm.isRunning)
+    }
+
+    private var actionButtons: some View {
+        VStack(spacing: 10) {
+            Button {
+                vm.start()
+            } label: {
+                HStack(spacing: 8) {
+                    if vm.isRunning {
+                        ProgressView().tint(Color(.systemBackground)).scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    Text(vm.isRunning ? "正在超分…" : "开始超分")
+                        .font(.system(size: 17, weight: .semibold))
+                }
+                .foregroundColor(canStart || vm.isRunning ? Color(.systemBackground) : Color.secondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 56)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .vsrInteractiveCapsule(tint: canStart || vm.isRunning ? Color.primary : nil)
+            .scaleEffect(vm.isRunning ? 0.99 : 1)
+            .allowsHitTesting(canStart)
+            .accessibilityAddTraits(canStart ? .isButton : [])
+            .opacity(!canStart && !vm.isRunning ? 0.75 : 1)
+
+            if vm.isRunning {
+                Button {
+                    vm.stop()
+                } label: {
+                    Label("停止任务", systemImage: "stop.circle")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LegacyPressStyle())
+                .vsrInteractiveCapsule(tint: nil)
+                .transition(.asymmetric(
+                    insertion: .move(edge: .top).combined(with: .opacity),
+                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                ))
+            }
+        }
+    }
+
+    private var statusSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Circle()
+                    .fill(vm.isRunning ? Color.primary : (vm.percent >= 100 ? Color.primary : Color.secondary.opacity(0.4)))
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(vm.isRunning ? 1.25 : 1)
+                Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .layoutPriority(1)
+                Spacer()
+                Text("\(Int(vm.percent.rounded()))%")
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+            }
+
+            GlassProgressBar(percent: vm.percent)
+
+            Text(vm.statsLine).font(.caption).foregroundColor(.secondary)
+                .animation(VSRAnim.snappy, value: vm.statsLine)
+            if !vm.outSizeLine.isEmpty {
+                Text(vm.outSizeLine).font(.caption2).foregroundColor(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                previewTab(title: "整帧对比", icon: "rectangle.split.2x1", index: 0)
+                previewTab(title: "1:1 细节", icon: "magnifyingglass", index: 1)
+                Spacer()
+            }
+            .padding(.top, 2)
+
+            HStack(spacing: 10) {
+                previewBox(vm.previewMode == 0 ? "原图" : "原图放大", vm.previewMode == 0 ? vm.origImage : vm.cropOrigImage)
+                previewBox(vm.previewMode == 0 ? "超分后" : "AI 细节", vm.previewMode == 0 ? vm.srImage : vm.cropSrImage)
+            }
+
+            if let out = vm.outputURL {
+                Divider().overlay(Color.primary.opacity(0.08))
+                Text("成品：\(out.lastPathComponent)").font(.caption).foregroundColor(.secondary)
+                HStack(spacing: 12) {
+                    Button {
+                        vm.saveToPhotos()
+                    } label: {
+                        Label(vm.savedToPhotos ? "已存入相册" : "保存到相册", systemImage: vm.savedToPhotos ? "checkmark" : "square.and.arrow.down")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(LegacyPressStyle())
+                    .vsrInteractiveCapsule(tint: nil)
+                    .disabled(vm.savedToPhotos)
+
+                    ShareLink(item: out) {
+                        Label("分享 / 导出", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(LegacyPressStyle())
+                    .modifier(ShareGlassChip())
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .vsrGlassCard(cornerRadius: 28)
+    }
+
+    private func previewTab(title: String, icon: String, index: Int) -> some View {
+        let selected = vm.previewMode == index
+        return Button {
+            withAnimation(reduceMotion ? nil : VSRAnim.snappy) { vm.previewMode = index }
+        } label: {
+            Label(title, systemImage: icon)
+                .font(.footnote.weight(selected ? .semibold : .medium))
+                .foregroundColor(selected ? .primary : .secondary)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(PillGlassIfSelected(selected: selected, id: "vsr.previewMode", ns: previewNS))
+    }
+
+    private var logsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(reduceMotion ? nil : VSRAnim.morph) { vm.showLogs.toggle() }
+            } label: {
+                HStack {
+                    Label("运行日志", systemImage: "terminal")
+                        .font(.headline).foregroundColor(.primary)
+                    Spacer()
+                    Text(vm.showLogs ? "收起" : "展开")
+                        .font(.caption).foregroundColor(.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .rotationEffect(.degrees(vm.showLogs ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if vm.showLogs {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(vm.logs.enumerated()), id: \.offset) { idx, line in
+                                Text(line).font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading).id(idx)
+                            }
+                        }.padding(10)
+                    }
+                    .frame(height: 150)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.primary.opacity(0.04)))
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .onChange(of: vm.logs.count) { _, n in
+                        if n > 0 { proxy.scrollTo(n - 1, anchor: .bottom) }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .vsrGlassCard(cornerRadius: 26)
     }
 
     private func previewBox(_ title: String, _ img: UIImage?) -> some View {
@@ -487,8 +936,8 @@ struct ContentView: View {
                     Text("等待输出").font(.caption2).foregroundColor(.gray)
                 }
             }
-            .frame(height: 120)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .frame(height: 118)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .frame(maxWidth: .infinity)
     }
@@ -511,6 +960,74 @@ struct ContentView: View {
         }
         vm.setInput(url)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { vm.start() }
+    }
+}
+
+// MARK: - 小型样式辅助
+
+private struct PillBadgeStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(Color.primary.opacity(0.06)), in: Capsule())
+        } else {
+            content.background(Capsule().fill(Color.primary.opacity(0.07)))
+        }
+    }
+}
+
+private struct SourceChipStyle: ViewModifier {
+    let tinted: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            if tinted {
+                content.glassEffect(.regular.tint(Color.primary.opacity(0.10)).interactive(), in: Capsule())
+            } else {
+                content.glassEffect(.regular.interactive(), in: Capsule())
+            }
+        } else {
+            content
+                .background(Capsule().fill(tinted ? Color.primary.opacity(0.08) : Color.clear))
+                .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.3), lineWidth: 0.8))
+        }
+    }
+}
+
+private struct ShareGlassChip: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content.background(Capsule().fill(Color.primary.opacity(0.06)))
+        }
+    }
+}
+
+private struct SelectedOnlyThumb<M: ViewModifier>: ViewModifier {
+    let selected: Bool
+    let modifier: M
+    func body(content: Content) -> some View {
+        if selected {
+            content.modifier(modifier)
+        } else {
+            content
+        }
+    }
+}
+
+private struct PillGlassIfSelected: ViewModifier {
+    let selected: Bool
+    let id: String
+    let ns: Namespace.ID
+    func body(content: Content) -> some View {
+        if selected {
+            if #available(iOS 26.0, *) {
+                content.glassEffect(.regular.tint(Color.primary.opacity(0.12)), in: Capsule()).glassEffectID(id, in: ns)
+            } else {
+                content.background(Capsule().fill(Color.primary.opacity(0.08)))
+            }
+        } else {
+            content
+        }
     }
 }
 
