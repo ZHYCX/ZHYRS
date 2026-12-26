@@ -492,38 +492,67 @@ enum VSRAnim {
     static let gentle = Animation.spring(response: 0.50, dampingFraction: 0.88, blendDuration: 0)
 }
 
-private extension View {
-    /// 普通液态玻璃容器（卡片用）
-    @ViewBuilder
-    func vsrGlassCard(cornerRadius: CGFloat = 28, tint: Color? = nil) -> some View {
-        if #available(iOS 26.0, *) {
-            if let tint {
-                self.glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+
+private struct VSRGlassLiteKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+extension EnvironmentValues {
+    var vsrGlassLite: Bool {
+        get { self[VSRGlassLiteKey.self] }
+        set { self[VSRGlassLiteKey.self] = newValue }
+    }
+}
+
+private struct VSRCardGlassMod: ViewModifier {
+    let cornerRadius: CGFloat
+    let tint: Color?
+    let liteCard: Bool
+    @Environment(\.vsrGlassLite) private var lowPower
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), !lowPower, !liteCard {
+            if let tint = tint {
+                content.glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             } else {
-                self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
         } else {
-            self
+            // 省电/轻量模式：无实时背景折射采样，GPU 开销极低
+            content
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.8))
         }
+    }
+}
+
+private struct VSRCapsuleGlassMod: ViewModifier {
+    let tint: Color?
+    @Environment(\.vsrGlassLite) private var lowPower
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), !lowPower {
+            if let tint = tint {
+                content.glassEffect(.regular.tint(tint).interactive(), in: Capsule())
+            } else {
+                content.glassEffect(.regular.interactive(), in: Capsule())
+            }
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8))
+        }
+    }
+}
+
+extension View {
+    /// 普通液态玻璃容器（卡片用）
+    @ViewBuilder
+    func vsrGlassCard(cornerRadius: CGFloat = 28, tint: Color? = nil, lite: Bool = false) -> some View {
+        self.modifier(VSRCardGlassMod(cornerRadius: cornerRadius, tint: tint, liteCard: lite))
     }
 
     /// 可交互按压形变的液态玻璃胶囊
     @ViewBuilder
-    func vsrInteractiveCapsule(tint: Color?) -> some View {
-        if #available(iOS 26.0, *) {
-            if let tint {
-                self.glassEffect(.regular.tint(tint).interactive(), in: Capsule())
-            } else {
-                self.glassEffect(.regular.interactive(), in: Capsule())
-            }
-        } else {
-            self
-                .background(Capsule().fill(.ultraThinMaterial))
-                .background(Capsule().fill(tint ?? Color.clear))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-        }
+    func vsrInteractiveCapsule(tint: Color? = nil) -> some View {
+        self.modifier(VSRCapsuleGlassMod(tint: tint))
     }
 
     @ViewBuilder
@@ -608,13 +637,14 @@ private struct ModelCardGlassModifier: ViewModifier {
 }
 
 /// 黑白流光玻璃底衬：给液态玻璃提供柔和可折射的光影（纯黑白，不破坏配色）
-private struct GlassBackdrop: View {
+struct GlassBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("vsr_bg_anim_enabled") private var bgAnimEnabled = true
     let isRunning: Bool
     @State private var drift = false
 
-    private var animating: Bool { drift && !reduceMotion && !isRunning }
+    private var animating: Bool { drift && !reduceMotion && bgAnimEnabled && !isRunning }
 
     var body: some View {
         ZStack {
@@ -688,7 +718,8 @@ private struct GlassProgressBar: View {
 // MARK: - 黑白 Liquid Glass 界面（颜色用语义色，自动跟随系统深浅色模式）
 
 struct ContentView: View {
-    @StateObject private var vm = VideoSRViewModel()
+    @ObservedObject var vm: VideoSRViewModel
+    init(vm: VideoSRViewModel) { self.vm = vm }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showFileImporter = false
     @State private var showModelImporter = false
@@ -727,20 +758,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 13) {
                     headerSection
                     sourceSection
-                    if vm.showResumeBanner {
-                        HStack(spacing: 10) {
-                            Image(systemName: "arrow.clockwise.circle.fill").font(.subheadline)
-                            Text("上次超分未完成，素材已恢复并开启稳定CPU，点击下方「开始超分」继续")
-                                .font(.caption)
-                            Spacer(minLength: 4)
-                            Button { withAnimation { vm.showResumeBanner = false } } label: {
-                                Image(systemName: "xmark").font(.caption2)
-                            }.buttonStyle(.plain)
-                        }
-                        .padding(12)
-                        .vsrGlassCard(cornerRadius: 20)
-                        .transition(.opacity)
-                    }
+                    resumeBannerContent
                     resolutionSection
                     modelSection.id("modelSection")
                     durationSection
@@ -950,6 +968,24 @@ struct ContentView: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .vsrGlassCard(cornerRadius: 26)
+        }
+    }
+
+    @ViewBuilder
+    private var resumeBannerContent: some View {
+        if vm.showResumeBanner {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.clockwise.circle.fill").font(.subheadline)
+                Text("上次超分未完成，素材已恢复并开启稳定CPU，点击下方「开始超分」继续")
+                    .font(.caption)
+                Spacer(minLength: 4)
+                Button { withAnimation { vm.showResumeBanner = false } } label: {
+                    Image(systemName: "xmark").font(.caption2)
+                }.buttonStyle(.plain)
+            }
+            .padding(12)
+            .vsrGlassCard(cornerRadius: 20)
+            .transition(.opacity)
         }
     }
 
@@ -1398,7 +1434,7 @@ struct ContentView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .vsrGlassCard(cornerRadius: 24)
+        .vsrGlassCard(cornerRadius: 24, lite: true)
     }
 
     private func previewTab(title: String, icon: String, index: Int) -> some View {
@@ -1574,12 +1610,18 @@ private struct PillGlassIfSelected: ViewModifier {
     let selected: Bool
     let id: String
     let ns: Namespace.ID
+    @Environment(\.vsrGlassLite) private var lowPower
     func body(content: Content) -> some View {
         if selected {
+            if lowPower {
+                content.background(Capsule().fill(Color.primary.opacity(0.10)))
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8))
+            } else {
             if #available(iOS 26.0, *) {
                 content.glassEffect(.regular.tint(Color.primary.opacity(0.12)), in: Capsule()).glassEffectID(id, in: ns)
             } else {
                 content.background(Capsule().fill(Color.primary.opacity(0.08)))
+            }
             }
         } else {
             content
@@ -1590,6 +1632,8 @@ private struct PillGlassIfSelected: ViewModifier {
 @main
 struct VideoSRiOSApp: App {
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            MainTabView()
+        }
     }
 }

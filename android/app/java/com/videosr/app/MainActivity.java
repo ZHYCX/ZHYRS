@@ -134,6 +134,50 @@ public class MainActivity extends Activity {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    private int glassMode() {
+        return getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("glass_mode", 0);
+    }
+
+    private android.graphics.drawable.Drawable glassCardBg(boolean selected, float radiusDp) {
+        return new GlassDrawable(isNight, true, selected, glassMode(), radiusDp);
+    }
+
+    private android.graphics.drawable.Drawable glassPillBg(boolean selected, float radiusDp) {
+        if (glassMode() == 2) {
+            return bg(selected ? CHIP_BG : CARD, radiusDp, selected ? TEXT : BORDER);
+        }
+        return new GlassDrawable(isNight, false, selected, glassMode(), radiusDp);
+    }
+
+    // 液态弹性微回弹：纯 GPU 变换（scale），不触发布局或背景重绘，性能开销极低
+    private void liquidPop(View v) {
+        if (glassMode() == 2 || v == null) return;
+        v.animate().cancel();
+        v.setScaleX(0.97f); v.setScaleY(0.97f);
+        v.animate().scaleX(1f).scaleY(1f).setDuration(260)
+                .setInterpolator(new android.view.animation.OvershootInterpolator(0.9f)).start();
+    }
+
+    private void bindGlassTouch(View v) {
+        if (glassMode() == 2 || v == null) return;
+        final float[] dx = {0};
+        v.setOnTouchListener((view, ev) -> {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    view.animate().cancel();
+                    view.animate().scaleX(0.965f).scaleY(0.965f).setDuration(80).start();
+                    break;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    view.animate().cancel();
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(240)
+                            .setInterpolator(new android.view.animation.OvershootInterpolator(0.8f)).start();
+                    break;
+            }
+            return false;
+        });
+    }
+
     private GradientDrawable bg(int color, float radiusDp) {
         return bg(color, radiusDp, 0);
     }
@@ -224,7 +268,7 @@ public class MainActivity extends Activity {
         int appMode = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
         TextView appBtn = tv(appMode == 1 ? "浅色" : (appMode == 2 ? "深色" : "外观"), 11, TEXT, true);
         appBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        appBtn.setBackground(bg(CHIP_BG, 16, BORDER));
+        appBtn.setBackground(glassPillBg(false, 18));
         appBtn.setOnClickListener(v -> {
             int cur = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
             getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("appearance", (cur + 1) % 3).apply();
@@ -242,7 +286,7 @@ public class MainActivity extends Activity {
         pickBox.setOrientation(LinearLayout.HORIZONTAL);
         pickBox.setGravity(Gravity.CENTER_VERTICAL);
         pickBox.setPadding(dp(16), dp(16), dp(16), dp(16));
-        pickBox.setBackground(bg(CHIP_BG, 14, BORDER));
+        pickBox.setBackground(glassCardBg(false, 20));
         pickBox.setOnClickListener(v -> { if (!running) openVideoPicker(); });
 
         ivThumb = new ImageView(this);
@@ -329,6 +373,37 @@ public class MainActivity extends Activity {
         TextView importTip = tv("支持 NCNN 格式：zip 内包含同名的 .param 和 .bin（倍率自动识别）。导入时会试跑验证，模型保存在 App 内。", 11, SUB, false);
         importTip.setPadding(0, dp(4), 0, dp(2));
         sModel.addView(importTip);
+        // 液态玻璃显示模式三档（标准 / 省电 / 扁平黑白，无实时模糊保证流畅）
+        LinearLayout glassCard = new LinearLayout(this);
+        glassCard.setOrientation(LinearLayout.VERTICAL);
+        glassCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+        glassCard.setBackground(glassCardBg(false, 20));
+        LinearLayout.LayoutParams gcLp = new LinearLayout.LayoutParams(-1, -2);
+        gcLp.setMargins(0, dp(4), 0, dp(4));
+        glassCard.setLayoutParams(gcLp);
+        TextView gTitle = tv("液态玻璃与性能模式", 12, TEXT, true);
+        glassCard.addView(gTitle);
+        LinearLayout gRow = new LinearLayout(this);
+        gRow.setOrientation(LinearLayout.HORIZONTAL);
+        gRow.setPadding(0, dp(8), 0, dp(2));
+        String[] gNames = {"标准玻璃", "省电模式", "扁平黑白"};
+        for (int gi = 0; gi < 3; gi++) {
+            final int gm = gi;
+            TextView gp = tv(gNames[gi], 11, glassMode() == gi ? TEXT : SUB, glassMode() == gi);
+            gp.setGravity(Gravity.CENTER);
+            gp.setPadding(0, dp(6), 0, dp(6));
+            gp.setBackground(glassPillBg(glassMode() == gi, 18));
+            LinearLayout.LayoutParams glLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (gi > 0) glLp.setMargins(dp(6), 0, 0, 0);
+            gp.setLayoutParams(glLp);
+            gp.setOnClickListener(v -> {
+                getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("glass_mode", gm).apply();
+                recreate();
+            });
+            gRow.addView(gp);
+        }
+        glassCard.addView(gRow);
+        root.addView(glassCard);
         root.addView(sModel);
 
         // 4. 处理时长
@@ -556,8 +631,10 @@ public class MainActivity extends Activity {
         for (int i = 0; i < resChips.size(); i++) {
             boolean sel = i == idx;
             TextView c = (TextView) resChips.get(i);
-            c.setBackground(bg(sel ? PRIMARY_BG : CHIP_BG, 20, sel ? PRIMARY_BG : BORDER));
-            c.setTextColor(sel ? PRIMARY_TEXT : SUB);
+            c.setBackground(glassPillBg(sel, 22));
+            c.setTextColor(sel ? TEXT : SUB);
+            c.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            if (sel) liquidPop(c);
         }
         refreshResHint();
     }
@@ -589,7 +666,7 @@ public class MainActivity extends Activity {
         modelScale = Integer.parseInt(modelItems.get(idx)[1]);
         for (int i = 0; i < modelRows.size(); i++) {
             boolean sel = i == idx;
-            modelRows.get(i).setBackground(bg(sel ? CHIP_BG : CARD, 12, sel ? TEXT : BORDER));
+            modelRows.get(i).setBackground(glassCardBg(sel, 20));
             modelChecks.get(i).setVisibility(sel ? View.VISIBLE : View.INVISIBLE);
         }
         if (tvModelHint != null) {
@@ -604,8 +681,11 @@ public class MainActivity extends Activity {
         getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("last_dur_idx", idx).apply();
         for (int i = 0; i < durChips.size(); i++) {
             boolean sel = i == idx;
-            durChips.get(i).setBackground(bg(sel ? PRIMARY_BG : CHIP_BG, 20, sel ? PRIMARY_BG : BORDER));
-            durChips.get(i).setTextColor(sel ? PRIMARY_TEXT : SUB);
+            TextView c = (TextView) durChips.get(i);
+            c.setBackground(glassPillBg(sel, 20));
+            c.setTextColor(sel ? TEXT : SUB);
+            c.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            if (sel) liquidPop(c);
         }
     }
 
@@ -777,7 +857,7 @@ public class MainActivity extends Activity {
                 row.addView(del);
             }
 
-            row.setOnClickListener(v -> { if (!running && !importingModel) selectModel(idx); });
+            row.setOnClickListener(v -> { if (!running && !importingModel) { selectModel(idx); liquidPop(row); } });
             modelRows.add(row);
             modelListContainer.addView(row);
         }
