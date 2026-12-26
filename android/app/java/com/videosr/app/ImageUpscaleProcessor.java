@@ -52,18 +52,18 @@ public class ImageUpscaleProcessor {
     }
 
     public static void run(final Context ctx, final Uri imageUri, final String modelBase, final int modelScale,
-                           final double outMult, final boolean forceCpu, final DoneCallback cb) {
-        runInternal(ctx, imageUri, null, modelBase, modelScale, outMult, forceCpu, cb);
+                           final double outMult, final boolean forceCpu, final float softening, final DoneCallback cb) {
+        runInternal(ctx, imageUri, null, modelBase, modelScale, outMult, forceCpu, softening, cb);
     }
 
     /** 复用已解码在内存中的图片，避免二次解码与主线程/重复 IO；不回收调用方持有的 bitmap */
     public static void runWithBitmap(final Context ctx, final Bitmap externalSrc, final String modelBase, final int modelScale,
-                                     final double outMult, final boolean forceCpu, final DoneCallback cb) {
-        runInternal(ctx, null, externalSrc, modelBase, modelScale, outMult, forceCpu, cb);
+                                     final double outMult, final boolean forceCpu, final float softening, final DoneCallback cb) {
+        runInternal(ctx, null, externalSrc, modelBase, modelScale, outMult, forceCpu, softening, cb);
     }
 
     private static void runInternal(final Context ctx, final Uri imageUri, final Bitmap externalSrc, final String modelBase, final int modelScale,
-                                    final double outMult, final boolean forceCpu, final DoneCallback cb) {
+                                    final double outMult, final boolean forceCpu, final float softening, final DoneCallback cb) {
         new Thread(() -> {
             try {
                 Bitmap src = externalSrc != null ? externalSrc : loadImageOnly(ctx, imageUri);
@@ -95,7 +95,7 @@ public class ImageUpscaleProcessor {
                 if (backend == null) throw new Exception("AI 模型加载失败，请尝试切换其他模型");
 
                 long t0 = System.currentTimeMillis();
-                byte[] srRgb = SRNative.processFrame(rgb, w, h, outW, outH);
+                byte[] srRgb = SRNative.processFrame(rgb, w, h, outW, outH, softening);
                 if (srRgb == null || srRgb.length != outW * outH * 3) throw new Exception("超分推理返回异常");
 
                 int[] outPix = new int[outW * outH];

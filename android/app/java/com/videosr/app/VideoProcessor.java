@@ -196,7 +196,7 @@ public class VideoProcessor {
 
     public static void run(Context ctx, File inputFile, String displayBaseName,
                            String modelBase, int scale, double maxDurationSec,
-                           int targetShortEdge, Callback cb) {
+                           int targetShortEdge, float softening, Callback cb) {
         runningCancel = false;
         writeFlag(ctx);
         long tStart = System.currentTimeMillis();
@@ -391,7 +391,7 @@ public class VideoProcessor {
                             }
 
                             long tF = System.currentTimeMillis();
-                            byte[] srRgb = SRNative.processFrame(rgb, frameW, frameH, outW, outH);
+                            byte[] srRgb = SRNative.processFrame(rgb, frameW, frameH, outW, outH, softening);
                             long frameMs = System.currentTimeMillis() - tF;
                             if (srRgb == null) throw new Exception("第 " + (frames + 1) + " 帧 AI 推理返回空");
 
@@ -419,7 +419,7 @@ public class VideoProcessor {
                                 int sch = Math.max(1, Math.min(outH - scy, (int) Math.round(cch * rh)));
                                 byte[] csBytes = subRgb(srRgb, outW, scx, scy, scw, sch);
                                 Bitmap cropS = scaleMax(bytesToBitmap(csBytes, scw, sch), 360, true);
-                                Bitmap cropOS = scaleMax(Bitmap.createScaledBitmap(cropO, scw, sch, false), 360, false);
+                                Bitmap cropOS = scaleMax(Bitmap.createScaledBitmap(cropO, scw, sch, true), 360, true);
                                 cropO.recycle();
                                 cb.onPreview(makePreview(rgb, frameW, frameH, 720),
                                         makePreview(srRgb, outW, outH, 720), cropOS, cropS, frames, outW, outH);

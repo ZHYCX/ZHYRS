@@ -2,6 +2,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <cmath>
+#include <algorithm>
 #include <android/log.h>
 
 #include "net.h"
@@ -93,7 +95,7 @@ static void positionsFor(int len, int T, int stride, std::vector<int>& out) {
 }
 
 // 瓦片超分 + 无缝拼贴：单次模型推理只在 256x256 小瓦片上跑，显存占用恒定
-static jbyteArray processFrameInternal(JNIEnv* env, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH) {
+static jbyteArray processFrameInternal(JNIEnv* env, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH, jfloat softening) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_net) return nullptr;
 
@@ -215,6 +217,74 @@ static jbyteArray processFrameInternal(JNIEnv* env, jbyteArray jrgb, jint w, jin
         ncnn::resize_bilinear_c3(nativeOut.data(), nativeW, nativeH, finalRgb.data(), outW, outH);
     }
 
+    // 柔化去锐化过冲：高斯去光晕 + 原图双线性参考回混
+    const float soft = std::min(0.85f, std::max(0.f, (float)softening));
+    if (soft > 0.001f) {
+        const int pixels = outW * outH;
+        std::vector<float> srF((size_t)pixels * 3);
+        for (int i = 0; i < pixels * 3; i++) srF[i] = (float)finalRgb[i] * (1.f / 255.f);
+
+        const float sigma = 1.05f;
+        float kw[7], ksum = 0.f;
+        for (int k = 0; k < 7; k++) {
+            float d = (float)(k - 3);
+            kw[k] = std::exp(-(d * d) / (2.f * sigma * sigma));
+            ksum += kw[k];
+        }
+        for (int k = 0; k < 7; k++) kw[k] /= ksum;
+
+        std::vector<float> tmp((size_t)pixels * 3);
+        const int strideF = outW * 3;
+        for (int y = 0; y < outH; y++) {
+            const float* row = srF.data() + (size_t)y * strideF;
+            float* dst = tmp.data() + (size_t)y * strideF;
+            for (int x = 0; x < outW; x++) {
+                float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+                for (int k = 0; k < 7; k++) {
+                    int xx = std::min(outW - 1, std::max(0, x + k - 3));
+                    const float* p = row + xx * 3;
+                    s0 += p[0] * kw[k]; s1 += p[1] * kw[k]; s2 += p[2] * kw[k];
+                }
+                dst[x * 3] = s0; dst[x * 3 + 1] = s1; dst[x * 3 + 2] = s2;
+            }
+        }
+
+        const float wb = 0.8f * soft, wo = 0.35f * soft, wr = std::max(0.f, 1.f - wb - wo);
+        const float stepX = (float)w / (float)outW, stepY = (float)h / (float)outH;
+        for (int y = 0; y < outH; y++) {
+            float fy = (y + 0.5f) * stepY - 0.5f;
+            int sy0 = std::max(0, std::min(h - 1, (int)std::floor(fy)));
+            int sy1 = std::min(h - 1, sy0 + 1);
+            float wy = std::max(0.f, std::min(1.f, fy - std::floor(fy)));
+            const unsigned char* r0 = buf.data() + (size_t)sy0 * w * 3;
+            const unsigned char* r1 = buf.data() + (size_t)sy1 * w * 3;
+            unsigned char* dstRow = finalRgb.data() + (size_t)y * outW * 3;
+            for (int x = 0; x < outW; x++) {
+                const int o = y * strideF + x * 3;
+                float b0 = 0.f, b1 = 0.f, b2 = 0.f;
+                for (int k = 0; k < 7; k++) {
+                    int yy = std::min(outH - 1, std::max(0, y + k - 3));
+                    const float* p = tmp.data() + (size_t)yy * strideF + x * 3;
+                    b0 += p[0] * kw[k]; b1 += p[1] * kw[k]; b2 += p[2] * kw[k];
+                }
+                float fx = (x + 0.5f) * stepX - 0.5f;
+                int sx0 = std::max(0, std::min(w - 1, (int)std::floor(fx)));
+                int sx1 = std::min(w - 1, sx0 + 1);
+                float wx = std::max(0.f, std::min(1.f, fx - std::floor(fx)));
+                float rS = ((r0[sx0 * 3] * (1 - wx) + r0[sx1 * 3] * wx) * (1 - wy) + (r1[sx0 * 3] * (1 - wx) + r1[sx1 * 3] * wx) * wy) * (1.f / 255.f);
+                float gS = ((r0[sx0 * 3 + 1] * (1 - wx) + r0[sx1 * 3 + 1] * wx) * (1 - wy) + (r1[sx0 * 3 + 1] * (1 - wx) + r1[sx1 * 3 + 1] * wx) * wy) * (1.f / 255.f);
+                float bS = ((r0[sx0 * 3 + 2] * (1 - wx) + r0[sx1 * 3 + 2] * wx) * (1 - wy) + (r1[sx0 * 3 + 2] * (1 - wx) + r1[sx1 * 3 + 2] * wx) * wy) * (1.f / 255.f);
+
+                float r = wr * srF[o] + wb * b0 + wo * rS;
+                float g = wr * srF[o + 1] + wb * b1 + wo * gS;
+                float bl = wr * srF[o + 2] + wb * b2 + wo * bS;
+                dstRow[x * 3]     = (unsigned char)std::min(255.f, std::max(0.f, r * 255.f + 0.5f));
+                dstRow[x * 3 + 1] = (unsigned char)std::min(255.f, std::max(0.f, g * 255.f + 0.5f));
+                dstRow[x * 3 + 2] = (unsigned char)std::min(255.f, std::max(0.f, bl * 255.f + 0.5f));
+            }
+        }
+    }
+
     jbyteArray res = env->NewByteArray((jsize)finalRgb.size());
     if (res) env->SetByteArrayRegion(res, 0, (jsize)finalRgb.size(), reinterpret_cast<const jbyte*>(finalRgb.data()));
     return res;
@@ -279,9 +349,9 @@ Java_com_videosr_app_SRNative_probeModel(JNIEnv* env, jclass, jstring jparam, js
 
 // 对外 JNI 包装：任何 C++ 异常（bad_alloc、ncnn 内部异常等）都不让进程崩溃，返回 null 交由 Java 处理
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH) {
+Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH, jfloat softening) {
     try {
-        return processFrameInternal(env, jrgb, w, h, targetW, targetH);
+        return processFrameInternal(env, jrgb, w, h, targetW, targetH, softening);
     } catch (const std::bad_alloc&) {
         LOGE("processFrame caught std::bad_alloc");
         return nullptr;

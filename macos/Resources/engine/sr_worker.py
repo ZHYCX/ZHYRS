@@ -16,7 +16,7 @@ import signal
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 import coremltools as ct
 from coremltools.models import MLModel
 try:
@@ -272,6 +272,7 @@ def main():
     ap.add_argument("--max-duration", type=float, default=0.0)
     ap.add_argument("--preview-interval", type=int, default=6)
     ap.add_argument("--out-short-edge", type=int, default=0, help="目标输出短边像素，0 表示模型原生倍率")
+    ap.add_argument("--softening", type=float, default=0.35, help="锐度柔化强度：0=高锐原模型，0.35=均衡，0.65=自然")
     args = ap.parse_args()
 
     t_start = time.time()
@@ -363,9 +364,20 @@ def main():
             t_f0 = time.time()
             native_rgb, t_done, t_tot = tiler.upscale_rgb_bytes(raw)
             if (nsw, nsh) != (sw, sh):
-                out_rgb = Image.frombytes("RGB", (nsw, nsh), native_rgb).resize((sw, sh), Image.Resampling.LANCZOS).tobytes()
+                sr_full_img = Image.frombytes("RGB", (nsw, nsh), native_rgb).resize((sw, sh), Image.Resampling.LANCZOS)
             else:
-                out_rgb = native_rgb
+                sr_full_img = Image.frombytes("RGB", (sw, sh), native_rgb)
+            s_soft = min(0.85, max(0.0, args.softening))
+            if s_soft > 0.001:
+                # 高斯去边缘白边 + 原图双线性参考回混，消除 Real-ESRGAN 锐化过冲
+                blur_img = sr_full_img.filter(ImageFilter.GaussianBlur(radius=1.05))
+                src_up = Image.frombytes("RGB", (w, h), raw).resize((sw, sh), Image.Resampling.BILINEAR)
+                wb, wo = 0.8 * s_soft, 0.35 * s_soft
+                mix_aux = Image.blend(blur_img, src_up, wo / (wb + wo))
+                out_img = Image.blend(mix_aux, sr_full_img, 1.0 - (wb + wo))
+            else:
+                out_img = sr_full_img
+            out_rgb = out_img.tobytes()
             idx += 1
             try:
                 enc.stdin.write(out_rgb)

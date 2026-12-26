@@ -574,6 +574,7 @@ final class VideoSRViewModel: ObservableObject {
                     maxDuration: maxDur,
                     forceCPU: forceCPU,
                     targetShortEdge: targetSE,
+                    softening: SharpnessStyle.softening(forRaw: UserDefaults.standard.string(forKey: "vsr_sharpness_style")),
                     onMeta: { meta in
                         Task { @MainActor in
                             if self.isRunning {

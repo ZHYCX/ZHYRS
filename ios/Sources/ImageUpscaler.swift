@@ -63,6 +63,7 @@ final class ImageUpscaler {
     }
 
     func upscale(imageURL: URL, spec: SRModelSpec, mult: Double, forceCPU: Bool,
+                 softening: Float = 0,
                  cancelToken: CancelToken? = nil, onProgress: ((Double) -> Void)? = nil) async throws -> Result {
         try Task.checkCancellation()
         if cancelToken?.isCancelled == true { throw CancellationError() }
@@ -104,7 +105,7 @@ final class ImageUpscaler {
         let srBGRA = bgra.withUnsafeBufferPointer { srcBuf -> [UInt8] in
             guard let base = srcBuf.baseAddress else { return [] }
             return tiler.upscale(
-                bgra: base, bytesPerRow: w * 4,
+                bgra: base, bytesPerRow: w * 4, softening: softening,
                 isCancelled: { [weak cancelToken] in cancelToken?.isCancelled ?? false }
             ) { ratio in
                 onProgress?(0.05 + ratio * 0.88)

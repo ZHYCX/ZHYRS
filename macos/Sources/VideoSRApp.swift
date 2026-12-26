@@ -279,6 +279,9 @@ final class VideoSRViewModel: ObservableObject {
     }
     @Published var selectedDuration: DurationOption = DurationOption.all[0]
     @Published var selectedRes: ResolutionOption = ResolutionOption.all[1]
+    @Published var sharpnessIdx: Int = (UserDefaults.standard.object(forKey: "mac_sharpness_idx") as? Int) ?? 1 {
+        didSet { UserDefaults.standard.set(sharpnessIdx, forKey: "mac_sharpness_idx") }
+    }
     @Published var sourceW: Int = 1920
     @Published var sourceH: Int = 1080
     @Published var showLog: Bool = false
@@ -529,6 +532,7 @@ final class VideoSRViewModel: ObservableObject {
             "--max-duration", String(selectedDuration.seconds),
             "--preview-interval", "8",
             "--out-short-edge", String(selectedRes.shortEdge),
+            "--softening", String([0.65, 0.35, 0.0][max(0, min(2, sharpnessIdx))]),
         ]
         if let cPath = selectedModel.customPath {
             pArgs += ["--model-path", cPath, "--model-scale", String(selectedModel.scale),
@@ -1011,7 +1015,16 @@ struct ContentView: View {
                         .labelsHidden()
                         .pickerStyle(.radioGroup)
                         .tint(.primary)
-                        .tint(.primary)
+
+                        Text("锐度").font(.headline).padding(.top, 4)
+                        Picker("", selection: $vm.sharpnessIdx) {
+                            Text("自然").tag(0)
+                            Text("均衡").tag(1)
+                            Text("高锐").tag(2)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .disabled(vm.isRunning)
 
                         Spacer(minLength: 8)
 

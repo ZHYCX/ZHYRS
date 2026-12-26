@@ -189,6 +189,13 @@ struct CleanSRView: View {
     @State private var showModelSheet = false
     @State private var showPreviewSheet = false
 
+    @AppStorage("vsr_sharpness_style") private var sharpnessRaw: String = "balanced"
+    private let sharpnessOptions = [
+        CleanChipOption(id: "natural", title: "自然"),
+        CleanChipOption(id: "balanced", title: "均衡"),
+        CleanChipOption(id: "sharp", title: "高锐")
+    ]
+
     private let resOptions = [
         CleanChipOption(id: "720", title: "720P"),
         CleanChipOption(id: "1080", title: "1080P"),
@@ -339,6 +346,9 @@ struct CleanSRView: View {
                             }
                             paramRow("范围") {
                                 CleanChipGroup(options: durOptions, selection: durBinding)
+                            }
+                            paramRow("锐度") {
+                                CleanChipGroup(options: sharpnessOptions, selection: $sharpnessRaw)
                             }
                         }
                         .cleanCard()

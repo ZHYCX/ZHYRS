@@ -13,7 +13,7 @@ rm -rf "$BUILD"
 mkdir -p "$MACOS" "$RES/engine/models"
 
 echo "==> 编译 SwiftUI 主程序"
-PLUGDIR="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+PLUGDIR="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
 swiftc -O -parse-as-library -swift-version 5 \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libSwiftUIMacros.dylib" \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libObservationMacros.dylib" \
@@ -46,9 +46,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.2</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -90,13 +90,23 @@ cp -R "$COREML_VENV/"* "$SITE/"
 find "$SITE" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 rm -rf "$SITE/coremltools/test" "$SITE/coremltools/testing" 2>/dev/null || true
 
-# CoreML 模型包
+# CoreML 模型包（自动探测模型目录，支持环境变量 MODELS_HD_DIR 覆盖）
+MODELS_HD="${MODELS_HD_DIR:-}"
+if [ -z "$MODELS_HD" ]; then
+  for cand in "$ROOT/models_hd" "$ROOT/../../VideoSR/models_hd" "$ROOT/../models_hd"; do
+    if [ -d "$cand/realesr-general-x4v3_256.mlpackage" ]; then MODELS_HD="$cand"; break; fi
+  done
+fi
+if [ -z "$MODELS_HD" ] || [ ! -d "$MODELS_HD" ]; then
+  echo "未找到 models_hd 模型目录，请设置 MODELS_HD_DIR" >&2
+  exit 1
+fi
 mkdir -p "$RES/engine/models_coreml"
 rm -rf "$RES/engine/models" 2>/dev/null || true
-cp -R "$ROOT/models_hd/realesr-general-x4v3_256.mlpackage" "$RES/engine/models_coreml/"
-cp -R "$ROOT/models_hd/RealESRGAN_x2plus_256.mlpackage" "$RES/engine/models_coreml/"
-cp -R "$ROOT/models_hd/RealESRGAN_x4plus_256.mlpackage" "$RES/engine/models_coreml/"
-cp -R "$ROOT/models_hd/drct_l_webphoto_128.mlpackage" "$RES/engine/models_coreml/"
+cp -R "$MODELS_HD/realesr-general-x4v3_256.mlpackage" "$RES/engine/models_coreml/"
+cp -R "$MODELS_HD/RealESRGAN_x2plus_256.mlpackage" "$RES/engine/models_coreml/"
+cp -R "$MODELS_HD/RealESRGAN_x4plus_256.mlpackage" "$RES/engine/models_coreml/"
+cp -R "$MODELS_HD/drct_l_webphoto_128.mlpackage" "$RES/engine/models_coreml/"
 
 cp "$ROOT/Resources/engine/sr_worker.py" "$RES/engine/sr_worker.py"
 
@@ -106,6 +116,9 @@ if [ ! -f "$RES/runtime/bin/python3" ]; then
 fi
 
 echo "==> 生成应用图标"
+if [ -f "$ROOT/Resources/AppIcon.icns" ]; then
+  cp "$ROOT/Resources/AppIcon.icns" "$RES/AppIcon.icns"
+else
 ICONSET="$BUILD/AppIcon.iconset"
 mkdir -p "$ICONSET"
 ./.venv/bin/python - "$ICONSET" <<'PY'
@@ -157,6 +170,7 @@ for size in [16, 32, 128, 256, 512]:
     im2.save(f"{out}/icon_{size}x{size}@2x.png")
 PY
 iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
+fi
 
 echo "==> 清理扩展属性并做 ad-hoc 签名"
 xattr -cr "$APP" 2>/dev/null || true
@@ -165,6 +179,7 @@ codesign --force --deep --sign - "$APP"
 echo "==> 验证内置 Python 运行时"
 PYTHONHOME="$RES/runtime" PYTHONNOUSERSITE=1 "$RES/runtime/bin/python3" -c "from PIL import Image; from coremltools.models import MLModel; print('Bundled CoreML runtime OK')"
 
+if [ "${SKIP_INSTALL:-0}" != "1" ]; then
 echo "==> 安装到 /Applications/ZHYRS.app"
 rm -rf /Applications/ZHYRS.app
 cp -R "$APP" /Applications/ZHYRS.app
@@ -179,3 +194,7 @@ fi
 
 du -sh /Applications/ZHYRS.app
 echo "BUILD SUCCESS: /Applications/ZHYRS.app"
+else
+du -sh "$APP"
+echo "BUILD SUCCESS (pack only): $APP"
+fi

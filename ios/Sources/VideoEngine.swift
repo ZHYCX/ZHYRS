@@ -57,6 +57,7 @@ final class VideoEngine {
         maxDuration: Double,
         forceCPU: Bool = false,
         targetShortEdge: Int,
+        softening: Float = 0,
         onMeta: @escaping (EngineMeta) -> Void,
         onStage: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
@@ -219,7 +220,7 @@ final class VideoEngine {
                     return false
                 }
                 let bpr = CVPixelBufferGetBytesPerRow(pb)
-                let srBytes = tiler.upscale(bgra: base, bytesPerRow: bpr)
+                let srBytes = tiler.upscale(bgra: base, bytesPerRow: bpr, softening: softening)
                 idx += 1
 
                 // 预览图（首帧 + 每 8 帧，直接采样小图生成，避免复制全尺寸大图）

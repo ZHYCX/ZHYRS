@@ -79,6 +79,25 @@ struct SRModelSpec: Identifiable, Hashable {
     ]
 }
 
+/// 锐度风格：抑制 GAN 模型的边缘白边与颗粒过冲
+enum SharpnessStyle: String {
+    case natural = "natural"
+    case balanced = "balanced"
+    case sharp = "sharp"
+
+    var softening: Float {
+        switch self {
+        case .natural: return 0.65
+        case .balanced: return 0.35
+        case .sharp: return 0.0
+        }
+    }
+
+    static func softening(forRaw raw: String?) -> Float {
+        (SharpnessStyle(rawValue: raw ?? "") ?? .balanced).softening
+    }
+}
+
 enum VideoSRError: LocalizedError {
     case modelMissing(String)
     case noVideoTrack
@@ -303,7 +322,7 @@ final class SRTiler {
         return top * (1 - wy) + bot * wy
     }
 
-    func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int, isCancelled: (() -> Bool)? = nil, onProgress: ((Double) -> Void)? = nil) -> [UInt8] {
+    func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int, softening: Float = 0, isCancelled: (() -> Bool)? = nil, onProgress: ((Double) -> Void)? = nil) -> [UInt8] {
         let w = width, h = height, T = tile, pW = pW, pH = pH
         let planeP = pW * pH
 
@@ -408,22 +427,117 @@ final class SRTiler {
         // 若在中途被取消，直接返回（调用方会检查取消标记并抛出 cancelled，不会编码这份数据）
         if isCancelled?() == true { return outBGRA }
 
-        // 输出 BGRA
-        acc.withUnsafeBufferPointer { accBuf in
-            wsum.withUnsafeBufferPointer { wsumBuf in
+        // 输出 BGRA（softening > 0 时做高斯去光晕 + 原图平滑参考回混，消除锐化过冲）
+        let s = min(0.85, max(0, softening))
+        if s <= 0.001 {
+            acc.withUnsafeBufferPointer { accBuf in
+                wsum.withUnsafeBufferPointer { wsumBuf in
+                    outBGRA.withUnsafeMutableBufferPointer { outBuf in
+                        let a = accBuf.baseAddress!, ws = wsumBuf.baseAddress!, o = outBuf.baseAddress!
+                        for i in 0..<outPixels {
+                            let w0 = ws[i]
+                            let inv = (w0.isFinite && w0 > 1e-6) ? (1.0 / w0) : 0
+                            let r = Self.toByte(a[i * 3] * inv)
+                            let g = Self.toByte(a[i * 3 + 1] * inv)
+                            let b = Self.toByte(a[i * 3 + 2] * inv)
+                            let oi = i * 4
+                            o[oi] = b
+                            o[oi + 1] = g
+                            o[oi + 2] = r
+                            o[oi + 3] = 255
+                        }
+                    }
+                }
+            }
+            return outBGRA
+        }
+
+        // 归一化并夹取到 0..1 写入 acc（覆盖累加值），减少边缘振铃
+        for i in 0..<outPixels {
+            let w0 = wsum[i]
+            let inv = (w0.isFinite && w0 > 1e-6) ? (1.0 / w0) : 0
+            for c in 0..<3 {
+                let v = acc[i * 3 + c] * inv
+                acc[i * 3 + c] = v < 0 ? 0 : (v > 1 ? 1 : v)
+            }
+        }
+        // 7-tap 可分离高斯（sigma = 1.05 输出像素），压制 GAN 边缘白边/颗粒
+        let sigma: Float = 1.05
+        var rawW = [Float](repeating: 0, count: 7)
+        var sumW: Float = 0
+        for k in 0..<7 {
+            let d = Float(k - 3)
+            let wk = exp(-(d * d) / (2 * sigma * sigma))
+            rawW[k] = wk
+            sumW += wk
+        }
+        let kw = rawW.map { $0 / sumW }
+        var scratch = [Float](repeating: 0, count: outPixels * 3)
+        let strideF = outWidth * 3
+        // 水平滤波 → scratch
+        acc.withUnsafeBufferPointer { aBuf in
+            scratch.withUnsafeMutableBufferPointer { tBuf in
+                kw.withUnsafeBufferPointer { kBuf in
+                    let a = aBuf.baseAddress!, t = tBuf.baseAddress!, kp = kBuf.baseAddress!
+                    for y in 0..<outHeight {
+                        let row = y * strideF
+                        for x in 0..<outWidth {
+                            let o = row + x * 3
+                            var s0: Float = 0, s1: Float = 0, s2: Float = 0
+                            for k in 0..<7 {
+                                let xx = min(outWidth - 1, max(0, x + k - 3))
+                                let io = row + xx * 3
+                                let wk = kp[k]
+                                s0 += a[io] * wk; s1 += a[io + 1] * wk; s2 += a[io + 2] * wk
+                            }
+                            t[o] = s0; t[o + 1] = s1; t[o + 2] = s2
+                        }
+                    }
+                }
+            }
+        }
+        // 垂直滤波 + 原图双线性参考 + 三路加权合成
+        let wb = 0.8 * s, wo = 0.35 * s, wr = max(0, 1 - wb - wo)
+        let stepX = Float(w) / Float(outWidth), stepY = Float(h) / Float(outHeight)
+        acc.withUnsafeBufferPointer { aBuf in
+            scratch.withUnsafeBufferPointer { tBuf in
                 outBGRA.withUnsafeMutableBufferPointer { outBuf in
-                    let a = accBuf.baseAddress!, ws = wsumBuf.baseAddress!, o = outBuf.baseAddress!
-                    for i in 0..<outPixels {
-                        let w0 = ws[i]
-                        let inv = (w0.isFinite && w0 > 1e-6) ? (1.0 / w0) : 0
-                        let r = Self.toByte(a[i * 3] * inv)
-                        let g = Self.toByte(a[i * 3 + 1] * inv)
-                        let b = Self.toByte(a[i * 3 + 2] * inv)
-                        let oi = i * 4
-                        o[oi] = b
-                        o[oi + 1] = g
-                        o[oi + 2] = r
-                        o[oi + 3] = 255
+                    let a = aBuf.baseAddress!, t = tBuf.baseAddress!, o = outBuf.baseAddress!
+                    for y in 0..<outHeight {
+                        let fy = (Float(y) + 0.5) * stepY - 0.5
+                        let sy0 = max(0, min(h - 1, Int(floor(fy))))
+                        let sy1 = min(h - 1, sy0 + 1)
+                        let wy = max(0, min(1, fy - Float(floor(fy))))
+                        let r0Ptr = bgra + sy0 * bytesPerRow
+                        let r1Ptr = bgra + sy1 * bytesPerRow
+                        for x in 0..<outWidth {
+                            let ci = (y * outWidth + x) * 3
+                            var bR: Float = 0, bG: Float = 0, bB: Float = 0
+                            for k in 0..<7 {
+                                let yy = min(outHeight - 1, max(0, y + k - 3))
+                                let io = yy * strideF + x * 3
+                                let wk = kw[k]
+                                bR += t[io] * wk; bG += t[io + 1] * wk; bB += t[io + 2] * wk
+                            }
+                            let fx = (Float(x) + 0.5) * stepX - 0.5
+                            let sx0 = max(0, min(w - 1, Int(floor(fx))))
+                            let sx1 = min(w - 1, sx0 + 1)
+                            let wx = max(0, min(1, fx - Float(floor(fx))))
+                            let p00 = r0Ptr + sx0 * 4, p01 = r0Ptr + sx1 * 4
+                            let p10 = r1Ptr + sx0 * 4, p11 = r1Ptr + sx1 * 4
+                            let sR = ((Float(p00[2]) * (1 - wx) + Float(p01[2]) * wx) * (1 - wy) + (Float(p10[2]) * (1 - wx) + Float(p11[2]) * wx) * wy) / 255.0
+                            let sG = ((Float(p00[1]) * (1 - wx) + Float(p01[1]) * wx) * (1 - wy) + (Float(p10[1]) * (1 - wx) + Float(p11[1]) * wx) * wy) / 255.0
+                            let sB = ((Float(p00[0]) * (1 - wx) + Float(p01[0]) * wx) * (1 - wy) + (Float(p10[0]) * (1 - wx) + Float(p11[0]) * wx) * wy) / 255.0
+
+                            let r = wr * a[ci] + wb * bR + wo * sR
+                            let g = wr * a[ci + 1] + wb * bG + wo * sG
+                            let bl = wr * a[ci + 2] + wb * bB + wo * sB
+                            let oi = (y * outWidth + x) * 4
+                            o[oi] = Self.toByte(bl)
+                            o[oi + 1] = Self.toByte(g)
+                            o[oi + 2] = Self.toByte(r)
+                            o[oi + 3] = 255
+                        }
                     }
                 }
             }

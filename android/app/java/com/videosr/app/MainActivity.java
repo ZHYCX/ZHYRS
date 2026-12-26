@@ -68,6 +68,9 @@ public class MainActivity extends Activity {
     private String srDisplayBase = "video";
     private int srSrcW = 1920, srSrcH = 1080, modelScale = 4, modelIndex = 0;
     private int srResIdx = 1, srDurIdx = 0;
+    private int srSharpIdx = 1, imgSharpIdx = 1;
+    private static final String[] SHARP_NAMES = {"自然", "均衡", "高锐"};
+    private static final float[] SHARP_SOFT = {0.65f, 0.35f, 0f};
     private String srScaleChoice = "auto";
     private boolean running = false, importingModel = false;
     private double testOverrideDur = -1;
@@ -83,7 +86,7 @@ public class MainActivity extends Activity {
     private ImageView srThumbIv;
     private TextView srNameTv, srDetailTv, srModelTv, srStageTv, srPctTv, srStatsTv, srEstTv, srResumeTv, srLogTv, srLogToggle;
     private TextView srTabMode0, srTabMode1, srPlayBtn, srShareBtn;
-    private LinearLayout srResRow, srScaleRow, srDurRow, srDoneRow;
+    private LinearLayout srResRow, srScaleRow, srDurRow, srSharpRow, srDoneRow;
     private Button srStartBtn;
     private ProgressBar srProgress;
     private CompareView srCompare;
@@ -115,7 +118,7 @@ public class MainActivity extends Activity {
     private int imgLoadSeq = 0;
     private TextView imgStageTv, imgResultTv, imgModelTv, imgPlayBtn, imgShareBtn;
     private Button imgStartBtn;
-    private LinearLayout imgScaleRow, imgDoneRow;
+    private LinearLayout imgScaleRow, imgSharpRow, imgDoneRow;
     private CompareView imgCompare;
     private Bitmap imgOrigP = null, imgSrP = null;
     private ImageView imgPreviewIv;
@@ -511,6 +514,8 @@ public class MainActivity extends Activity {
         addParamRow(pc, "倍率", srScaleRow);
         srDurRow = buildChipRow(SR_KIND_DUR);
         addParamRow(pc, "范围", srDurRow);
+        srSharpRow = buildChipRow(SR_KIND_SHARP);
+        addParamRow(pc, "锐度", srSharpRow);
         root.addView(pc);
 
         srStartBtn = mainBtn("开始超分");
@@ -602,18 +607,19 @@ public class MainActivity extends Activity {
         return sv;
     }
 
-    private static final int SR_KIND_RES = 1, SR_KIND_SCALE = 2, SR_KIND_DUR = 3;
+    private static final int SR_KIND_RES = 1, SR_KIND_SCALE = 2, SR_KIND_DUR = 3, SR_KIND_SHARP = 4;
 
     private LinearLayout buildChipRow(final int kind) {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
-        String[] labels = kind == SR_KIND_RES ? RES_LABELS : (kind == SR_KIND_SCALE ? SCALE_LABELS : DUR_LABELS);
+        String[] labels = kind == SR_KIND_RES ? RES_LABELS : (kind == SR_KIND_SCALE ? SCALE_LABELS : (kind == SR_KIND_DUR ? DUR_LABELS : SHARP_NAMES));
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             View.OnClickListener l = v -> {
                 if (kind == SR_KIND_RES) { srResIdx = idx; srScaleChoice = "auto"; }
                 else if (kind == SR_KIND_SCALE) { srScaleChoice = SCALE_KEYS[idx]; }
-                else { srDurIdx = idx; testOverrideDur = -1; prefs.edit().putInt("last_dur_idx", srDurIdx).apply(); }
+                else if (kind == SR_KIND_DUR) { srDurIdx = idx; testOverrideDur = -1; prefs.edit().putInt("last_dur_idx", srDurIdx).apply(); }
+                else { srSharpIdx = idx; prefs.edit().putInt("sr_sharp_idx", srSharpIdx).apply(); }
                 refreshSrChips(); updateSrEstText();
             };
             TextView chip = cleanChip(labels[i], false, l);
@@ -629,6 +635,7 @@ public class MainActivity extends Activity {
         refreshSrChipsOn(srResRow, SR_KIND_RES);
         refreshSrChipsOn(srScaleRow, SR_KIND_SCALE);
         refreshSrChipsOn(srDurRow, SR_KIND_DUR);
+        refreshSrChipsOn(srSharpRow, SR_KIND_SHARP);
     }
 
     private void refreshSrChipsOn(LinearLayout row, int kind) {
@@ -637,7 +644,8 @@ public class MainActivity extends Activity {
             boolean sel = false;
             if (kind == SR_KIND_RES) sel = srScaleChoice.equals("auto") && srResIdx == i;
             else if (kind == SR_KIND_SCALE) sel = srScaleChoice.equals(SCALE_KEYS[i]);
-            else sel = srDurIdx == i;
+            else if (kind == SR_KIND_DUR) sel = srDurIdx == i;
+            else sel = srSharpIdx == i;
             styleChip((TextView) row.getChildAt(i), sel);
         }
     }
@@ -785,7 +793,7 @@ public class MainActivity extends Activity {
             try {
                 File f = srDirectFile != null ? srDirectFile : new File(VideoProcessor.findVideoPath(this, srVideoUri));
                 final String baseName = srDirectFile != null ? srDirectFile.getName().replaceAll("\\.[^.]+$", "") : srDisplayBase;
-                VideoProcessor.run(this, f, baseName, modelBase, mScale, maxDur, tse, new VideoProcessor.Callback() {
+                VideoProcessor.run(this, f, baseName, modelBase, mScale, maxDur, tse, SHARP_SOFT[srSharpIdx], new VideoProcessor.Callback() {
                     @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
                     @Override public void onProgress(double pct, int done, int total, double fps, double etaSec, long elapsedSec, String stage) {
                         runOnUiThread(() -> {
@@ -1171,6 +1179,21 @@ public class MainActivity extends Activity {
         imgModelTv.setOnClickListener(v -> { if (!imgRunning) showModelSelectDialog(true); });
         mRow.addView(imgModelTv, new LinearLayout.LayoutParams(-1, dp(32)));
         addParamRow(pc, "模型", mRow);
+
+        imgSharpRow = new LinearLayout(this);
+        imgSharpRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < SHARP_NAMES.length; i++) {
+            final int idx = i;
+            TextView c = cleanChip(SHARP_NAMES[i], imgSharpIdx == i, v -> {
+                imgSharpIdx = idx;
+                prefs.edit().putInt("img_sharp_idx", imgSharpIdx).apply();
+                refreshImgSharpChips();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            imgSharpRow.addView(c, lp);
+        }
+        addParamRow(pc, "锐度", imgSharpRow);
         root.addView(pc);
 
         imgStartBtn = mainBtn("开始无损放大");
@@ -1209,6 +1232,13 @@ public class MainActivity extends Activity {
     private void refreshImgScaleChips() {
         String[] sKeys = {"2", "4", "native"};
         for (int i = 0; i < 3; i++) styleChip((TextView) imgScaleRow.getChildAt(i), imgScaleKey.equals(sKeys[i]));
+    }
+
+    private void refreshImgSharpChips() {
+        if (imgSharpRow == null) return;
+        for (int i = 0; i < imgSharpRow.getChildCount(); i++) {
+            styleChip((TextView) imgSharpRow.getChildAt(i), imgSharpIdx == i);
+        }
     }
 
     private void pickImage(boolean fileMode) {
@@ -1331,8 +1361,8 @@ public class MainActivity extends Activity {
                 });
             }
         };
-        if (imgOrigP != null) ImageUpscaleProcessor.runWithBitmap(this, imgOrigP, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, cb);
-        else ImageUpscaleProcessor.run(this, imgUri, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, cb);
+        if (imgOrigP != null) ImageUpscaleProcessor.runWithBitmap(this, imgOrigP, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, SHARP_SOFT[imgSharpIdx], cb);
+        else ImageUpscaleProcessor.run(this, imgUri, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, SHARP_SOFT[imgSharpIdx], cb);
     }
 
     // ==================== 第 3 页：设置 ====================
@@ -1469,7 +1499,10 @@ public class MainActivity extends Activity {
 
         srResIdx = Math.max(0, Math.min(RES_SHORT_EDGES.length - 1, prefs.getInt("last_res_idx", 1)));
         srDurIdx = Math.max(0, Math.min(3, prefs.getInt("last_dur_idx", 0)));
+        srSharpIdx = Math.max(0, Math.min(2, prefs.getInt("sr_sharp_idx", 1)));
+        imgSharpIdx = Math.max(0, Math.min(2, prefs.getInt("img_sharp_idx", 1)));
         refreshSrChips();
+        refreshImgSharpChips();
 
         imgModelId = prefs.getString("img_model_base", BUILTIN_MODELS[0][0]);
         for (String[] m : modelItems) if (m[0].equals(imgModelId)) { imgModelScale = Integer.parseInt(m[1]); imgModelTv.setText(m[2]); }

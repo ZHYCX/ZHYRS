@@ -529,6 +529,7 @@ struct ImageUpscaleTabView: View {
     @State private var outputURL: URL?
     @State private var resultInfo = ""
     @State private var scaleKey: String = "4"
+    @AppStorage("vsr_sharpness_style") private var sharpnessRaw: String = "balanced"
     @State private var modelId: String = SRModelSpec.all[0].id
     @State private var isRunning = false
     @State private var percent: Double = 0
@@ -548,6 +549,11 @@ struct ImageUpscaleTabView: View {
 
     private let scaleOptions = [
         CleanChipOption(id: "2", title: "2×"), CleanChipOption(id: "4", title: "4×"), CleanChipOption(id: "native", title: "原生")
+    ]
+    private let sharpnessOptions = [
+        CleanChipOption(id: "natural", title: "自然"),
+        CleanChipOption(id: "balanced", title: "均衡"),
+        CleanChipOption(id: "sharp", title: "高锐")
     ]
     private var models: [SRModelSpec] { sharedVM.allModels }
     private var otherTaskRunning: Bool { lifecycle.isBusy && !isRunning }
@@ -614,6 +620,10 @@ struct ImageUpscaleTabView: View {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 CleanChipGroup(options: scaleOptions, selection: $scaleKey)
+                            }
+                            HStack(spacing: 8) {
+                                Text("锐度").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                CleanChipGroup(options: sharpnessOptions, selection: $sharpnessRaw)
                             }
                             HStack(spacing: 8) {
                                 Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -817,6 +827,7 @@ struct ImageUpscaleTabView: View {
             operation: { progress in
                 try await ImageUpscaler().upscale(
                     imageURL: input, spec: spec, mult: mult, forceCPU: sharedVM.forceCPUStable,
+                    softening: SharpnessStyle.softening(forRaw: sharpnessRaw),
                     cancelToken: token,
                     onProgress: { ratio in
                         progress(percent: ratio * 100, stage: ratio < 0.94 ? "AI 推理放大中" : "正在写入无损 PNG")
