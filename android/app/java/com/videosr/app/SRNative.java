@@ -5,7 +5,7 @@ public class SRNative {
         System.loadLibrary("ncnn");
         System.loadLibrary("videosr_sr");
     }
-    public static native String initModel(String paramPath, String binPath, boolean useGpu, String inputName);
-    public static native byte[] processFrame(byte[] rgbBytes, int width, int height);
+    public static native String initModel(String paramPath, String binPath, boolean useGpu, String inputName, int scale);
+    public static native byte[] processFrame(byte[] rgbBytes, int width, int height, int outW, int outH);
     public static native String backendInfo();
 }

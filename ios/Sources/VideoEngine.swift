@@ -54,6 +54,7 @@ final class VideoEngine {
         output: URL,
         spec: SRModelSpec,
         maxDuration: Double,
+        targetShortEdge: Int,
         onMeta: @escaping (EngineMeta) -> Void,
         onStage: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
@@ -77,8 +78,14 @@ final class VideoEngine {
         let w = max(2, Int(naturalSize.width) & ~1)
         let h = max(2, Int(naturalSize.height) & ~1)
         let scale = spec.scale
-        let sw = w * scale
-        let sh = h * scale
+        var sw = w * scale
+        var sh = h * scale
+        if targetShortEdge > 0 {
+            let minSide = Double(max(1, min(w, h)))
+            let f = Double(targetShortEdge) / minSide
+            sw = Int((Double(w) * f).rounded()) & ~1
+            sh = Int((Double(h) * f).rounded()) & ~1
+        }
 
         var effDuration = duration
         if maxDuration > 0 && (effDuration <= 0 || maxDuration < effDuration) {
@@ -91,7 +98,7 @@ final class VideoEngine {
         guard let modelURL = Bundle.main.url(forResource: spec.resource, withExtension: "mlmodelc") else {
             throw VideoSRError.modelMissing(spec.resource)
         }
-        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h)
+        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h, targetW: sw, targetH: sh)
         onLog("[模型加载] \(spec.title) 已就绪（权重 \(spec.weightMB)），每帧切分为 \(tiler.tileCount) 个 256×256 瓦片送 ANE 推理")
 
         let meta = EngineMeta(
@@ -194,7 +201,7 @@ final class VideoEngine {
                 lastPreview = idx
                 if let preview = Self.makePreviews(
                     origBase: base, origW: w, origH: h, origBpr: bpr,
-                    srBytes: srBytes, srW: sw, srH: sh, scale: scale
+                    srBytes: srBytes, srW: sw, srH: sh
                 ) {
                     onPreview(preview)
                 }
@@ -324,7 +331,7 @@ final class VideoEngine {
 
     private static func makePreviews(
         origBase: UnsafePointer<UInt8>, origW: Int, origH: Int, origBpr: Int,
-        srBytes: [UInt8], srW: Int, srH: Int, scale: Int
+        srBytes: [UInt8], srW: Int, srH: Int
     ) -> PreviewImages? {
         guard let origImg = bgraImage(base: origBase, width: origW, height: origH, bytesPerRow: origBpr),
               let srImg = bgraImage(bytes: srBytes, width: srW, height: srH) else { return nil }
@@ -340,15 +347,16 @@ final class VideoEngine {
         let ch = max(32, min(180, origH / 2))
         let cx = (origW - cw) / 2
         let cy = max(0, (origH - ch) / 2 - origH / 10)
-        let dW = cw * scale
-        let dH = ch * scale
+        let rw = Double(srW) / Double(origW), rh = Double(srH) / Double(origH)
+        let dW = max(16, Int(Double(cw) * rw))
+        let dH = max(16, Int(Double(ch) * rh))
         var cropOrigImg: CGImage? = nil
         var cropSrImg: CGImage? = nil
         if let oc = origImg.cropping(to: CGRect(x: cx, y: cy, width: cw, height: ch)) {
             cropOrigImg = resized(oc, to: dW, to: dH, nearest: true)
         }
-        let sx = cx * scale
-        let sy = cy * scale
+        let sx = Int(Double(cx) * rw)
+        let sy = Int(Double(cy) * rh)
         let sCropW = max(16, min(dW, srW - sx))
         let sCropH = max(16, min(dH, srH - sy))
         if let sc = srImg.cropping(to: CGRect(x: sx, y: sy, width: sCropW, height: sCropH)) {

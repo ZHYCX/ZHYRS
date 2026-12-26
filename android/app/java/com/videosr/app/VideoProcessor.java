@@ -36,7 +36,7 @@ public class VideoProcessor {
     public interface Callback {
         void onLog(String line);
         void onProgress(double percent, int done, int total, double fps, double etaSec, long elapsedSec, String stage);
-        void onPreview(Bitmap orig, Bitmap sr, int frameIdx, int outW, int outH);
+        void onPreview(Bitmap orig, Bitmap sr, Bitmap cropOrig, Bitmap cropSr, int frameIdx, int outW, int outH);
         void onDone(Uri contentUri, String displayPath, int frames, double elapsedSec, double sizeMB);
         void onError(String message);
     }
@@ -136,31 +136,63 @@ public class VideoProcessor {
         return out;
     }
 
-    private static Bitmap makePreview(byte[] rgb, int w, int h, int maxW) {
-        int scaleDiv = Math.max(1, w / maxW);
-        int pw = Math.max(1, (w / scaleDiv) & ~1);
-        int ph = Math.max(1, (h / scaleDiv) & ~1);
+    private static byte[] subRgb(byte[] src, int w, int x0, int y0, int cw, int ch) {
+        byte[] out = new byte[cw * ch * 3];
+        for (int yy = 0; yy < ch; yy++) {
+            int from = ((y0 + yy) * w + x0) * 3;
+            System.arraycopy(src, from, out, yy * cw * 3, cw * 3);
+        }
+        return out;
+    }
+
+    private static Bitmap bytesToBitmap(byte[] rgb, int w, int h) {
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        // RGB bytes -> int[] colors
         int[] colors = new int[w * h];
         for (int i = 0, p = 0; i < colors.length; i++, p += 3) {
             colors[i] = 0xff000000 | ((rgb[p] & 0xff) << 16) | ((rgb[p + 1] & 0xff) << 8) | (rgb[p + 2] & 0xff);
         }
         bmp.setPixels(colors, 0, w, 0, 0, w, h);
-        if (pw != w || ph != h) {
-            Bitmap scaled = Bitmap.createScaledBitmap(bmp, pw, ph, true);
-            bmp.recycle();
-            return scaled;
-        }
         return bmp;
     }
 
+    private static Bitmap scaleMax(Bitmap bmp, int maxW, boolean filter) {
+        if (bmp.getWidth() <= maxW) return bmp;
+        int nh = Math.max(1, (int) Math.round(bmp.getHeight() * (double) maxW / bmp.getWidth()));
+        Bitmap scaled = Bitmap.createScaledBitmap(bmp, maxW, nh, filter);
+        bmp.recycle();
+        return scaled;
+    }
+
+    private static Bitmap makePreview(byte[] rgb, int w, int h, int maxW) {
+        return scaleMax(bytesToBitmap(rgb, w, h), maxW, true);
+    }
+
     public static File currentInputFile = null;
+    public static volatile boolean forceCpu = false;
+
+    // 崩溃哨兵：任务开始时写标记文件，正常结束或异常捕获后删除；
+    // 若发生原生崩溃（SIGSEGV 等），文件会残留，下次启动自动切换 CPU 稳定模式
+    public static boolean hadUncleanRun(Context ctx) {
+        try {
+            File f = new File(ctx.getFilesDir(), "task_running.flag");
+            if (f.exists()) { f.delete(); return true; }
+        } catch (Exception ignored) {}
+        return false;
+    }
+    private static void writeFlag(Context ctx) {
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(new File(ctx.getFilesDir(), "task_running.flag"))) {
+            o.write(1);
+        } catch (Exception ignored) {}
+    }
+    private static void clearFlag(Context ctx) {
+        try { new File(ctx.getFilesDir(), "task_running.flag").delete(); } catch (Exception ignored) {}
+    }
 
     public static void run(Context ctx, File inputFile, String displayBaseName,
                            String modelBase, int scale, double maxDurationSec,
-                           Callback cb) {
+                           int targetShortEdge, Callback cb) {
         runningCancel = false;
+        writeFlag(ctx);
         long tStart = System.currentTimeMillis();
         MediaCodec decoder = null;
         MediaCodec encoder = null;
@@ -210,17 +242,25 @@ public class VideoProcessor {
             }
             if (videoTrackIdx < 0) throw new Exception("未找到视频轨道");
 
-            int srcW = (rotation == 90 || rotation == 270) ? (codedH & ~1) : (codedW & ~1);
-            int srcH = (rotation == 90 || rotation == 270) ? (codedW & ~1) : (codedH & ~1);
+            final int cwEven = codedW & ~1;
+            final int chEven = codedH & ~1;
+            final int srcW = (rotation == 90 || rotation == 270) ? chEven : cwEven;
+            final int srcH = (rotation == 90 || rotation == 270) ? cwEven : chEven;
             int outW = srcW * scale;
             int outH = srcH * scale;
+            if (targetShortEdge > 0) {
+                double minSide = Math.min(srcW, srcH);
+                double f = targetShortEdge / minSide;
+                outW = ((int) Math.round(srcW * f)) & ~1;
+                outH = ((int) Math.round(srcH * f)) & ~1;
+            }
             double effDurSec = durationMs / 1000.0;
             if (maxDurationSec > 0 && (effDurSec <= 0 || maxDurationSec < effDurSec)) effDurSec = maxDurationSec;
             int totalFrames = effDurSec > 0 ? Math.max(1, (int) Math.round(effDurSec * fps)) : 0;
             long maxTimeUs = maxDurationSec > 0 ? (long) (maxDurationSec * 1_000_000L) : Long.MAX_VALUE;
 
-            cb.onLog(String.format(Locale.US, "分辨率 %d×%d → AI 超分后 %d×%d @ %dfps，预计 %d 帧",
-                    srcW, srcH, outW, outH, fps, totalFrames));
+            cb.onLog(String.format(Locale.US, "输入 %d×%d → AI 原生 %d×%d → 目标输出 %d×%d @ %dfps，预计 %d 帧",
+                    srcW, srcH, srcW * scale, srcH * scale, outW, outH, fps, totalFrames));
 
             // 音频轨道探测（用于 muxer 添加音轨）
             MediaFormat audioFormat = null;
@@ -256,15 +296,15 @@ public class VideoProcessor {
             }
             boolean isEmu = Build.FINGERPRINT.contains("generic") || Build.FINGERPRINT.contains("emulator")
                     || Build.MODEL.contains("Emulator") || Build.HARDWARE.contains("ranchu") || Build.HARDWARE.contains("goldfish");
-            boolean useGpu = !isEmu;
+            boolean useGpu = !isEmu && !forceCpu;
             String inputName = "data";
-            cb.onLog("推理设备策略：" + (isEmu ? "检测到模拟器，使用 CPU 多线程避免虚拟显卡兼容问题" : "真机启用 Vulkan GPU 加速"));
+            cb.onLog("推理设备策略：" + (isEmu ? "检测到模拟器，使用 CPU 多线程避免虚拟显卡兼容问题" : (forceCpu ? "稳定 CPU 模式" : "真机启用 Vulkan GPU 加速（256 瓦片低显存）")));
             String backend = SRNative.initModel(
                     new File(modelDir, modelBase + ".param").getAbsolutePath(),
                     new File(modelDir, modelBase + ".bin").getAbsolutePath(),
-                    useGpu, inputName);
+                    useGpu, inputName, scale);
             if (backend == null) throw new Exception("AI 模型加载失败");
-            cb.onLog("AI 模型就绪！推理后端：" + backend);
+            cb.onLog("AI 模型就绪！推理后端：" + backend + "，采用 256×256 瓦片逐块超分（低内存占用）");
 
             // 配置编码器（OpenGL Surface 输入）
             File outFile = new File(ctx.getCacheDir(), "output_" + System.currentTimeMillis() + ".mp4");
@@ -337,21 +377,16 @@ public class VideoProcessor {
                             int cw = img.getWidth();
                             int ch = img.getHeight();
                             img.close();
-                            if (cw != srcW || ch != srcH) {
-                                // 居中或左上角裁剪到偶数尺寸
-                                byte[] cropped = new byte[srcW * srcH * 3];
-                                for (int yy = 0; yy < srcH; yy++) {
-                                    System.arraycopy(rgb, (yy * cw) * 3, cropped, yy * srcW * 3, srcW * 3);
-                                }
-                                rgb = cropped;
+                            if (cw != cwEven || ch != chEven) {
+                                // 按编码尺寸裁剪到偶数
+                                rgb = subRgb(rgb, cw, 0, 0, cwEven, chEven);
                             }
                             if (rotation != 0) {
-                                byte[] rot = rotateRGB(rgb, srcW, srcH, rotation);
-                                rgb = rot;
+                                rgb = rotateRGB(rgb, cwEven, chEven, rotation);
                             }
 
                             long tF = System.currentTimeMillis();
-                            byte[] srRgb = SRNative.processFrame(rgb, srcW, srcH);
+                            byte[] srRgb = SRNative.processFrame(rgb, srcW, srcH, outW, outH);
                             long frameMs = System.currentTimeMillis() - tF;
                             if (srRgb == null) throw new Exception("第 " + (frames + 1) + " 帧 AI 推理返回空");
 
@@ -366,8 +401,20 @@ public class VideoProcessor {
                             cb.onProgress(pct, frames, totalFrames, avgFps, eta, (long) elapsedSec, "AI 超分推理中 (" + frameMs + "ms/帧)");
 
                             if (frames == 1 || frames % 8 == 0 || (totalFrames > 0 && frames == totalFrames)) {
+                                int ccw = Math.min(240, srcW / 2);
+                                int cch = Math.min(180, srcH / 2);
+                                int ccx = (srcW - ccw) / 2;
+                                int ccy = Math.max(0, (srcH - cch) / 2 - srcH / 10);
+                                byte[] coBytes = subRgb(rgb, srcW, ccx, ccy, ccw, cch);
+                                Bitmap cropO = bytesToBitmap(coBytes, ccw, cch);
+                                Bitmap cropOS = Bitmap.createScaledBitmap(cropO, ccw * scale, cch * scale, false);
+                                cropO.recycle();
+                                int scx = ccx * scale, scy = ccy * scale;
+                                int scw = Math.min(ccw * scale, outW - scx), sch = Math.min(cch * scale, outH - scy);
+                                byte[] csBytes = subRgb(srRgb, outW, scx, scy, scw, sch);
+                                Bitmap cropS = scaleMax(bytesToBitmap(csBytes, scw, sch), 360, true);
                                 cb.onPreview(makePreview(rgb, srcW, srcH, 720),
-                                        makePreview(srRgb, outW, outH, 720), frames, outW, outH);
+                                        makePreview(srRgb, outW, outH, 720), scaleMax(cropOS, 360, false), cropS, frames, outW, outH);
                             }
                             if (frames % 30 == 0 || frames == 1) {
                                 cb.onLog(String.format(Locale.US, "第 %d/%d 帧完成 | 平均 %.1f 帧/秒 | 单帧推理 %dms | 预计剩余 %.0f 秒",
@@ -488,7 +535,7 @@ public class VideoProcessor {
             cb.onLog("正在将成品写入相册 Movies/VideoSR …");
             double sizeMB = outFile.length() / 1024.0 / 1024.0;
             String timeStamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-            String fileName = (displayBaseName != null ? displayBaseName : "video") + "_AI超分_" + scale + "x_" + timeStamp + ".mp4";
+            String fileName = (displayBaseName != null ? displayBaseName : "video") + "_AI超分_" + outW + "x" + outH + "_" + timeStamp + ".mp4";
 
             ContentValues values = new ContentValues();
             values.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
@@ -523,7 +570,7 @@ public class VideoProcessor {
         } catch (CancelException ce) {
             cb.onLog("任务已被用户取消。");
             cb.onError("已取消任务");
-        } catch (Exception e) {
+        } catch (Throwable e) {
             android.util.Log.e("VideoSRApp", "VideoSR 处理异常堆栈", e);
             String msg = (e.getMessage() != null && !e.getMessage().isEmpty()) ? e.getMessage() : e.toString();
             cb.onLog("处理出错：" + msg);
@@ -536,6 +583,7 @@ public class VideoProcessor {
             try { if (audioExtractor != null) audioExtractor.release(); } catch (Exception ignored) {}
             try { if (muxer != null && muxerStarted) muxer.release(); } catch (Exception ignored) {}
             try { if (glSurface != null) glSurface.release(); } catch (Exception ignored) {}
+            clearFlag(ctx);
         }
     }
 }

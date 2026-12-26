@@ -14,27 +14,27 @@ struct SRModelSpec: Identifiable, Hashable {
     static let all: [SRModelSpec] = [
         SRModelSpec(
             id: "general-4x",
-            title: "通用高画质增强",
-            badge: "推荐 · 最快",
-            detail: "RealESR-general-x4v3 · 4 倍放大 · 专为真实画面降噪锐化训练，速度最快",
+            title: "通用高清（推荐）",
+            badge: "推荐",
+            detail: "适合真人、风景和日常视频，细节清晰、速度最快",
             scale: 4,
             resource: "realesr-general-x4v3_256",
             weightMB: "4.9 MB"
         ),
         SRModelSpec(
             id: "x2plus-2x",
-            title: "官方完整版 x2plus",
-            badge: "2 倍 · 画质优",
-            detail: "RealESRGAN_x2plus · 完整 23 层残差网络 · 2 倍放大，细节自然、速度均衡",
+            title: "高画质均衡",
+            badge: "均衡",
+            detail: "完整 23 层残差网络，细节自然，适合中长视频",
             scale: 2,
             resource: "RealESRGAN_x2plus_256",
             weightMB: "67 MB"
         ),
         SRModelSpec(
             id: "x4plus-4x",
-            title: "官方极致画质 x4plus",
-            badge: "4 倍 · 最慢",
-            detail: "RealESRGAN_x4plus · 完整 23 层残差网络 · 4 倍放大，细节最强但耗时最长",
+            title: "极致精修",
+            badge: "最慢",
+            detail: "官方最高画质模型，细节最强但速度慢，适合短片精修",
             scale: 4,
             resource: "RealESRGAN_x4plus_256",
             weightMB: "67 MB"
@@ -80,8 +80,15 @@ private final class SRInputProvider: MLFeatureProvider {
     }
 }
 
-/// 将任意尺寸帧切分为 256×256 瓦片送 CoreML（ANE / GPU）推理，再带羽化权重无缝拼贴
+/// 将任意尺寸帧切分为 256×256 瓦片送 CoreML 推理，羽化后直接拼贴到用户指定的目标分辨率
 final class SRTiler {
+    private struct TilePlan {
+        let x0: Int, y0: Int          // 输入坐标
+        let tx0: Int, ty0: Int        // 目标输出坐标
+        let tw: Int, th: Int          // 目标区域宽高
+        let win: [Float]              // tw * th 权重
+    }
+
     private let model: MLModel
     private let inputName: String
     private let outputName: String
@@ -98,22 +105,18 @@ final class SRTiler {
     private let tile: Int
     private let pW: Int
     private let pH: Int
-    private let oh: Int
-    private let ow: Int
-    private let coords: [(Int, Int)]
-    private let win: [Float]
+    private let plans: [TilePlan]
     private var padded: [Float]
     private var acc: [Float]
     private var wsum: [Float]
     private var outBGRA: [UInt8]
 
-    init(modelURL: URL, scale: Int, width: Int, height: Int, tile: Int = 256, stride: Int = 224) throws {
+    init(modelURL: URL, scale: Int, width: Int, height: Int, targetW: Int, targetH: Int, tile: Int = 256, stride: Int = 224) throws {
         let cfg = MLModelConfiguration()
         #if targetEnvironment(simulator)
-        // iOS 模拟器没有 ANE / Metal 后端，走 CPU；真机自动使用神经网络引擎
-        cfg.computeUnits = .cpuOnly
+        cfg.computeUnits = .cpuOnly   // 模拟器没有 ANE，走 CPU
         #else
-        cfg.computeUnits = .all
+        cfg.computeUnits = .all       // 真机使用苹果神经网络引擎
         #endif
         let m = try MLModel(contentsOf: modelURL, configuration: cfg)
         self.model = m
@@ -124,14 +127,14 @@ final class SRTiler {
         self.scale = scale
         self.width = width
         self.height = height
-        self.outWidth = width * scale
-        self.outHeight = height * scale
+        self.outWidth = targetW
+        self.outHeight = targetH
         self.tile = tile
         self.pW = max(width, tile)
         self.pH = max(height, tile)
 
-        if self.outWidth * self.outHeight > 12_000_000 {
-            throw VideoSRError.outputTooLarge(self.outWidth, self.outHeight)
+        if targetW * targetH > 16_000_000 {
+            throw VideoSRError.outputTooLarge(targetW, targetH)
         }
 
         func positions(_ length: Int) -> [Int] {
@@ -142,36 +145,42 @@ final class SRTiler {
         }
         let xs = positions(width)
         let ys = positions(height)
-        var c: [(Int, Int)] = []
-        for y in ys { for x in xs { c.append((x, y)) } }
-        self.coords = c
-        self.tileCount = c.count
-
-        let o = tile * scale
-        self.oh = o
-        self.ow = o
-        let ov = max(1, (tile - stride) * scale)
-        var wx = [Float](repeating: 1.0, count: o)
-        if ov > 1 {
-            for i in 0..<ov {
-                let t = Float(i) / Float(ov - 1)
-                let v = 0.05 + (1.0 - 0.05) * t
-                wx[i] = v
-                wx[o - ov + i] = 1.0 - (v - 0.05)
+        var list: [TilePlan] = []
+        for y0 in ys {
+            for x0 in xs {
+                let tx0 = min(targetW - 1, Int((Double(x0) * Double(targetW) / Double(width)).rounded()))
+                let ty0 = min(targetH - 1, Int((Double(y0) * Double(targetH) / Double(height)).rounded()))
+                let tx1 = max(tx0 + 1, min(targetW, Int((Double(x0 + tile) * Double(targetW) / Double(width)).rounded())))
+                let ty1 = max(ty0 + 1, min(targetH, Int((Double(y0 + tile) * Double(targetH) / Double(height)).rounded())))
+                let tw = tx1 - tx0, th = ty1 - ty0
+                // 边缘羽化：边界处渐变，消除接缝
+                let ramp = max(1, Int(Double(min(tw, th)) * 0.14))
+                var wx = [Float](repeating: 1.0, count: tw)
+                for i in 0..<min(ramp, tw) {
+                    let t = Float(i + 1) / Float(ramp + 1)
+                    let v = 0.2 + 0.8 * t
+                    wx[i] = min(wx[i], v)
+                    wx[tw - 1 - i] = min(wx[tw - 1 - i], v)
+                }
+                var wy = [Float](repeating: 1.0, count: th)
+                for i in 0..<min(ramp, th) {
+                    let t = Float(i + 1) / Float(ramp + 1)
+                    let v = 0.2 + 0.8 * t
+                    wy[i] = min(wy[i], v)
+                    wy[th - 1 - i] = min(wy[th - 1 - i], v)
+                }
+                var win = [Float](repeating: 1, count: tw * th)
+                for r in 0..<th { for c in 0..<tw { win[r * tw + c] = wx[c] * wy[r] } }
+                list.append(TilePlan(x0: x0, y0: y0, tx0: tx0, ty0: ty0, tw: tw, th: th, win: win))
             }
         }
-        var w = [Float](repeating: 1.0, count: o * o)
-        for r in 0..<o {
-            for col in 0..<o {
-                w[r * o + col] = wx[col] * wx[r]
-            }
-        }
-        self.win = w
+        self.plans = list
+        self.tileCount = list.count
 
         self.padded = [Float](repeating: 0, count: 3 * self.pW * self.pH)
-        self.acc = [Float](repeating: 0, count: self.outWidth * self.outHeight * 3)
-        self.wsum = [Float](repeating: 0, count: self.outWidth * self.outHeight)
-        self.outBGRA = [UInt8](repeating: 255, count: self.outWidth * self.outHeight * 4)
+        self.acc = [Float](repeating: 0, count: targetW * targetH * 3)
+        self.wsum = [Float](repeating: 0, count: targetW * targetH)
+        self.outBGRA = [UInt8](repeating: 255, count: targetW * targetH * 4)
 
         let arr = try MLMultiArray(shape: [1, 3, NSNumber(value: tile), NSNumber(value: tile)], dataType: .float32)
         self.inputArr = arr
@@ -187,12 +196,26 @@ final class SRTiler {
         return x < n ? x : period - x
     }
 
-    /// 输入一帧 BGRA 像素缓冲，返回超分后的 BGRA 字节（outWidth × outHeight × 4）
+    /// 双线性从模型输出平面取一个像素
+    @inline(__always)
+    private func sample(_ src: UnsafePointer<Float32>, plane: Int, w: Int, h: Int, fx: Float, fy: Float, _ ch: Int) -> Float {
+        let x0 = max(0, min(w - 1, Int(floor(fx))))
+        let y0 = max(0, min(h - 1, Int(floor(fy))))
+        let x1 = min(w - 1, x0 + 1)
+        let y1 = min(h - 1, y0 + 1)
+        let wx = max(0, min(1, fx - Float(floor(fx))))
+        let wy = max(0, min(1, fy - Float(floor(fy))))
+        let o = ch * plane
+        let top = src[o + y0 * w + x0] * (1 - wx) + src[o + y0 * w + x1] * wx
+        let bot = src[o + y1 * w + x0] * (1 - wx) + src[o + y1 * w + x1] * wx
+        return top * (1 - wy) + bot * wy
+    }
+
     func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int) -> [UInt8] {
-        let w = width, h = height, s = scale, T = tile, pW = pW, pH = pH
+        let w = width, h = height, T = tile, pW = pW, pH = pH
         let planeP = pW * pH
 
-        // 1) BGRA -> 归一化 RGB 平面（必要时按 tile 尺寸反射填充）
+        // 1) BGRA -> RGB 平面（必要时反射填充到至少 256×256）
         padded.withUnsafeMutableBufferPointer { p in
             let base = p.baseAddress!
             for y in 0..<pH {
@@ -210,57 +233,46 @@ final class SRTiler {
             }
         }
 
-        // 2) 清零累加缓冲
         let outPixels = outWidth * outHeight
         acc.withUnsafeMutableBufferPointer { $0.baseAddress!.update(repeating: 0, count: outPixels * 3) }
         wsum.withUnsafeMutableBufferPointer { $0.baseAddress!.update(repeating: 0, count: outPixels) }
 
-        // 3) 逐瓦片推理并羽化累加
         let inPtr = inputArr.dataPointer.bindMemory(to: Float32.self, capacity: 3 * T * T)
         let planeT = T * T
+
         padded.withUnsafeBufferPointer { pBuf in
             let pBase = pBuf.baseAddress!
-            win.withUnsafeBufferPointer { wPtr in
-                acc.withUnsafeMutableBufferPointer { accBuf in
-                    wsum.withUnsafeMutableBufferPointer { wsumBuf in
-                        let accBase = accBuf.baseAddress!
-                        let wsumBase = wsumBuf.baseAddress!
-                        for (x0, y0) in coords {
-                            // 拷贝瓦片到模型输入
-                            for ch in 0..<3 {
-                                let srcPlane = pBase + ch * planeP
-                                let dstPlane = inPtr + ch * planeT
-                                for r in 0..<T {
-                                    memcpy(dstPlane + r * T, srcPlane + (y0 + r) * pW + x0, T * MemoryLayout<Float>.size)
-                                }
+            acc.withUnsafeMutableBufferPointer { accBuf in
+                wsum.withUnsafeMutableBufferPointer { wsumBuf in
+                    let accBase = accBuf.baseAddress!
+                    let wsumBase = wsumBuf.baseAddress!
+                    for plan in plans {
+                        for ch in 0..<3 {
+                            let srcPlane = pBase + ch * planeP
+                            let dstPlane = inPtr + ch * planeT
+                            for r in 0..<T {
+                                memcpy(dstPlane + r * T, srcPlane + (plan.y0 + r) * pW + plan.x0, T * MemoryLayout<Float>.size)
                             }
-                            // CoreML 推理
-                            guard let out = try? model.prediction(from: provider),
-                                  let outArr = out.featureValue(for: outputName)?.multiArrayValue else {
-                                continue
-                            }
-                            let outPtr = outArr.dataPointer.bindMemory(to: Float32.self, capacity: 3 * oh * ow)
-                            let outPlane = oh * ow
-                            let yy0 = y0 * s
-                            let xx0 = x0 * s
-                            // 瓦片输出可能超出真实画面（输入小于 tile 时做了反射填充），裁剪到有效区域
-                            let rMax = min(oh, outHeight - yy0)
-                            let cMax = min(ow, outWidth - xx0)
-                            for r in 0..<rMax {
-                                let yy = yy0 + r
-                                let accRow = (yy * outWidth + xx0) * 3
-                                let wRow = yy * outWidth + xx0
-                                let winRow = r * ow
-                                let outRow = r * ow
-                                for col in 0..<cMax {
-                                    let wt = wPtr[winRow + col]
-                                    let oi = outRow + col
-                                    let ai = accRow + col * 3
-                                    accBase[ai] += outPtr[oi] * wt
-                                    accBase[ai + 1] += outPtr[outPlane + oi] * wt
-                                    accBase[ai + 2] += outPtr[2 * outPlane + oi] * wt
-                                    wsumBase[wRow + col] += wt
-                                }
+                        }
+                        guard let out = try? model.prediction(from: provider),
+                              let outArr = out.featureValue(for: outputName)?.multiArrayValue else { continue }
+                        let totalElems = outArr.count
+                        let outSide = Int((Double(totalElems / 3)).squareRoot())
+                        let realPlane = outSide * outSide
+                        let outPtr = outArr.dataPointer.bindMemory(to: Float32.self, capacity: totalElems)
+                        let sxStep = Float(outSide) / Float(plan.tw)
+                        let syStep = Float(outSide) / Float(plan.th)
+                        for r in 0..<plan.th {
+                            let fy = (Float(r) + 0.5) * syStep - 0.5
+                            let rowIdx = (plan.ty0 + r) * outWidth + plan.tx0
+                            for c in 0..<plan.tw {
+                                let fx = (Float(c) + 0.5) * sxStep - 0.5
+                                let wt = plan.win[r * plan.tw + c]
+                                let ai = (rowIdx + c) * 3
+                                accBase[ai] += sample(outPtr, plane: realPlane, w: outSide, h: outSide, fx: fx, fy: fy, 0) * wt
+                                accBase[ai + 1] += sample(outPtr, plane: realPlane, w: outSide, h: outSide, fx: fx, fy: fy, 1) * wt
+                                accBase[ai + 2] += sample(outPtr, plane: realPlane, w: outSide, h: outSide, fx: fx, fy: fy, 2) * wt
+                                wsumBase[rowIdx + c] += wt
                             }
                         }
                     }
@@ -268,18 +280,14 @@ final class SRTiler {
             }
         }
 
-        // 4) 归一化并转成 BGRA 输出
+        // 输出 BGRA
         acc.withUnsafeBufferPointer { accBuf in
             wsum.withUnsafeBufferPointer { wsumBuf in
                 outBGRA.withUnsafeMutableBufferPointer { outBuf in
-                    let a = accBuf.baseAddress!
-                    let ws = wsumBuf.baseAddress!
-                    let o = outBuf.baseAddress!
+                    let a = accBuf.baseAddress!, ws = wsumBuf.baseAddress!, o = outBuf.baseAddress!
                     for i in 0..<outPixels {
                         let inv = 1.0 / max(ws[i], 1e-6)
-                        var r = a[i * 3] * inv
-                        var g = a[i * 3 + 1] * inv
-                        var b = a[i * 3 + 2] * inv
+                        var r = a[i * 3] * inv, g = a[i * 3 + 1] * inv, b = a[i * 3 + 2] * inv
                         if r < 0 { r = 0 } else if r > 1 { r = 1 }
                         if g < 0 { g = 0 } else if g > 1 { g = 1 }
                         if b < 0 { b = 0 } else if b > 1 { b = 1 }

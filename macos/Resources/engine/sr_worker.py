@@ -215,6 +215,7 @@ def main():
     ap.add_argument("--model", default="general-4x", choices=list(MODELS.keys()))
     ap.add_argument("--max-duration", type=float, default=0.0)
     ap.add_argument("--preview-interval", type=int, default=6)
+    ap.add_argument("--out-short-edge", type=int, default=0, help="目标输出短边像素，0 表示模型原生倍率")
     args = ap.parse_args()
 
     t_start = time.time()
@@ -235,7 +236,13 @@ def main():
     info = probe_video(args.input)
     w, h, fps = info["width"], info["height"], info["fps"]
     scale = mconf["scale"]
-    sw, sh = w * scale, h * scale
+    nsw, nsh = w * scale, h * scale
+    if args.out_short_edge > 0:
+        f = args.out_short_edge / max(1, min(w, h))
+        sw = (int(round(w * f)) & ~1)
+        sh = (int(round(h * f)) & ~1)
+    else:
+        sw, sh = nsw, nsh
     eff_duration = info["duration"]
     if args.max_duration > 0 and (eff_duration <= 0 or args.max_duration < eff_duration):
         eff_duration = args.max_duration
@@ -248,7 +255,7 @@ def main():
         "totalFrames": total_frames, "modelLabel": mconf["label"],
         "hasAudio": info["hasAudio"],
     })
-    log(f"[初始化] 原始分辨率 {w}x{h} @ {fps:.2f}fps，模型 {mconf['label']}，输出分辨率 {sw}x{sh}")
+    log(f"[初始化] 原始 {w}x{h} @ {fps:.2f}fps，模型原生 {nsw}x{nsh} → 目标输出 {sw}x{sh}（{mconf['label']}）")
 
     log("[模型加载] 正在加载 CoreML 模型到苹果神经网络引擎 (ANE) ...")
     tiler = TiledSuperRes(str(model_path), scale, w, h, mconf["tile"], mconf["stride"])
@@ -287,7 +294,11 @@ def main():
             if not raw or len(raw) < frame_bytes:
                 break
             t_f0 = time.time()
-            out_rgb, t_done, t_tot = tiler.upscale_rgb_bytes(raw)
+            native_rgb, t_done, t_tot = tiler.upscale_rgb_bytes(raw)
+            if (nsw, nsh) != (sw, sh):
+                out_rgb = Image.frombytes("RGB", (nsw, nsh), native_rgb).resize((sw, sh), Image.Resampling.LANCZOS).tobytes()
+            else:
+                out_rgb = native_rgb
             idx += 1
             try:
                 enc.stdin.write(out_rgb)

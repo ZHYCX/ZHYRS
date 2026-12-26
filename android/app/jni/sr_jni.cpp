@@ -17,9 +17,10 @@ static std::mutex g_mutex;
 static bool g_gpu_inited = false;
 static bool g_use_gpu = false;
 static std::string g_in_name = "data";
+static int g_scale = 4;
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_videosr_app_SRNative_initModel(JNIEnv* env, jclass, jstring jparam, jstring jbin, jboolean useGpu, jstring jInName) {
+Java_com_videosr_app_SRNative_initModel(JNIEnv* env, jclass, jstring jparam, jstring jbin, jboolean useGpu, jstring jInName, jint modelScale) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (useGpu && !g_gpu_inited) {
         int ret = ncnn::create_gpu_instance();
@@ -56,56 +57,145 @@ Java_com_videosr_app_SRNative_initModel(JNIEnv* env, jclass, jstring jparam, jst
     g_use_gpu = gpu;
     const char* cin = env->GetStringUTFChars(jInName, nullptr);
     g_in_name = std::string(cin);
+    g_scale = modelScale;
     env->ReleaseStringUTFChars(jInName, cin);
     return env->NewStringUTF(gpu ? "GPU (Vulkan)" : "CPU (多线程)");
 }
 
+static inline int reflectIdx(int i, int n) {
+    if (n <= 1) return 0;
+    int period = 2 * (n - 1);
+    int x = ((i % period) + period) % period;
+    return x < n ? x : period - x;
+}
+
+static void positionsFor(int len, int T, int stride, std::vector<int>& out) {
+    out.clear();
+    if (len <= T) { out.push_back(0); return; }
+    for (int p = 0; p <= len - T; p += stride) out.push_back(p);
+    if (out.back() != len - T) out.push_back(len - T);
+}
+
+// 瓦片超分 + 无缝拼贴：单次模型推理只在 256x256 小瓦片上跑，显存占用恒定
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb, jint w, jint h) {
+Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_net) return nullptr;
 
     jsize len = env->GetArrayLength(jrgb);
-    if (len < w * h * 3) return nullptr;
+    if (len < (jsize)(w * h * 3)) { LOGE("input size mismatch"); return nullptr; }
     std::vector<unsigned char> buf(len);
     env->GetByteArrayRegion(jrgb, 0, len, reinterpret_cast<jbyte*>(buf.data()));
 
-    ncnn::Mat in = ncnn::Mat::from_pixels(buf.data(), ncnn::Mat::PIXEL_RGB, w, h);
+    // 整帧转为 float RGB (0..1) 便于按任意坐标取瓦片
+    ncnn::Mat inFull = ncnn::Mat::from_pixels(buf.data(), ncnn::Mat::PIXEL_RGB, w, h);
     const float mean_vals[3] = {0.f, 0.f, 0.f};
     const float norm_vals[3] = {1 / 255.f, 1 / 255.f, 1 / 255.f};
-    in.substract_mean_normalize(mean_vals, norm_vals);
+    inFull.substract_mean_normalize(mean_vals, norm_vals);
 
-    ncnn::Mat out;
-    {
-        ncnn::Extractor ex = g_net->create_extractor();
-        ex.set_light_mode(true);
-        if (ex.input(g_in_name.c_str(), in) != 0) {
-            LOGE("extractor input failed");
-            return nullptr;
-        }
-        if (ex.extract("output", out) != 0) {
-            LOGE("extractor extract failed");
-            return nullptr;
+    const int s = g_scale;
+    const int T = 256, margin = 32, stride = T - 2 * margin; // 192
+    const int nativeW = w * s, nativeH = h * s;
+    std::vector<unsigned char> nativeOut((size_t)nativeW * nativeH * 3, 0);
+
+    std::vector<int> xs, ys;
+    positionsFor(w, T, stride, xs);
+    positionsFor(h, T, stride, ys);
+
+    ncnn::Mat tile(T, T, 3, (size_t)4u);
+    if (tile.empty()) return nullptr;
+
+    std::vector<unsigned char> tileBytes((size_t)T * s * T * s * 3, 0);
+    int tileIdx = 0, tileTotal = (int)(xs.size() * ys.size());
+
+    for (size_t iy = 0; iy < ys.size(); iy++) {
+        int y0 = ys[iy];
+        int vy0 = (iy == 0) ? 0 : margin;
+        int vy1 = (iy + 1 == ys.size()) ? T : (T - margin);
+        for (size_t ix = 0; ix < xs.size(); ix++) {
+            int x0 = xs[ix];
+            int vx0 = (ix == 0) ? 0 : margin;
+            int vx1 = (ix + 1 == xs.size()) ? T : (T - margin);
+
+            // 组装瓦片输入 (BGR->RGB float CHW)
+            for (int c = 0; c < 3; c++) {
+                ncnn::Mat ch = tile.channel(c);
+                float* dp = (float*)ch.data;
+                for (int r = 0; r < T; r++) {
+                    int sy = reflectIdx(y0 + r, h);
+                    const float* srcRow = (const float*)inFull.channel(c).data + sy * w;
+                    float* dstRow = dp + r * T;
+                    for (int col = 0; col < T; col++) {
+                        int sx = reflectIdx(x0 + col, w);
+                        dstRow[col] = srcRow[sx];
+                    }
+                }
+            }
+
+            ncnn::Mat out;
+            {
+                ncnn::Extractor ex = g_net->create_extractor();
+                ex.set_light_mode(true);
+                if (ex.input(g_in_name.c_str(), tile) != 0) {
+                    LOGE("extractor input failed");
+                    return nullptr;
+                }
+                if (ex.extract("output", out) != 0) {
+                    LOGE("extractor extract failed");
+                    return nullptr;
+                }
+            }
+
+            if (out.empty() || out.c != 3) { LOGE("bad output c=%d", out.c); return nullptr; }
+
+            int ow = out.w, oh = out.h;
+            int scaleX = ow / T;  // 模型输出倍率（正常等于 s）
+            if (scaleX <= 0) scaleX = s;
+            int pw = ow * oh;
+            for (int q = 0; q < out.c; q++) {
+                float* ptr = (float*)out.channel(q).data;
+                for (int i = 0; i < pw; i++) {
+                    float v = ptr[i] * 255.f;
+                    ptr[i] = v < 0.f ? 0.f : (v > 255.f ? 255.f : v);
+                }
+            }
+            tileBytes.assign((size_t)ow * oh * 3, 0);
+            out.to_pixels(tileBytes.data(), ncnn::Mat::PIXEL_RGB);
+
+            // 把有效区域（去掉边缘重叠带）写进原生超分大图
+            int dstX0 = x0 + vx0, dstY0 = y0 + vy0;
+            int dstW = vx1 - vx0, dstH = vy1 - vy0;
+            // 严格 1:1 写回该瓦片的有效区（去掉边缘重叠带，保证相邻块刚好衔接）
+            int scaleOut = (T > 0 && ow % T == 0) ? (ow / T) : s;
+            int copyW = dstW * scaleOut, copyH = dstH * scaleOut;
+            int srcCX0 = vx0 * scaleOut, srcCY0 = vy0 * scaleOut;
+            for (int r = 0; r < copyH; r++) {
+                int dy = dstY0 * scaleOut + r;
+                if (dy >= nativeH || r + srcCY0 >= oh) break;
+                unsigned char* dstRow = nativeOut.data() + ((size_t)dy * nativeW + (size_t)dstX0 * scaleOut) * 3;
+                const unsigned char* srcRow = tileBytes.data() + ((size_t)(r + srcCY0) * ow + srcCX0) * 3;
+                int maxBytes = ow * 3 - srcCX0 * 3;
+                int rowBytes = copyW * 3 < maxBytes ? copyW * 3 : maxBytes;
+                int availDst = (nativeW - dstX0 * scaleOut) * 3;
+                if (rowBytes > availDst) rowBytes = availDst;
+                if (rowBytes > 0) memcpy(dstRow, srcRow, rowBytes);
+            }
+            tileIdx++;
         }
     }
 
-    const int pw = out.w * out.h;
-    for (int q = 0; q < out.c; q++) {
-        ncnn::Mat ch = out.channel(q);
-        float* ptr = (float*)ch.data;
-        for (int i = 0; i < pw; i++) {
-            float v = ptr[i] * 255.f;
-            ptr[i] = v < 0.f ? 0.f : (v > 255.f ? 255.f : v);
-        }
+    // 按需缩放到用户选择的目标分辨率
+    int outW = targetW > 0 ? targetW : nativeW;
+    int outH = targetH > 0 ? targetH : nativeH;
+    std::vector<unsigned char> finalRgb((size_t)outW * outH * 3, 0);
+    if (outW == nativeW && outH == nativeH) {
+        finalRgb.swap(nativeOut);
+    } else {
+        ncnn::resize_bilinear_c3(nativeOut.data(), nativeW, nativeH, finalRgb.data(), outW, outH);
     }
 
-    std::vector<unsigned char> outRgb((size_t)out.w * out.h * 3);
-    out.to_pixels(outRgb.data(), ncnn::Mat::PIXEL_RGB);
-
-    jbyteArray res = env->NewByteArray((jsize)outRgb.size());
-    if (res) {
-        env->SetByteArrayRegion(res, 0, (jsize)outRgb.size(), reinterpret_cast<const jbyte*>(outRgb.data()));
-    }
+    jbyteArray res = env->NewByteArray((jsize)finalRgb.size());
+    if (res) env->SetByteArrayRegion(res, 0, (jsize)finalRgb.size(), reinterpret_cast<const jbyte*>(finalRgb.data()));
     return res;
 }
 
