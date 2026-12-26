@@ -163,13 +163,41 @@ final class VideoSRViewModel: ObservableObject {
     let durationTitles = ["前 3 秒", "前 5 秒", "前 10 秒", "完整"]
     let durationValues: [Double] = [3, 5, 10, 0]
 
+    @Published var scaleChoice: String = "auto"
+
+    var effectiveTargetShortEdge: Int {
+        switch scaleChoice {
+        case "1":
+            return scaledShortEdge(mult: 1.0)
+        case "2":
+            return scaledShortEdge(mult: 2.0)
+        case "4":
+            return scaledShortEdge(mult: 4.0)
+        case "native":
+            return 0
+        default:
+            return overrideTargetShortEdge ?? selectedRes.shortEdge
+        }
+    }
+
+    private func scaledShortEdge(mult: Double) -> Int {
+        var w = Double(srcW) * mult, h = Double(srcH) * mult
+        if w * h > 16_000_000 {
+            let k = (16_000_000.0 / (w * h)).squareRoot()
+            w *= k; h *= k
+        }
+        let shortEdge = Int((min(w, h)).rounded()) & ~1
+        return max(2, shortEdge)
+    }
+
     var estOutputText: String {
-        let se = overrideTargetShortEdge ?? selectedRes.shortEdge
+        let se = effectiveTargetShortEdge
         if se == 0 { return "模型原生输出（\(srcW * selectedModel.scale) × \(srcH * selectedModel.scale)）" }
         let f = Double(se) / Double(max(1, min(srcW, srcH)))
         let w = Int((Double(srcW) * f).rounded()) & ~1
         let h = Int((Double(srcH) * f).rounded()) & ~1
-        return "预计输出 \(w) × \(h)"
+        if scaleChoice == "auto" { return "预计输出 \(w) × \(h)" }
+        return "按 \(scaleChoice == "native" ? "原生" : "\(scaleChoice)×") 输出：\(w)×\(h)"
     }
 
     var activeResKey: String {
@@ -231,7 +259,7 @@ final class VideoSRViewModel: ObservableObject {
         }
         let spec = selectedModel
         let maxDur: Double = overrideMaxDuration ?? durationValues[min(durationIndex, 3)]
-        let targetSE: Int = overrideTargetShortEdge ?? selectedRes.shortEdge
+        let targetSE: Int = effectiveTargetShortEdge
 
         isRunning = true
         percent = 0
@@ -469,7 +497,7 @@ private struct GlassBackdrop: View {
     let isRunning: Bool
     @State private var drift = false
 
-    private var animating: Bool { drift && !reduceMotion }
+    private var animating: Bool { drift && !reduceMotion && !isRunning }
 
     var body: some View {
         ZStack {
@@ -551,6 +579,7 @@ struct ContentView: View {
     @State private var modelURLText = ""
     @State private var modelToDelete: SRModelSpec?
     @State private var photoItem: PhotosPickerItem?
+    @Namespace private var scaleNS
     @State private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
     private var preferredScheme: ColorScheme? {
@@ -786,6 +815,25 @@ struct ContentView: View {
         }
     }
 
+    private func scalePill(title: String, key: String) -> some View {
+        let sel = vm.scaleChoice == key
+        return Button {
+            withAnimation(reduceMotion ? nil : VSRAnim.morph) {
+                vm.scaleChoice = key
+                if key != "auto" { vm.overrideTargetShortEdge = nil }
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(sel ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(PillGlassIfSelected(selected: sel, id: "vsr.scaleChoice", ns: scaleNS))
+    }
+
     private var resolutionSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
@@ -819,11 +867,12 @@ struct ContentView: View {
     }
 
     private func resolutionButton(_ opt: ResPreset) -> some View {
-        let isSelected = activeResKey == opt.id
+        let isSelected = vm.scaleChoice == "auto" && activeResKey == opt.id
         return Button {
             withAnimation(reduceMotion ? nil : VSRAnim.morph) {
                 vm.selectedRes = opt
                 vm.overrideTargetShortEdge = nil
+                vm.scaleChoice = "auto"
             }
         } label: {
             Text(opt.title)
@@ -864,6 +913,23 @@ struct ContentView: View {
                     modelRow(spec)
                 }
             }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("放大倍率").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(vm.estOutputText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                }
+                HStack(spacing: 5) {
+                    scalePill(title: "自动", key: "auto")
+                    scalePill(title: "1×", key: "1")
+                    scalePill(title: "2×", key: "2")
+                    scalePill(title: "4×", key: "4")
+                    scalePill(title: "原生", key: "native")
+                }
+            }
+            .disabled(vm.isRunning)
+            .opacity(vm.isRunning ? 0.75 : 1)
 
             HStack(spacing: 10) {
                 Button {
@@ -1280,6 +1346,9 @@ struct ContentView: View {
         }
         if let di = args.firstIndex(of: "-maxdur"), di + 1 < args.count, let d = Double(args[di + 1]) {
             vm.overrideMaxDuration = d
+        }
+        if let sci = args.firstIndex(of: "-scaleChoice"), sci + 1 < args.count {
+            vm.scaleChoice = args[sci + 1]
         }
         if let ri = args.firstIndex(of: "-resShort"), ri + 1 < args.count, let r = Int(args[ri + 1]) {
             vm.overrideTargetShortEdge = r

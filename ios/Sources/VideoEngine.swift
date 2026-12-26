@@ -137,7 +137,7 @@ final class VideoEngine {
         if let aTrack = audioTracks.first {
             audioHint = try? (await aTrack.load(.formatDescriptions)).first
         }
-        var preferHEVC = (sw > 3840 || sh > 3840 || Double(sw * sh) > 8_800_000 || fps > 60.0)
+        var preferHEVC = (sw > 2560 || sh > 2560 || Double(sw * sh) > 5_500_000 || fps > 60.0)
         var audioFormatHint = audioHint
 
         func setupWriter(hevc: Bool) -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {

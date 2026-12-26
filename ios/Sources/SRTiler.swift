@@ -62,7 +62,8 @@ struct SRModelSpec: Identifiable, Hashable {
             detail: "官方最高画质模型，细节最强但速度慢，适合短片精修",
             scale: 4,
             resource: "RealESRGAN_x4plus_256",
-            weightMB: "67 MB"
+            weightMB: "67 MB",
+            preferGPU: true
         ),
         SRModelSpec(
             id: "drct-webphoto-4x",
