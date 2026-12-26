@@ -14,6 +14,9 @@ import android.view.View;
 
 public class CompareView extends View {
     private Bitmap orig, sr;
+    private String leftLabel = "原图", rightLabel = "AI 超分";
+
+    public void setLabels(String l, String r) { this.leftLabel = l; this.rightLabel = r; postInvalidate(); }
     private float divider = 0.5f;
     private float scale = 1.0f, pinchBase = 1.0f;
     private float panX = 0, panY = 0;
@@ -188,8 +191,8 @@ public class CompareView extends View {
         fillPaint.setStyle(Paint.Style.FILL);
 
         // 标签
-        drawBadge(canvas, "原图", dp(8), dp(8), true);
-        drawBadgeRight(canvas, "AI 超分", w - dp(8), dp(8));
+        drawBadge(canvas, leftLabel, dp(8), dp(8), true);
+        drawBadgeRight(canvas, rightLabel, w - dp(8), dp(8));
 
         // 右下紧凑缩放控制条（内置在画布内，不占额外布局高度）
         float bw = dp(124), bh = dp(28);

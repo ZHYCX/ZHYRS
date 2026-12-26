@@ -2,27 +2,24 @@ package com.videosr.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
-import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.ClipDrawable;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.provider.OpenableColumns;
-import android.text.method.ScrollingMovementMethod;
+import android.provider.MediaStore;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
-import android.widget.HorizontalScrollView;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -31,165 +28,192 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.text.SimpleDateFormat;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
-    private static final int REQ_PICK_VIDEO = 1001;
-    private static final int REQ_PICK_MODEL = 1002;
+    private static final int REQ_SR_ALBUM = 2001;
+    private static final int REQ_SR_FILE = 2002;
+    private static final int REQ_MODEL_ZIP = 2003;
+    private static final int REQ_INT_ALBUM = 2004;
+    private static final int REQ_INT_FILE = 2005;
+    private static final int REQ_IMG_ALBUM = 2006;
+    private static final int REQ_IMG_FILE = 2007;
 
-    // 纯黑白配色（深浅色模式跟随系统，运行时决定）
     private boolean isNight;
-    private int BG, CARD, TEXT, SUB, BORDER, CHIP_BG, PRIMARY_BG, PRIMARY_TEXT, TRACK;
+    private int TEXT, SUB, BG, CARD, CHIP_BG, BORDER, PRIMARY_BG, PRIMARY_TEXT;
+    private SharedPreferences prefs;
 
-    // 分辨率档位：{名称, 短边像素（0=模型原生）}
-    private static final String[][] RES_PRESETS = {
-            {"720P", "720"}, {"1080P", "1080"}, {"2K", "1440"}, {"4K", "2160"}, {"模型原生", "0"}
+    // 底部导航与四个页面
+    private FrameLayout pageContainer;
+    private final View[] pages = new View[4];
+    private final TextView[] tabViews = new TextView[4];
+    private int currentTab = 0;
+
+    // 模型数据
+    private static final String[][] BUILTIN_MODELS = {
+            {"realesr-general-x4v3", "4", "通用高清（推荐）", "细节清晰"},
+            {"realesr-animevideov3-x2", "2", "极速模式", "速度最快"},
+            {"realesrgan-x4plus-anime", "4", "动漫模式", "适合动画线条"},
+            {"realesrgan-x4plus", "4", "极致精修", "官方完整大模型"},
     };
-    // 模型：{modelBase, 原生倍率, 名称, 一句话说明}
-    private static final String[][] MODELS = {
-            {"realesr-general-x4v3", "4", "通用高清（推荐）", "适合真人、风景和日常视频，细节清晰"},
-            {"realesr-animevideov3-x2", "2", "极速模式", "速度最快，适合快速看效果"},
-            {"realesrgan-x4plus-anime", "4", "动漫模式", "适合动画、插画、线条画面"},
-            {"realesrgan-x4plus", "4", "极致精修（大模型）", "官方 23 层完整网络（67MB 权重），细节最强但速度慢"},
-    };
-    private static final String[] DUR_LABELS = {"前 3 秒", "前 5 秒", "前 10 秒", "完整"};
+    private final List<String[]> modelItems = new ArrayList<>();
+
+    // 超分页状态与控件
+    private Uri srVideoUri = null;
+    private File srDirectFile = null;
+    private String srDisplayBase = "video";
+    private int srSrcW = 1920, srSrcH = 1080, modelScale = 4, modelIndex = 0;
+    private int srResIdx = 1, srDurIdx = 0;
+    private String srScaleChoice = "auto";
+    private boolean running = false, importingModel = false;
+    private double testOverrideDur = -1;
+    private int previewMode = 0;
+
+    private static final int[] RES_SHORT_EDGES = {720, 1080, 1440, 2160, 0};
+    private static final String[] RES_LABELS = {"720P", "1080P", "2K", "4K", "原生"};
+    private static final String[] SCALE_KEYS = {"auto", "1", "2", "4", "native"};
+    private static final String[] SCALE_LABELS = {"自动", "1×", "2×", "4×", "原生"};
+    private static final String[] DUR_LABELS = {"3秒", "5秒", "10秒", "完整"};
     private static final double[] DUR_VALUES = {3, 5, 10, 0};
 
-    private int resIndex = 1;      // 默认 1080P
-    private int modelIndex = 0;
-    private int durIndex = 0;
-    private int previewMode = 0;   // 0 整帧，1 细节
-    private boolean showLog = false;
+    private ImageView srThumbIv;
+    private TextView srNameTv, srDetailTv, srModelTv, srStageTv, srPctTv, srStatsTv, srEstTv, srResumeTv, srLogTv, srLogToggle;
+    private TextView srTabMode0, srTabMode1, srPlayBtn, srShareBtn;
+    private LinearLayout srResRow, srScaleRow, srDurRow, srDoneRow;
+    private Button srStartBtn;
+    private ProgressBar srProgress;
+    private CompareView srCompare;
+    private LinearLayout srLogBox;
+    private Bitmap prevOrig, prevSr, prevCO, prevCS;
+    private Uri srOutputUri = null;
 
-    private String selectedModelBase = MODELS[0][0];
-    private int modelScale = 4;
-    private double selectedDuration = 3.0;
-    private int targetShortEdge = 1080;
-    private int inputWGuess = 1920, inputHGuess = 1080;
-    private String lastStats = "尚未开始处理";
+    // 补帧页状态与控件
+    private Uri intVideoUri = null;
+    private File intDirectFile = null;
+    private String intName = "", intInfo = "", intBaseName = "video";
+    private int intFactor = 2, intDurIdx = 1;
+    private double intSourceFps = 30.0;
+    private boolean intRunning = false;
+    private LinearLayout intFactorRow, intDurRow, intDoneRow;
+    private TextView intNameTv, intInfoTv, intFpsTv, intStageTv, intPctTv, intStatsTv, intShareBtn, intPlayBtn;
+    private Button intStartBtn;
+    private ProgressBar intProgress;
+    private ImageView intPreviewIv;
+    private Bitmap intThumb = null, intPreviewBmp = null;
+    private Uri intOutputUri = null;
 
-    private Uri pickedVideoUri;
-    private String pickedVideoName = "";
-    private Uri outputUri;
-    private Bitmap thumbOrig, thumbSr, thumbCropO, thumbCropS;
+    // 图片放大页状态与控件
+    private Uri imgUri = null;
+    private String imgModelId = BUILTIN_MODELS[0][0];
+    private int imgModelScale = 4;
+    private String imgScaleKey = "4"; // "2" "4" "native"
+    private boolean imgRunning = false, imgSaved = false;
+    private TextView imgStageTv, imgResultTv, imgModelTv, imgPlayBtn, imgShareBtn;
+    private Button imgStartBtn;
+    private LinearLayout imgScaleRow, imgDoneRow;
+    private CompareView imgCompare;
+    private Bitmap imgOrigP = null, imgSrP = null;
+    private ImageView imgPreviewIv;
+    private View imgPlaceholder;
+    private Uri imgOutputMediaUri = null;
 
-    private TextView tvGpuToggle;
-    private TextView tvPickMain, tvPickSub, tvResHint, tvModelHint, tvStage, tvPct, tvStats, tvOutPath, tvLog;
-    private TextView tvModeFull, tvModeDetail, tvModeSplit, tvLogToggle, btnChangePick;
-    private CompareView compareView;
-    private LinearLayout pvRow;
-    private Button btnStart, btnStop, btnPlay, btnShare;
-    private ProgressBar progressBar;
-    private ImageView ivThumb, ivOrig, ivSr;
-    private LinearLayout logContainer;
-    private final List<View> resChips = new ArrayList<>();
-    private final List<View> modelRows = new ArrayList<>();
-    private final List<TextView> modelChecks = new ArrayList<>();
-    private final List<String[]> modelItems = new ArrayList<>();
-    private LinearLayout modelListContainer;
-    private boolean importingModel = false;
-    private final List<TextView> durChips = new ArrayList<>();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private volatile boolean running = false;
-
-    // ---------------- 基础样式工具 ----------------
-
-    private void initColors() {
-        int appMode = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences("vsr_prefs", MODE_PRIVATE);
+        int appMode = prefs.getInt("appearance", 0);
         int nightFlag = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         isNight = appMode == 1 ? false : (appMode == 2 ? true : (nightFlag == Configuration.UI_MODE_NIGHT_YES));
         if (isNight) {
-            BG = Color.parseColor("#000000");
-            CARD = Color.parseColor("#000000");
-            TEXT = Color.parseColor("#FFFFFF");
-            SUB = Color.parseColor("#A1A1A1");
-            BORDER = Color.parseColor("#2E2E2E");
-            CHIP_BG = Color.parseColor("#141414");
-            PRIMARY_BG = Color.parseColor("#FFFFFF");
-            PRIMARY_TEXT = Color.parseColor("#000000");
-            TRACK = Color.parseColor("#262626");
+            BG = Color.parseColor("#111113"); CARD = Color.parseColor("#1C1C1E");
+            TEXT = Color.parseColor("#F2F2F4"); SUB = Color.parseColor("#9A9AA0");
+            CHIP_BG = Color.parseColor("#2A2A2E"); BORDER = Color.parseColor("#2C2C30");
+            PRIMARY_BG = Color.WHITE; PRIMARY_TEXT = Color.BLACK;
         } else {
-            BG = Color.parseColor("#FFFFFF");
-            CARD = Color.parseColor("#FFFFFF");
-            TEXT = Color.parseColor("#111111");
-            SUB = Color.parseColor("#6E6E6E");
-            BORDER = Color.parseColor("#E4E4E4");
-            CHIP_BG = Color.parseColor("#F7F7F7");
-            PRIMARY_BG = Color.parseColor("#111111");
-            PRIMARY_TEXT = Color.parseColor("#FFFFFF");
-            TRACK = Color.parseColor("#EBEBEB");
+            BG = Color.parseColor("#F3F3F5"); CARD = Color.parseColor("#FFFFFF");
+            TEXT = Color.parseColor("#141416"); SUB = Color.parseColor("#7A7A80");
+            CHIP_BG = Color.parseColor("#F0F0F2"); BORDER = Color.parseColor("#E4E4E8");
+            PRIMARY_BG = Color.BLACK; PRIMARY_TEXT = Color.WHITE;
         }
+        VideoProcessor.forceCpu = prefs.getBoolean("force_cpu", VideoProcessor.hadUncleanRun(this));
+
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
         if (!isNight) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         getWindow().getDecorView().setSystemUiVisibility(flags);
-    }
 
-    private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
-    }
+        loadModelItems();
 
-    private int glassMode() {
-        return getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("glass_mode", 0);
-    }
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
 
-    private android.graphics.drawable.Drawable glassCardBg(boolean selected, float radiusDp) {
-        return new GlassDrawable(isNight, true, selected, glassMode(), radiusDp);
-    }
+        pageContainer = new FrameLayout(this);
+        root.addView(pageContainer, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-    private android.graphics.drawable.Drawable glassPillBg(boolean selected, float radiusDp) {
-        if (glassMode() == 2) {
-            return bg(selected ? CHIP_BG : CARD, radiusDp, selected ? TEXT : BORDER);
+        // 底部四菜单（与 iOS 四个标签一致）
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setGravity(Gravity.CENTER_VERTICAL);
+        tabBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        tabBar.setBackgroundColor(CARD);
+        tabBar.setElevation(dp(8));
+        String[] tabs = {"超分辨率", "补帧", "图片放大", "设置"};
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            TextView tv = tv(tabs[i], 11, SUB, false);
+            tv.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            if (i > 0) lp.setMargins(dp(4), 0, 0, 0);
+            tv.setLayoutParams(lp);
+            tv.setOnClickListener(v -> switchTab(idx));
+            tabViews[i] = tv;
+            tabBar.addView(tv);
         }
-        return new GlassDrawable(isNight, false, selected, glassMode(), radiusDp);
+        root.addView(tabBar);
+
+        pages[0] = buildSRPage();
+        pages[1] = buildInterpPage();
+        pages[2] = buildImagePage();
+        pages[3] = buildSettingsPage();
+        for (View p : pages) pageContainer.addView(p, new FrameLayout.LayoutParams(-1, -1));
+
+        setContentView(root);
+
+        // 恢复上次选择的素材与设置
+        restoreSavedState();
+
+        int startTab = getIntent() != null ? getIntent().getIntExtra("tab", 0) : 0;
+        switchTab(startTab);
+        handleIntentExtras(getIntent());
     }
 
-    // 液态弹性微回弹：纯 GPU 变换（scale），不触发布局或背景重绘，性能开销极低
-    private void liquidPop(View v) {
-        if (glassMode() == 2 || v == null) return;
-        v.animate().cancel();
-        v.setScaleX(0.97f); v.setScaleY(0.97f);
-        v.animate().scaleX(1f).scaleY(1f).setDuration(260)
-                .setInterpolator(new android.view.animation.OvershootInterpolator(0.9f)).start();
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntentExtras(intent);
     }
 
-    private void bindGlassTouch(View v) {
-        if (glassMode() == 2 || v == null) return;
-        final float[] dx = {0};
-        v.setOnTouchListener((view, ev) -> {
-            switch (ev.getActionMasked()) {
-                case android.view.MotionEvent.ACTION_DOWN:
-                    view.animate().cancel();
-                    view.animate().scaleX(0.965f).scaleY(0.965f).setDuration(80).start();
-                    break;
-                case android.view.MotionEvent.ACTION_UP:
-                case android.view.MotionEvent.ACTION_CANCEL:
-                    view.animate().cancel();
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(240)
-                            .setInterpolator(new android.view.animation.OvershootInterpolator(0.8f)).start();
-                    break;
-            }
-            return false;
-        });
-    }
+    // ==================== 通用 UI 小部件 ====================
 
-    private GradientDrawable bg(int color, float radiusDp) {
-        return bg(color, radiusDp, 0);
-    }
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
 
     private GradientDrawable bg(int color, float radiusDp, int strokeColor) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(color);
-        gd.setCornerRadius(radiusDp * getResources().getDisplayMetrics().density);
-        if (strokeColor != 0) {
-            gd.setStroke(Math.max(1, dp(1)), strokeColor);
-        }
+        gd.setCornerRadius(dp((int) radiusDp));
+        if (strokeColor != 0) gd.setStroke(Math.max(1, dp(1)), strokeColor);
         return gd;
+    }
+
+    private GradientDrawable chipBg(boolean selected) {
+        return bg(selected ? PRIMARY_BG : (isNight ? 0x1AFFFFFF : 0x0F000000), 18, 0);
     }
 
     private TextView tv(String text, float sp, int color, boolean bold) {
@@ -201,891 +225,1285 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private LinearLayout section(String title) {
-        LinearLayout wrap = new LinearLayout(this);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(0, dp(13), 0, dp(4));
-        TextView h = tv(title, 16, TEXT, true);
-        h.setPadding(0, 0, 0, dp(10));
-        wrap.addView(h);
-        return wrap;
+    private LinearLayout cleanCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(12), dp(11), dp(12), dp(11));
+        card.setBackground(bg(CARD, 20, BORDER));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(dp(14), 0, dp(14), dp(9));
+        card.setLayoutParams(lp);
+        return card;
     }
 
-    private TextView makeChip(String text) {
-        TextView t = tv(text, 13, SUB, false);
+    private LinearLayout rowWithLabel(String label, View content) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView l = tv(label, 12, SUB, false);
+        l.setLayoutParams(new LinearLayout.LayoutParams(dp(40), -2));
+        r.addView(l);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+        r.addView(content, clp);
+        LinearLayout.LayoutParams rlp = (LinearLayout.LayoutParams) r.getLayoutParams();
+        return r;
+    }
+
+    private void addParamRow(LinearLayout card, String label, View content) {
+        LinearLayout r = rowWithLabel(label, content);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        if (card.getChildCount() > 0) lp.setMargins(0, dp(8), 0, 0);
+        r.setLayoutParams(lp);
+        card.addView(r);
+    }
+
+    private TextView cleanChip(String label, boolean sel, View.OnClickListener l) {
+        TextView t = tv(label, 12, sel ? PRIMARY_TEXT : TEXT, sel);
         t.setGravity(Gravity.CENTER);
-        t.setPadding(dp(14), dp(9), dp(14), dp(9));
-        t.setBackground(bg(CHIP_BG, 20, BORDER));
+        t.setPadding(dp(2), 0, dp(2), 0);
+        t.setBackground(chipBg(sel));
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 1f));
+        t.setOnClickListener(l);
         return t;
     }
 
-    private Button makePrimaryBtn(String text) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextColor(PRIMARY_TEXT);
-        b.setTextSize(15);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setAllCaps(false);
-        b.setMinHeight(0);
-        b.setBackground(bg(PRIMARY_BG, 14));
-        return b;
+    private void styleChip(TextView t, boolean sel) {
+        t.setBackground(chipBg(sel));
+        t.setTextColor(sel ? PRIMARY_TEXT : TEXT);
+        t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
     }
 
-    private Button makeOutlineBtn(String text) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextColor(TEXT);
-        b.setTextSize(14);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setAllCaps(false);
-        b.setMinHeight(0);
-        b.setBackground(bg(CARD, 14, BORDER));
-        return b;
-    }
-
-    // ---------------- 主界面 ----------------
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        initColors();
-
-        ScrollView pageScroll = new ScrollView(this);
-        pageScroll.setBackgroundColor(BG);
-
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(16), dp(18), dp(28));
-        pageScroll.addView(root);
-
-        // 头部（紧凑）
-        LinearLayout titleRow = new LinearLayout(this);
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView titleTv = tv("ZHYRS", 24, TEXT, true);
-        titleTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        titleRow.addView(titleTv);
-        int appMode = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
-        TextView appBtn = tv(appMode == 1 ? "浅色" : (appMode == 2 ? "深色" : "外观"), 11, TEXT, true);
-        appBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        appBtn.setBackground(glassPillBg(false, 18));
-        appBtn.setOnClickListener(v -> {
-            int cur = getSharedPreferences("vsr_prefs", MODE_PRIVATE).getInt("appearance", 0);
-            getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("appearance", (cur + 1) % 3).apply();
-            recreate();
-        });
-        titleRow.addView(appBtn);
-        root.addView(titleRow);
-        TextView sub = tv("本地 AI 视频超分 · 不上传任何数据 · 自动保存到相册", 12, SUB, false);
-        sub.setPadding(0, dp(4), 0, 0);
-        root.addView(sub);
-
-        // 1. 选择视频（整个区域可点）
-        LinearLayout sPick = section("选择视频");
-        LinearLayout pickBox = new LinearLayout(this);
-        pickBox.setOrientation(LinearLayout.HORIZONTAL);
-        pickBox.setGravity(Gravity.CENTER_VERTICAL);
-        pickBox.setPadding(dp(16), dp(16), dp(16), dp(16));
-        pickBox.setBackground(glassCardBg(false, 20));
-        pickBox.setOnClickListener(v -> { if (!running) openVideoPicker(); });
-
-        ivThumb = new ImageView(this);
-        ivThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        ivThumb.setBackground(bg(TRACK, 8));
-        ivThumb.setClipToOutline(true);
-        ivThumb.setVisibility(View.GONE);
-        LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(dp(100), dp(66));
-        thLp.setMargins(0, 0, dp(14), 0);
-        ivThumb.setLayoutParams(thLp);
-        pickBox.addView(ivThumb);
-
-        LinearLayout pickTexts = new LinearLayout(this);
-        pickTexts.setOrientation(LinearLayout.VERTICAL);
-        pickTexts.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        tvPickMain = tv("点击选择视频", 16, TEXT, true);
-        pickTexts.addView(tvPickMain);
-        tvPickSub = tv("支持 mp4 / mov 等，也可从相册分享过来", 12, SUB, false);
-        tvPickSub.setPadding(0, dp(4), 0, 0);
-        pickTexts.addView(tvPickSub);
-        pickBox.addView(pickTexts);
-
-        btnChangePick = tv("更换", 13, SUB, true);
-        btnChangePick.setPadding(dp(10), dp(6), 0, dp(6));
-        btnChangePick.setVisibility(View.GONE);
-        btnChangePick.setOnClickListener(v -> { if (!running) openVideoPicker(); });
-        pickBox.addView(btnChangePick);
-
-        sPick.addView(pickBox);
-        root.addView(sPick);
-
-        // 2. 输出分辨率
-        LinearLayout sRes = section("输出分辨率");
-        HorizontalScrollView hsv = new HorizontalScrollView(this);
-        hsv.setHorizontalScrollBarEnabled(false);
-        LinearLayout chipsRow = new LinearLayout(this);
-        chipsRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < RES_PRESETS.length; i++) {
-            final int idx = i;
-            TextView chip = makeChip(RES_PRESETS[i][0]);
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-2, -2);
-            cLp.setMargins(0, 0, dp(8), 0);
-            chip.setLayoutParams(cLp);
-            chip.setOnClickListener(v -> { if (!running) selectRes(idx); });
-            resChips.add(chip);
-            chipsRow.addView(chip);
-        }
-        hsv.addView(chipsRow);
-        sRes.addView(hsv);
-        tvResHint = tv("", 12, SUB, false);
-        tvResHint.setPadding(0, dp(8), 0, 0);
-        sRes.addView(tvResHint);
-        root.addView(sRes);
-
-        // 3. AI 模型
-        LinearLayout sModel = section("AI 模型");
-        modelListContainer = new LinearLayout(this);
-        modelListContainer.setOrientation(LinearLayout.VERTICAL);
-        sModel.addView(modelListContainer);
-        reloadModelItems();
-        rebuildModelRows();
-        LinearLayout hintRow = new LinearLayout(this);
-        hintRow.setOrientation(LinearLayout.HORIZONTAL);
-        hintRow.setGravity(Gravity.CENTER_VERTICAL);
-        tvModelHint = tv("", 11, SUB, false);
-        tvModelHint.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        hintRow.addView(tvModelHint);
-        tvGpuToggle = tv("GPU 加速：开", 12, TEXT, true);
-        tvGpuToggle.setPadding(dp(10), dp(6), 0, dp(6));
-        tvGpuToggle.setOnClickListener(v -> {
-            VideoProcessor.forceCpu = !VideoProcessor.forceCpu;
-            refreshGpuLabel();
-        });
-        hintRow.addView(tvGpuToggle);
-        sModel.addView(hintRow);
-
-        Button btnImportModel = makeOutlineBtn(importingModel ? "正在导入模型…" : "导入外部模型包（.zip，最大 2GB）");
-        btnImportModel.setTextSize(13);
-        LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(-1, -2);
-        ibLp.setMargins(0, dp(10), 0, dp(4));
-        btnImportModel.setLayoutParams(ibLp);
-        btnImportModel.setOnClickListener(v -> openModelZipPicker());
-        sModel.addView(btnImportModel);
-        TextView importTip = tv("支持 NCNN 格式：zip 内包含同名的 .param 和 .bin（倍率自动识别）。导入时会试跑验证，模型保存在 App 内。", 11, SUB, false);
-        importTip.setPadding(0, dp(4), 0, dp(2));
-        sModel.addView(importTip);
-        // 液态玻璃显示模式三档（标准 / 省电 / 扁平黑白，无实时模糊保证流畅）
-        LinearLayout glassCard = new LinearLayout(this);
-        glassCard.setOrientation(LinearLayout.VERTICAL);
-        glassCard.setPadding(dp(12), dp(10), dp(12), dp(10));
-        glassCard.setBackground(glassCardBg(false, 20));
-        LinearLayout.LayoutParams gcLp = new LinearLayout.LayoutParams(-1, -2);
-        gcLp.setMargins(0, dp(4), 0, dp(4));
-        glassCard.setLayoutParams(gcLp);
-        TextView gTitle = tv("液态玻璃与性能模式", 12, TEXT, true);
-        glassCard.addView(gTitle);
-        LinearLayout gRow = new LinearLayout(this);
-        gRow.setOrientation(LinearLayout.HORIZONTAL);
-        gRow.setPadding(0, dp(8), 0, dp(2));
-        String[] gNames = {"标准玻璃", "省电模式", "扁平黑白"};
-        for (int gi = 0; gi < 3; gi++) {
-            final int gm = gi;
-            TextView gp = tv(gNames[gi], 11, glassMode() == gi ? TEXT : SUB, glassMode() == gi);
-            gp.setGravity(Gravity.CENTER);
-            gp.setPadding(0, dp(6), 0, dp(6));
-            gp.setBackground(glassPillBg(glassMode() == gi, 18));
-            LinearLayout.LayoutParams glLp = new LinearLayout.LayoutParams(0, -2, 1f);
-            if (gi > 0) glLp.setMargins(dp(6), 0, 0, 0);
-            gp.setLayoutParams(glLp);
-            gp.setOnClickListener(v -> {
-                getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("glass_mode", gm).apply();
-                recreate();
-            });
-            gRow.addView(gp);
-        }
-        glassCard.addView(gRow);
-        root.addView(glassCard);
-        root.addView(sModel);
-
-        // 4. 处理时长
-        LinearLayout sDur = section("处理范围");
-        LinearLayout durRow = new LinearLayout(this);
-        durRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < DUR_LABELS.length; i++) {
-            final int idx = i;
-            TextView chip = makeChip(DUR_LABELS[i]);
-            chip.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, -2, 1f);
-            cLp.setMargins(i == 0 ? 0 : dp(4), 0, i == DUR_LABELS.length - 1 ? 0 : dp(4), 0);
-            chip.setLayoutParams(cLp);
-            chip.setOnClickListener(v -> { if (!running) selectDuration(idx); });
-            durChips.add(chip);
-            durRow.addView(chip);
-        }
-        sDur.addView(durRow);
-        root.addView(sDur);
-
-        // 开始 / 停止 按钮
-        LinearLayout actRow = new LinearLayout(this);
-        actRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(-1, -2);
-        arLp.setMargins(0, dp(20), 0, 0);
-        actRow.setLayoutParams(arLp);
-
-        btnStart = makePrimaryBtn("开始超分");
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(0, dp(52), 1f);
-        sLp.setMargins(0, 0, dp(10), 0);
-        btnStart.setLayoutParams(sLp);
-        btnStart.setOnClickListener(v -> startTask());
-        actRow.addView(btnStart);
-
-        btnStop = makeOutlineBtn("停止");
-        LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(dp(96), dp(52));
-        btnStop.setLayoutParams(stopLp);
-        btnStop.setOnClickListener(v -> { if (running) VideoProcessor.cancel(); });
-        actRow.addView(btnStop);
-        root.addView(actRow);
-
-        // 进度与预览
-        LinearLayout progCard = section("");
-        progCard.removeAllViews();
-        progCard.setBackground(bg(CHIP_BG, 14, BORDER));
-        progCard.setPadding(dp(12), dp(12), dp(12), dp(12));
-        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(-1, -2);
-        pcLp.setMargins(0, dp(20), 0, 0);
-        progCard.setLayoutParams(pcLp);
-
-        LinearLayout stRow = new LinearLayout(this);
-        stRow.setOrientation(LinearLayout.HORIZONTAL);
-        stRow.setGravity(Gravity.CENTER_VERTICAL);
-        tvStage = tv("待开始", 14, TEXT, true);
-        tvStage.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        stRow.addView(tvStage);
-        tvPct = tv("0%", 18, TEXT, true);
-        stRow.addView(tvPct);
-        progCard.addView(stRow);
-
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(1000);
-        progressBar.setProgress(0);
-        GradientDrawable track = bg(TRACK, 4);
-        GradientDrawable fill = bg(PRIMARY_BG, 4);
-        ClipDrawable clip = new ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL);
-        LayerDrawable layers = new LayerDrawable(new Drawable[]{track, clip});
-        layers.setId(0, android.R.id.background);
-        layers.setId(1, android.R.id.progress);
-        progressBar.setProgressDrawable(layers);
-        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(-1, dp(6));
-        pbLp.setMargins(0, dp(10), 0, dp(8));
-        progressBar.setLayoutParams(pbLp);
-        progCard.addView(progressBar);
-
-        tvStats = tv("尚未开始处理", 12, SUB, false);
-        progCard.addView(tvStats);
-
-        // 预览模式切换（纯文字）
-        LinearLayout modeRow = new LinearLayout(this);
-        modeRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(-1, -2);
-        mLp.setMargins(0, dp(14), 0, dp(10));
-        modeRow.setLayoutParams(mLp);
-
-        tvModeFull = tv("滑块对比", 12, TEXT, true);
-        tvModeFull.setPadding(0, dp(4), dp(16), dp(4));
-        tvModeFull.setOnClickListener(v -> switchPreviewMode(0));
-        modeRow.addView(tvModeFull);
-
-        tvModeDetail = tv("1:1 滑块", 12, SUB, false);
-        tvModeDetail.setPadding(0, dp(4), dp(16), dp(4));
-        tvModeDetail.setOnClickListener(v -> switchPreviewMode(1));
-        modeRow.addView(tvModeDetail);
-
-        tvModeSplit = tv("双图并排", 12, SUB, false);
-        tvModeSplit.setPadding(0, dp(4), 0, dp(4));
-        tvModeSplit.setOnClickListener(v -> switchPreviewMode(2));
-        modeRow.addView(tvModeSplit);
-        progCard.addView(modeRow);
-
-        compareView = new CompareView(this);
-        LinearLayout.LayoutParams cvLp = new LinearLayout.LayoutParams(-1, dp(215));
-        cvLp.setMargins(0, dp(6), 0, dp(2));
-        compareView.setLayoutParams(cvLp);
-        compareView.setBackground(bg(Color.BLACK, 12));
-        compareView.setClipToOutline(true);
-        progCard.addView(compareView);
-
-        pvRow = new LinearLayout(this);
-        pvRow.setOrientation(LinearLayout.HORIZONTAL);
-        pvRow.addView(previewCol("原图", true));
-        pvRow.addView(previewCol("超分后", false));
-        progCard.addView(pvRow);
-
-        tvOutPath = tv("", 12, TEXT, true);
-        tvOutPath.setPadding(0, dp(12), 0, 0);
-        progCard.addView(tvOutPath);
-
-        LinearLayout outBtns = new LinearLayout(this);
-        outBtns.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams obLp = new LinearLayout.LayoutParams(-1, dp(46));
-        obLp.setMargins(0, dp(12), 0, 0);
-        outBtns.setLayoutParams(obLp);
-        outBtns.setVisibility(View.GONE);
-
-        btnPlay = makePrimaryBtn("播放");
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, -1, 1f);
-        pLp.setMargins(0, 0, dp(8), 0);
-        btnPlay.setLayoutParams(pLp);
-        btnPlay.setVisibility(View.GONE);
-        btnPlay.setOnClickListener(v -> playOutput());
-        outBtns.addView(btnPlay);
-
-        btnShare = makeOutlineBtn("分享");
-        btnShare.setLayoutParams(new LinearLayout.LayoutParams(0, -1, 1f));
-        btnShare.setVisibility(View.GONE);
-        btnShare.setOnClickListener(v -> shareOutput());
-        outBtns.addView(btnShare);
-        progCard.addView(outBtns);
-        root.addView(progCard);
-
-        // 可折叠的运行日志
-        LinearLayout logHead = new LinearLayout(this);
-        logHead.setOrientation(LinearLayout.HORIZONTAL);
-        logHead.setPadding(0, dp(20), 0, dp(8));
-        logHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView lt = tv("运行日志", 15, TEXT, true);
-        lt.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        logHead.addView(lt);
-        tvLogToggle = tv("展开 ▾", 12, SUB, false);
-        tvLogToggle.setPadding(dp(10), dp(4), 0, dp(4));
-        tvLogToggle.setOnClickListener(v -> toggleLog());
-        logHead.addView(tvLogToggle);
-        root.addView(logHead);
-
-        logContainer = new LinearLayout(this);
-        logContainer.setOrientation(LinearLayout.VERTICAL);
-        logContainer.setVisibility(View.GONE);
-        tvLog = tv("", 11, SUB, false);
-        tvLog.setTypeface(Typeface.MONOSPACE);
-        tvLog.setMovementMethod(new ScrollingMovementMethod());
-        tvLog.setPadding(dp(12), dp(10), dp(12), dp(10));
-        ScrollView ls = new ScrollView(this);
-        ls.setBackground(bg(CHIP_BG, 10, BORDER));
-        ls.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(170)));
-        ls.addView(tvLog);
-        logContainer.addView(ls);
-        root.addView(logContainer);
-
-        setContentView(pageScroll);
-        android.content.SharedPreferences prefs = getSharedPreferences("vsr_prefs", MODE_PRIVATE);
-        int srIdx = Math.max(0, Math.min(RES_PRESETS.length - 1, prefs.getInt("last_res_idx", 1)));
-        int sdIdx = Math.max(0, Math.min(DUR_LABELS.length - 1, prefs.getInt("last_dur_idx", 0)));
-        selectRes(srIdx);
-        selectModel(0);
-        selectDuration(sdIdx);
-        String savedModel = prefs.getString("last_model_base", MODELS[0][0]);
-        if (savedModel != null) {
-            for (int k = 0; k < modelItems.size(); k++) {
-                if (modelItems.get(k)[0].equals(savedModel)) { selectModel(k); break; }
-            }
-        }
-        switchPreviewMode(0);
-        refreshButtons();
-        log("ZHYRS 已启动（" + (isNight ? "深色" : "浅色") + "模式，跟随系统）");
-
-        String savedUriStr = prefs.getString("last_video_uri", null);
-        if (savedUriStr != null && pickedVideoUri == null && !intentHasTest(getIntent())) {
-            try {
-                android.net.Uri savedUri = android.net.Uri.parse(savedUriStr);
-                onVideoPicked(savedUri);
-            } catch (Exception ignored) {}
-        }
-        handleIntentExtras(getIntent());
-    }
-
-    private LinearLayout previewCol(String labelText, boolean left) {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-        lp.setMargins(left ? 0 : dp(6), 0, left ? dp(6) : 0, 0);
-        col.setLayoutParams(lp);
-
-        TextView t = tv(labelText, 12, SUB, false);
-        t.setPadding(0, 0, 0, dp(6));
-        col.addView(t);
-
-        ImageView iv = new ImageView(this);
-        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        iv.setBackground(bg(TRACK, 8));
-        iv.setClipToOutline(true);
-        iv.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(150)));
-        col.addView(iv);
-        if (left) ivOrig = iv; else ivSr = iv;
-        return col;
-    }
-
-    // ---------------- 交互逻辑 ----------------
-
-    private void selectRes(int idx) {
-        resIndex = idx;
-        targetShortEdge = Integer.parseInt(RES_PRESETS[idx][1]);
-        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("last_res_idx", idx).apply();
-        for (int i = 0; i < resChips.size(); i++) {
-            boolean sel = i == idx;
-            TextView c = (TextView) resChips.get(i);
-            c.setBackground(glassPillBg(sel, 22));
-            c.setTextColor(sel ? TEXT : SUB);
-            c.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            if (sel) liquidPop(c);
-        }
-        refreshResHint();
-    }
-
-    private void refreshResHint() {
-        if (tvResHint == null) return;
-        if (targetShortEdge == 0) {
-            tvResHint.setText("输出尺寸：使用模型原生倍率（当前 " + modelScale + " 倍）输出");
+    private void styleMainBtn(Button b, boolean enabled, boolean runningState) {
+        if (runningState) {
+            b.setTextColor(TEXT); b.setBackground(bg(isNight ? 0x22FFFFFF : 0x14000000, 24, 0));
+        } else if (enabled) {
+            b.setTextColor(PRIMARY_TEXT); b.setBackground(bg(PRIMARY_BG, 24, 0));
         } else {
-            int w = inputWGuess, h = inputHGuess;
-            double minSide = Math.min(w, h);
-            double f = targetShortEdge / minSide;
-            int ow = (int) Math.round(w * f) & ~1;
-            int oh = (int) Math.round(h * f) & ~1;
-            tvResHint.setText("预计输出：" + ow + " × " + oh + "（按视频原比例计算）");
+            b.setTextColor(SUB); b.setBackground(bg(isNight ? 0x14FFFFFF : 0x0A000000, 24, 0));
         }
     }
 
-    private void refreshGpuLabel() {
-        tvGpuToggle.setText(VideoProcessor.forceCpu ? "稳定 CPU 模式" : "GPU 加速：开");
+    private Button mainBtn(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(14);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setPadding(0, 0, 0, 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(46));
+        lp.setMargins(dp(14), dp(1), dp(14), dp(10));
+        b.setLayoutParams(lp);
+        styleMainBtn(b, true, false);
+        return b;
     }
 
-    private void selectModel(int idx) {
-        if (modelItems.isEmpty()) reloadModelItems();
-        if (idx < 0 || idx >= modelItems.size()) idx = 0;
-        modelIndex = idx;
-        selectedModelBase = modelItems.get(idx)[0];
-        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putString("last_model_base", selectedModelBase).apply();
-        modelScale = Integer.parseInt(modelItems.get(idx)[1]);
-        for (int i = 0; i < modelRows.size(); i++) {
-            boolean sel = i == idx;
-            modelRows.get(i).setBackground(glassCardBg(sel, 20));
-            modelChecks.get(i).setVisibility(sel ? View.VISIBLE : View.INVISIBLE);
+    private void headerRow(LinearLayout root, String rightText) {
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.HORIZONTAL);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = tv("ZHYRS", 24, TEXT, true);
+        h.addView(t);
+        TextView r = tv(rightText, 13, SUB, false);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, -2, 1f);
+        r.setGravity(Gravity.RIGHT);
+        h.addView(r, rlp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(dp(16), dp(8), dp(16), dp(10));
+        h.setLayoutParams(lp);
+        root.addView(h);
+    }
+
+    private TextView cardLabel(String s) {
+        TextView t = tv(s, 12, SUB, false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, 0, 0, dp(6));
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private void switchTab(int idx) {
+        currentTab = Math.max(0, Math.min(3, idx));
+        for (int i = 0; i < 4; i++) {
+            pages[i].setVisibility(i == currentTab ? View.VISIBLE : View.GONE);
+            styleChip(tabViews[i], i == currentTab);
         }
-        if (tvModelHint != null) {
-            tvModelHint.setText("AI 原生超分 " + modelScale + " 倍，再按你选的分辨率输出");
-        }
-        refreshResHint();
+        if (currentTab == 3) refreshSettingsMaterialPreview();
     }
 
-    private void selectDuration(int idx) {
-        durIndex = idx;
-        selectedDuration = DUR_VALUES[idx];
-        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("last_dur_idx", idx).apply();
-        for (int i = 0; i < durChips.size(); i++) {
-            boolean sel = i == idx;
-            TextView c = (TextView) durChips.get(i);
-            c.setBackground(glassPillBg(sel, 20));
-            c.setTextColor(sel ? TEXT : SUB);
-            c.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            if (sel) liquidPop(c);
-        }
-    }
+    // ==================== 模型列表与下拉弹窗 ====================
 
-    private void switchPreviewMode(int mode) {
-        previewMode = mode;
-        if (tvModeFull == null) return;
-        tvModeFull.setTextColor(mode == 0 ? TEXT : SUB);
-        tvModeDetail.setTextColor(mode == 1 ? TEXT : SUB);
-        if (tvModeSplit != null) tvModeSplit.setTextColor(mode == 2 ? TEXT : SUB);
-        tvModeFull.setTypeface(mode == 0 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tvModeDetail.setTypeface(mode == 1 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        if (tvModeSplit != null) tvModeSplit.setTypeface(mode == 2 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        if (compareView != null) compareView.setVisibility(mode == 2 ? View.GONE : View.VISIBLE);
-        if (pvRow != null) pvRow.setVisibility(mode == 2 ? View.VISIBLE : View.GONE);
-        refreshPreview();
-    }
-
-    private void refreshPreview() {
-        if (compareView != null && previewMode != 2) {
-            if (previewMode == 0) compareView.setImages(thumbOrig, thumbSr);
-            else compareView.setImages(thumbCropO, thumbCropS);
-        }
-        if (pvRow != null && previewMode == 2) {
-            if (thumbOrig != null) ivOrig.setImageBitmap(thumbOrig);
-            if (thumbSr != null) ivSr.setImageBitmap(thumbSr);
-        }
-    }
-
-    private void toggleLog() {
-        showLog = !showLog;
-        logContainer.setVisibility(showLog ? View.VISIBLE : View.GONE);
-        tvLogToggle.setText(showLog ? "收起 ▴" : "展开 ▾");
-    }
-
-    private void refreshButtons() {
-        btnStart.setEnabled(!running);
-        btnStart.setAlpha(running ? 0.5f : 1f);
-        btnStop.setEnabled(running);
-        btnStop.setAlpha(running ? 1f : 0.5f);
-    }
-
-    private boolean intentHasTest(Intent intent) {
-        return intent != null && (intent.getStringExtra("testVideoPath") != null || intent.getStringExtra("importModelZipPath") != null);
-    }
-
-    private void handleIntentExtras(Intent intent) {
-        if (intent == null) return;
-        if (Intent.ACTION_SEND.equals(intent.getAction())) {
-            Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (uri != null) onVideoPicked(uri);
-        }
-        String importZipPath = intent.getStringExtra("importModelZipPath");
-        if (importZipPath != null) {
-            startImportModelZip(android.net.Uri.fromFile(new File(importZipPath)));
-        }
-        String testPath = intent.getStringExtra("testVideoPath");
-        if (testPath != null) {
-            String mb = intent.getStringExtra("modelBase");
-            if (mb != null) {
-                reloadModelItems();
-                for (int i = 0; i < modelItems.size(); i++) {
-                    if (modelItems.get(i)[0].equals(mb)) { rebuildModelRows(); selectModel(i); break; }
-                }
-            }
-            int se = intent.getIntExtra("targetShortEdge", targetShortEdge);
-            for (int i = 0; i < RES_PRESETS.length; i++) {
-                if (Integer.parseInt(RES_PRESETS[i][1]) == se) { selectRes(i); break; }
-            }
-            targetShortEdge = se;
-            refreshResHint();
-            switchPreviewMode(intent.getIntExtra("previewMode", 0));
-            float maxDur = intent.getFloatExtra("maxDuration", -1f);
-            if (maxDur >= 0) selectedDuration = maxDur;
-            pickedVideoName = new File(testPath).getName();
-            tvPickMain.setText(pickedVideoName);
-            tvPickSub.setText("测试素材");
-            btnChangePick.setVisibility(View.VISIBLE);
-            VideoProcessor.currentInputFile = new File(testPath);
-            mainHandler.postDelayed(this::startTask, 1200);
-        }
-    }
-
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        handleIntentExtras(intent);
-    }
-
-    private void openVideoPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("video/*");
-        try { startActivityForResult(intent, REQ_PICK_VIDEO); }
-        catch (Exception e) { Toast.makeText(this, "未找到文件选择器", Toast.LENGTH_SHORT).show(); }
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_PICK_VIDEO && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            onVideoPicked(data.getData());
-        } else if (requestCode == REQ_PICK_MODEL && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            startImportModelZip(data.getData());
-        }
-    }
-
-    private void reloadModelItems() {
+    private void loadModelItems() {
         modelItems.clear();
-        for (String[] m : MODELS) modelItems.add(new String[]{m[0], m[1], m[2], m[3]});
+        for (String[] m : BUILTIN_MODELS) modelItems.add(new String[]{m[0], m[1], m[2], m[3]});
         for (CustomModelStore.Record r : CustomModelStore.list(this)) {
-            modelItems.add(new String[]{"custom:" + r.id, String.valueOf(r.scale), r.title,
-                    "自定义 · " + r.scale + "× · " + CustomModelStore.formatSize(r.bytes) + " · NCNN"});
+            modelItems.add(new String[]{"custom:" + r.id, String.valueOf(r.scale), r.title, r.scale + "× 自定义模型"});
         }
+        if (modelItems.isEmpty()) modelItems.add(new String[]{BUILTIN_MODELS[0][0], "4", "通用高清（推荐）", ""});
     }
 
-    private void rebuildModelRows() {
-        if (modelListContainer == null) return;
-        modelListContainer.removeAllViews();
-        modelRows.clear();
-        modelChecks.clear();
-        for (int i = 0; i < modelItems.size(); i++) {
-            final int idx = i;
-            final boolean isCustom = modelItems.get(i)[0].startsWith("custom:");
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(16), dp(13), dp(10), dp(13));
-            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
-            rLp.setMargins(0, 0, 0, dp(8));
-            row.setLayoutParams(rLp);
-
-            TextView check = tv("✓", 15, TEXT, true);
-            check.setPadding(0, 0, dp(10), 0);
-            row.addView(check);
-            modelChecks.add(check);
-
-            LinearLayout texts = new LinearLayout(this);
-            texts.setOrientation(LinearLayout.VERTICAL);
-            texts.addView(tv(modelItems.get(i)[2], 14, TEXT, true));
-            TextView desc = tv(modelItems.get(i)[3], 12, SUB, false);
-            desc.setPadding(0, dp(2), 0, 0);
-            texts.addView(desc);
-            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
-            texts.setLayoutParams(tLp);
-            row.addView(texts);
-
-            if (isCustom) {
-                TextView del = tv("删除", 12, SUB, true);
-                del.setPadding(dp(10), dp(6), dp(6), dp(6));
-                final String baseId = modelItems.get(i)[0];
-                del.setOnClickListener(v -> {
-                    if (running) return;
-                    new AlertDialog.Builder(this)
-                            .setTitle("删除自定义模型？")
-                            .setMessage("将从手机中移除该模型文件，不影响原压缩包。")
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton("删除", (d, w) -> {
-                                CustomModelStore.delete(MainActivity.this, baseId.substring("custom:".length()));
-                                boolean stillExists = false;
-                                reloadModelItems();
-                                rebuildModelRows();
-                                for (int k = 0; k < modelItems.size(); k++) {
-                                    if (modelItems.get(k)[0].equals(selectedModelBase)) { selectModel(k); stillExists = true; break; }
-                                }
-                                if (!stillExists) selectModel(0);
-                            })
-                            .show();
-                });
-                row.addView(del);
+    private void showModelSelectDialog(boolean forImage) {
+        loadModelItems();
+        final List<String> titles = new ArrayList<>();
+        for (String[] m : modelItems) titles.add(m[2]);
+        titles.add("＋ 导入外部模型 (.zip)");
+        String[] arr = titles.toArray(new String[0]);
+        new AlertDialog.Builder(MainActivity.this).setTitle("选择模型").setItems(arr, (d, which) -> {
+            if (which < modelItems.size()) {
+                String[] m = modelItems.get(which);
+                if (forImage) {
+                    imgModelId = m[0]; imgModelScale = Integer.parseInt(m[1]);
+                    prefs.edit().putString("img_model_base", m[0]).apply();
+                    imgModelTv.setText(m[2]);
+                } else {
+                    modelIndex = which; modelScale = Integer.parseInt(m[1]);
+                    srModelTv.setText(m[2]);
+                    prefs.edit().putString("last_model_base", m[0]).apply();
+                    updateSrEstText();
+                }
+            } else {
+                openModelZipPicker();
             }
-
-            row.setOnClickListener(v -> { if (!running && !importingModel) { selectModel(idx); liquidPop(row); } });
-            modelRows.add(row);
-            modelListContainer.addView(row);
-        }
+        }).show();
     }
 
     private void openModelZipPicker() {
-        if (importingModel || running) return;
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        try { startActivityForResult(intent, REQ_PICK_MODEL); }
-        catch (Exception e) { Toast.makeText(this, "未找到文件选择器", Toast.LENGTH_SHORT).show(); }
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        try { startActivityForResult(i, REQ_MODEL_ZIP); } catch (Exception e) { toast("未找到文件选择器"); }
     }
 
-    private void startImportModelZip(Uri uri) {
-        if (importingModel) return;
-        importingModel = true;
-        tvModelHint.setText("正在解压并试跑验证模型，请稍候…");
-        Toast.makeText(this, "开始导入模型，大模型试跑可能需要十几秒", Toast.LENGTH_LONG).show();
-        log("开始导入外部模型包…");
+    private void showModelManageDialog() {
+        List<CustomModelStore.Record> customs = CustomModelStore.list(this);
+        List<String> items = new ArrayList<>();
+        items.add("＋ 导入外部模型 (.zip)");
+        for (CustomModelStore.Record r : customs) items.add("删除：「" + r.title + "」");
+        new AlertDialog.Builder(MainActivity.this).setTitle("模型库管理").setItems(items.toArray(new String[0]), (d, w) -> {
+            if (w == 0) openModelZipPicker();
+            else {
+                final String delId = customs.get(w - 1).id;
+                new AlertDialog.Builder(MainActivity.this).setTitle("删除该自定义模型？").setPositiveButton("删除", (dd, ww) -> {
+                    CustomModelStore.delete(this, delId);
+                    loadModelItems();
+                    modelIndex = 0; modelScale = Integer.parseInt(modelItems.get(0)[1]);
+                    srModelTv.setText(modelItems.get(0)[2]);
+                    imgModelId = modelItems.get(0)[0];
+                    toast("已删除自定义模型");
+                }).setNegativeButton("取消", null).show();
+            }
+        }).show();
+    }
+
+    // ==================== 第 0 页：超分辨率 ====================
+
+    private View buildSRPage() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, 0, 0, dp(20));
+        sv.addView(root);
+        headerRow(root, "超分辨率");
+
+        // 素材卡
+        LinearLayout sc = cleanCard();
+        LinearLayout infoRow = new LinearLayout(this);
+        infoRow.setOrientation(LinearLayout.HORIZONTAL);
+        infoRow.setGravity(Gravity.CENTER_VERTICAL);
+        srThumbIv = new ImageView(this);
+        srThumbIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        srThumbIv.setClipToOutline(true);
+        srThumbIv.setBackground(bg(CHIP_BG, 10, 0));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(64), dp(48));
+        tlp.setMargins(0, 0, dp(10), 0);
+        srThumbIv.setLayoutParams(tlp);
+        srThumbIv.setVisibility(View.GONE);
+        srThumbIv.setOnClickListener(v -> previewCurrentMaterial());
+        infoRow.addView(srThumbIv);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        srNameTv = tv("未选择视频", 14, TEXT, true);
+        srDetailTv = tv("从相册或文件添加视频素材", 12, SUB, false);
+        texts.addView(srNameTv); texts.addView(srDetailTv);
+        LinearLayout.LayoutParams tlp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        infoRow.addView(texts, tlp2);
+        sc.addView(infoRow);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(-1, -2);
+        brlp.setMargins(0, dp(8), 0, 0);
+        btnRow.setLayoutParams(brlp);
+        Button bAlb = smallActionBtn("相册", v -> pickVideo(false, REQ_SR_ALBUM));
+        Button bFile = smallActionBtn("文件", v -> pickVideo(true, REQ_SR_FILE));
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, -2, 1f);
+        half.setMargins(0, 0, dp(4), 0);
+        btnRow.addView(bAlb, half);
+        btnRow.addView(bFile, new LinearLayout.LayoutParams(0, -2, 1f));
+        sc.addView(btnRow);
+        root.addView(sc);
+
+        srResumeTv = tv("", 11, SUB, false);
+        if (VideoProcessor.hadUncleanRun(this)) {
+            srResumeTv.setText("上次未跑完：素材已恢复并自动开启稳定CPU，可直接点开始超分继续");
+        } else {
+            srResumeTv.setVisibility(View.GONE);
+        }
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.setMargins(dp(18), 0, dp(16), dp(8));
+        srResumeTv.setLayoutParams(rlp);
+        root.addView(srResumeTv);
+
+        // 参数卡（四行）
+        LinearLayout pc = cleanCard();
+        srResRow = buildChipRow(SR_KIND_RES);
+        addParamRow(pc, "分辨率", srResRow);
+        LinearLayout mRow = new LinearLayout(this);
+        mRow.setOrientation(LinearLayout.HORIZONTAL);
+        mRow.setGravity(Gravity.CENTER_VERTICAL);
+        srModelTv = tv(modelItems.get(0)[2], 12, TEXT, true);
+        srModelTv.setGravity(Gravity.CENTER_VERTICAL);
+        srModelTv.setPadding(dp(10), 0, dp(10), 0);
+        srModelTv.setBackground(chipBg(false));
+        srModelTv.setOnClickListener(v -> { if (!running) showModelSelectDialog(false); });
+        mRow.addView(srModelTv, new LinearLayout.LayoutParams(0, dp(34), 1f));
+        TextView manageTv = tv("管理", 12, SUB, false);
+        manageTv.setGravity(Gravity.CENTER);
+        manageTv.setLayoutParams(new LinearLayout.LayoutParams(dp(46), dp(34)));
+        manageTv.setOnClickListener(v -> { if (!running) showModelManageDialog(); });
+        mRow.addView(manageTv);
+        addParamRow(pc, "模型", mRow);
+        srScaleRow = buildChipRow(SR_KIND_SCALE);
+        addParamRow(pc, "倍率", srScaleRow);
+        srDurRow = buildChipRow(SR_KIND_DUR);
+        addParamRow(pc, "范围", srDurRow);
+        root.addView(pc);
+
+        srStartBtn = mainBtn("开始超分");
+        styleMainBtn(srStartBtn, false, false);
+        srStartBtn.setOnClickListener(v -> {
+            if (running) { VideoProcessor.cancel(); return; }
+            startSRTask();
+        });
+        root.addView(srStartBtn);
+
+        // 结果与拉杆对比卡
+        LinearLayout rc = cleanCard();
+        LinearLayout stRow = new LinearLayout(this);
+        stRow.setOrientation(LinearLayout.HORIZONTAL);
+        stRow.setGravity(Gravity.CENTER_VERTICAL);
+        srStageTv = tv("待开始", 14, TEXT, true);
+        srPctTv = tv("0%", 14, TEXT, true);
+        srStageTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        stRow.addView(srStageTv); stRow.addView(srPctTv);
+        rc.addView(stRow);
+
+        srProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        srProgress.setMax(1000);
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, dp(4));
+        pLp.setMargins(0, dp(6), 0, dp(6));
+        rc.addView(srProgress, pLp);
+
+        srStatsTv = tv("尚未开始处理", 11, SUB, false);
+        rc.addView(srStatsTv);
+
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        modeRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(-1, -2);
+        mrLp.setMargins(0, dp(6), 0, dp(6));
+        modeRow.setLayoutParams(mrLp);
+        srTabMode0 = tv("滑块对比", 12, TEXT, true);
+        srTabMode0.setPadding(0, dp(4), dp(14), dp(4));
+        srTabMode0.setOnClickListener(v -> { previewMode = 0; refreshSrModeTabs(); refreshSrCompare(); });
+        srTabMode1 = tv("1:1 细节", 12, SUB, false);
+        srTabMode1.setPadding(0, dp(4), dp(8), dp(4));
+        srTabMode1.setOnClickListener(v -> { previewMode = 1; refreshSrModeTabs(); refreshSrCompare(); });
+        modeRow.addView(srTabMode0); modeRow.addView(srTabMode1);
+        srEstTv = tv("", 11, SUB, false);
+        srEstTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        srEstTv.setGravity(Gravity.RIGHT);
+        modeRow.addView(srEstTv);
+        rc.addView(modeRow);
+
+        srCompare = new CompareView(this);
+        srCompare.setBackground(bg(Color.BLACK, 14, 0));
+        srCompare.setClipToOutline(true);
+        rc.addView(srCompare, new LinearLayout.LayoutParams(-1, dp(200)));
+
+        srDoneRow = new LinearLayout(this);
+        srDoneRow.setOrientation(LinearLayout.HORIZONTAL);
+        srDoneRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams drLp = new LinearLayout.LayoutParams(-1, -2);
+        drLp.setMargins(0, dp(8), 0, 0);
+        srDoneRow.setLayoutParams(drLp);
+        srPlayBtn = tv("播放", 12, TEXT, true);
+        srShareBtn = tv("分享", 12, TEXT, true);
+        styleChip(srPlayBtn, false); styleChip(srShareBtn, false);
+        srPlayBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1f));
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        shLp.setMargins(dp(8), 0, 0, 0);
+        srShareBtn.setLayoutParams(shLp);
+        srPlayBtn.setGravity(Gravity.CENTER); srShareBtn.setGravity(Gravity.CENTER);
+        srPlayBtn.setOnClickListener(v -> openOutput(srOutputUri, "video/mp4"));
+        srShareBtn.setOnClickListener(v -> shareOutput(srOutputUri, "video/mp4"));
+        srDoneRow.addView(srPlayBtn); srDoneRow.addView(srShareBtn);
+        rc.addView(srDoneRow);
+
+        srLogToggle = tv("运行日志 ▾", 11, SUB, false);
+        srLogToggle.setPadding(0, dp(8), 0, 0);
+        srLogToggle.setOnClickListener(v -> {
+            srLogBox.setVisibility(srLogBox.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+        });
+        rc.addView(srLogToggle);
+        srLogBox = new LinearLayout(this);
+        srLogBox.setVisibility(View.GONE);
+        srLogTv = tv("", 10, SUB, false);
+        srLogTv.setTypeface(Typeface.MONOSPACE);
+        srLogBox.addView(srLogTv);
+        rc.addView(srLogBox);
+
+        root.addView(rc);
+        updateSrEstText();
+        return sv;
+    }
+
+    private static final int SR_KIND_RES = 1, SR_KIND_SCALE = 2, SR_KIND_DUR = 3;
+
+    private LinearLayout buildChipRow(final int kind) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        String[] labels = kind == SR_KIND_RES ? RES_LABELS : (kind == SR_KIND_SCALE ? SCALE_LABELS : DUR_LABELS);
+        for (int i = 0; i < labels.length; i++) {
+            final int idx = i;
+            View.OnClickListener l = v -> {
+                if (kind == SR_KIND_RES) { srResIdx = idx; srScaleChoice = "auto"; }
+                else if (kind == SR_KIND_SCALE) { srScaleChoice = SCALE_KEYS[idx]; }
+                else { srDurIdx = idx; testOverrideDur = -1; prefs.edit().putInt("last_dur_idx", srDurIdx).apply(); }
+                refreshSrChips(); updateSrEstText();
+            };
+            TextView chip = cleanChip(labels[i], false, l);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            r.addView(chip, lp);
+        }
+        refreshSrChipsOn(r, kind);
+        return r;
+    }
+
+    private void refreshSrChips() {
+        refreshSrChipsOn(srResRow, SR_KIND_RES);
+        refreshSrChipsOn(srScaleRow, SR_KIND_SCALE);
+        refreshSrChipsOn(srDurRow, SR_KIND_DUR);
+    }
+
+    private void refreshSrChipsOn(LinearLayout row, int kind) {
+        if (row == null) return;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            boolean sel = false;
+            if (kind == SR_KIND_RES) sel = srScaleChoice.equals("auto") && srResIdx == i;
+            else if (kind == SR_KIND_SCALE) sel = srScaleChoice.equals(SCALE_KEYS[i]);
+            else sel = srDurIdx == i;
+            styleChip((TextView) row.getChildAt(i), sel);
+        }
+    }
+
+    private void refreshSrModeTabs() {
+        srTabMode0.setTypeface(previewMode == 0 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        srTabMode0.setTextColor(previewMode == 0 ? TEXT : SUB);
+        srTabMode1.setTypeface(previewMode == 1 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        srTabMode1.setTextColor(previewMode == 1 ? TEXT : SUB);
+    }
+
+    private int effectiveShortEdge() {
+        switch (srScaleChoice) {
+            case "1": return scaledSE(1.0);
+            case "2": return scaledSE(2.0);
+            case "4": return scaledSE(4.0);
+            case "native": return 0;
+            default: return RES_SHORT_EDGES[srResIdx];
+        }
+    }
+
+    private int scaledSE(double mult) {
+        double w = srSrcW * mult, h = srSrcH * mult;
+        if (w * h > 16_000_000.0) { double k = Math.sqrt(16_000_000.0 / (w * h)); w *= k; h *= k; }
+        return Math.max(2, ((int) Math.round(Math.min(w, h))) & ~1);
+    }
+
+    private void updateSrEstText() {
+        if (srEstTv == null) return;
+        int se = effectiveShortEdge();
+        if (se == 0) {
+            int w = srSrcW * modelScale, h = srSrcH * modelScale;
+            srEstTv.setText("原生 " + w + "×" + h);
+            return;
+        }
+        double f = se / (double) Math.max(1, Math.min(srSrcW, srSrcH));
+        int w = ((int) Math.round(srSrcW * f)) & ~1, h = ((int) Math.round(srSrcH * f)) & ~1;
+        srEstTv.setText("预计输出 " + w + "×" + h);
+    }
+
+    private void refreshSrCompare() {
+        if (srCompare == null) return;
+        if (previewMode == 1) srCompare.setImages(prevCO != null ? prevCO : prevOrig, prevCS != null ? prevCS : prevSr);
+        else srCompare.setImages(prevOrig, prevSr);
+    }
+
+    private Button smallActionBtn(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(12);
+        b.setAllCaps(false);
+        b.setTextColor(TEXT);
+        b.setBackground(bg(isNight ? 0x14FFFFFF : 0x0F000000, 18, 0));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(34));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private void pickVideo(boolean fileMode, int req) {
+        Intent i = fileMode ? new Intent(Intent.ACTION_GET_CONTENT) : new Intent(Intent.ACTION_PICK);
+        if (fileMode) { i.setType("video/*"); i.addCategory(Intent.CATEGORY_OPENABLE); }
+        else i.setData(MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
+        try { startActivityForResult(i, req); } catch (Exception e) { toast("未找到可用选择器"); }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (req == REQ_SR_ALBUM || req == REQ_SR_FILE) {
+            adoptSrUri(uri);
+        } else if (req == REQ_MODEL_ZIP) {
+            startImportZip(uri);
+        } else if (req == REQ_INT_ALBUM || req == REQ_INT_FILE) {
+            adoptInterpUri(uri);
+        } else if (req == REQ_IMG_ALBUM || req == REQ_IMG_FILE) {
+            adoptImageUri(uri);
+        }
+    }
+
+    private void adoptSrUri(Uri uri) {
+        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+        srVideoUri = uri; srDirectFile = null;
+        prefs.edit().putString("last_video_uri", uri.toString()).apply();
+        loadSrInfoAndThumb(() -> srOutputUri = null);
+    }
+
+    private void loadSrInfoAndThumb(Runnable after) {
+        final Uri u = srVideoUri;
+        srNameTv.setText(queryName(u));
+        srDetailTv.setText("正在读取素材信息…");
+        new Thread(() -> {
+            String info = "视频素材"; int w = srSrcW, h = srSrcH;
+            Bitmap thumb = null;
+            try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
+                mmr.setDataSource(MainActivity.this, u);
+                String ws = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                String hs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                String ds = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                String rts = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                w = ws != null ? Integer.parseInt(ws) : 1920;
+                h = hs != null ? Integer.parseInt(hs) : 1080;
+                int rot = rts != null ? Integer.parseInt(rts) : 0;
+                if (rot == 90 || rot == 270) { int t = w; w = h; h = t; }
+                double sec = ds != null ? Double.parseDouble(ds) / 1000.0 : 0;
+                info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", sec) + " 秒";
+                thumb = mmr.getFrameAtTime(50000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            } catch (Exception e) { info = "视频素材（可直接超分）"; }
+            final String fi = info; final int fw = w, fh = h; final Bitmap ft = thumb;
+            runOnUiThread(() -> {
+                if (srVideoUri != u) return;
+                srSrcW = fw; srSrcH = fh;
+                srDetailTv.setText(fi);
+                if (ft != null) { srThumbIv.setImageBitmap(ft); srThumbIv.setVisibility(View.VISIBLE); }
+                prevOrig = ft; prevSr = null; prevCO = null; prevCS = null;
+                srStageTv.setText("已就绪"); srStatsTv.setText("准备好后可以开始超分"); srProgress.setProgress(0);
+                srDoneRow.setVisibility(View.GONE);
+                refreshSrCompare(); updateSrEstText();
+            });
+        }).start();
+    }
+
+    private void startSRTask() {
+        if (srVideoUri == null && srDirectFile == null) { toast("请先选择视频素材"); return; }
+        running = true;
+        srStartBtn.setText("停止超分");
+        styleMainBtn(srStartBtn, true, true);
+        srDoneRow.setVisibility(View.GONE);
+        srResumeTv.setVisibility(View.GONE);
+        srStageTv.setText("正在加载模型…"); srProgress.setProgress(0); srPctTv.setText("0%");
+        final double maxDur = testOverrideDur >= 0 ? testOverrideDur : DUR_VALUES[srDurIdx];
+        final int tse = effectiveShortEdge();
+        final String modelBase = modelItems.get(modelIndex)[0];
+        final int mScale = modelScale;
+
         new Thread(() -> {
             try {
-                CustomModelStore.Record rec = CustomModelStore.importFromZip(MainActivity.this, uri);
+                File f = srDirectFile != null ? srDirectFile : new File(VideoProcessor.findVideoPath(this, srVideoUri));
+                final String baseName = srDirectFile != null ? srDirectFile.getName().replaceAll("\\.[^.]+$", "") : srDisplayBase;
+                VideoProcessor.run(this, f, baseName, modelBase, mScale, maxDur, tse, new VideoProcessor.Callback() {
+                    @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
+                    @Override public void onProgress(double pct, int done, int total, double fps, double etaSec, long elapsedSec, String stage) {
+                        runOnUiThread(() -> {
+                            srStageTv.setText(stage); srProgress.setProgress((int) (pct * 10));
+                            srPctTv.setText(Math.round(pct) + "%");
+                            srStatsTv.setText(String.format(Locale.US, "已处理 %d/%d 帧 · %.1f 帧/秒 · 剩余 %.0f 秒", done, total, fps, etaSec));
+                        });
+                    }
+                    @Override public void onPreview(Bitmap orig, Bitmap sr, Bitmap cropOrig, Bitmap cropSr, int frameIdx, int outW, int outH) {
+                        runOnUiThread(() -> {
+                            prevOrig = orig; prevSr = sr; prevCO = cropOrig; prevCS = cropSr;
+                            refreshSrCompare();
+                        });
+                    }
+                    @Override public void onDone(Uri contentUri, String displayPath, int frames, double elapsedSec, double sizeMB) {
+                        runOnUiThread(() -> {
+                            running = false;
+                            srOutputUri = contentUri;
+                            srStartBtn.setText("开始超分"); styleMainBtn(srStartBtn, true, false);
+                            srStageTv.setText("完成 · 已保存到相册"); srProgress.setProgress(1000); srPctTv.setText("100%");
+                            srStatsTv.setText(String.format(Locale.US, "共 %d 帧 · %.2f MB · 用时 %.1f 秒", frames, sizeMB, elapsedSec));
+                            srDoneRow.setVisibility(View.VISIBLE);
+                        });
+                    }
+                    @Override public void onError(String message) {
+                        runOnUiThread(() -> {
+                            running = false;
+                            srStartBtn.setText("开始超分"); styleMainBtn(srStartBtn, message == null || !message.contains("取消"), false);
+                            srStageTv.setText(message != null && message.contains("取消") ? "已停止" : "出错停止");
+                            srStatsTv.setText(message == null ? "" : message);
+                            toast(message);
+                        });
+                    }
+                });
+            } catch (Throwable e) {
+                runOnUiThread(() -> {
+                    running = false; srStartBtn.setText("开始超分"); styleMainBtn(srStartBtn, true, false);
+                    toast("启动失败：" + e.getMessage());
+                });
+            }
+        }).start();
+    }
+
+    private void appendLog(String line) {
+        if (srLogTv == null || line == null) return;
+        CharSequence old = srLogTv.getText();
+        String s = (old.length() > 6000 ? old.subSequence(old.length() - 5000, old.length()) : old) + line + "\n";
+        srLogTv.setText(s);
+    }
+
+    private void openOutput(Uri uri, String mime) {
+        if (uri == null) return;
+        Intent i = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(i); } catch (Exception e) { toast("无法打开文件"); }
+    }
+
+    private void shareOutput(Uri uri, String mime) {
+        if (uri == null) return;
+        Intent i = new Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(Intent.createChooser(i, "分享")); } catch (Exception e) { toast("分享失败"); }
+    }
+
+    private void previewCurrentMaterial() {
+        if (prevOrig == null) return;
+        showBitmapDialog(prevOrig, srNameTv.getText().toString());
+    }
+
+    private void showBitmapDialog(Bitmap bmp, String title) {
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(bmp);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setBackgroundColor(Color.BLACK);
+        new AlertDialog.Builder(MainActivity.this).setTitle(title).setView(iv).setPositiveButton("关闭", null).show();
+    }
+
+    // ==================== 第 1 页：补帧 ====================
+
+    private View buildInterpPage() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, 0, 0, dp(20));
+        sv.addView(root);
+        headerRow(root, "补帧");
+
+        LinearLayout sc = cleanCard();
+        LinearLayout infoRow = new LinearLayout(this);
+        infoRow.setOrientation(LinearLayout.HORIZONTAL);
+        infoRow.setGravity(Gravity.CENTER_VERTICAL);
+        intNameTv = tv("未选择视频", 14, TEXT, true);
+        intInfoTv = tv("选择视频后可预览素材", 12, SUB, false);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(intNameTv); texts.addView(intInfoTv);
+        infoRow.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+        sc.addView(infoRow);
+        LinearLayout br = new LinearLayout(this);
+        br.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.setMargins(0, dp(8), 0, 0);
+        br.setLayoutParams(blp);
+        br.addView(smallActionBtn("相册", v -> pickVideo(false, REQ_INT_ALBUM)), new LinearLayout.LayoutParams(0, -2, 1f));
+        View sp = new View(this); br.addView(sp, new LinearLayout.LayoutParams(dp(8), 1));
+        br.addView(smallActionBtn("文件", v -> pickVideo(true, REQ_INT_FILE)), new LinearLayout.LayoutParams(0, -2, 1f));
+        sc.addView(br);
+        TextView useSr = tv("使用超分辨率页的素材", 11, SUB, false);
+        useSr.setPadding(0, dp(8), 0, 0);
+        useSr.setOnClickListener(v -> {
+            if (intRunning) return;
+            if (srDirectFile != null) { intDirectFile = srDirectFile; adoptInterpDirectFile(intDirectFile); }
+            else if (srVideoUri != null) adoptInterpUri(srVideoUri);
+            else toast("超分辨率页还没有素材");
+        });
+        sc.addView(useSr);
+        root.addView(sc);
+
+        LinearLayout pc = cleanCard();
+        intFactorRow = new LinearLayout(this);
+        intFactorRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] fLabels = {"1×", "2×", "3×", "4×"};
+        for (int i = 0; i < 4; i++) {
+            final int f = i + 1;
+            TextView c = cleanChip(fLabels[i], f == intFactor, v -> { intFactor = f; refreshIntChips(); updateIntFpsLabel(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            intFactorRow.addView(c, lp);
+        }
+        addParamRow(pc, "倍率", intFactorRow);
+
+        intDurRow = new LinearLayout(this);
+        intDurRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            TextView c = cleanChip(DUR_LABELS[i], idx == intDurIdx, v -> { intDurIdx = idx; refreshIntChips(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            intDurRow.addView(c, lp);
+        }
+        addParamRow(pc, "范围", intDurRow);
+
+        intFpsTv = tv("目标帧率 60.0 fps", 11, SUB, false);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-1, -2);
+        flp.setMargins(0, dp(8), 0, 0);
+        pc.addView(intFpsTv, flp);
+        root.addView(pc);
+
+        intStartBtn = mainBtn("开始补帧");
+        styleMainBtn(intStartBtn, false, false);
+        intStartBtn.setOnClickListener(v -> {
+            if (intRunning) { FrameInterpProcessor.cancel(); return; }
+            startInterpTask();
+        });
+        root.addView(intStartBtn);
+
+        LinearLayout rc = cleanCard();
+        LinearLayout sr = new LinearLayout(this);
+        sr.setOrientation(LinearLayout.HORIZONTAL);
+        intStageTv = tv("待开始", 14, TEXT, true);
+        intPctTv = tv("0%", 14, TEXT, true);
+        sr.addView(intStageTv, new LinearLayout.LayoutParams(0, -2, 1f));
+        sr.addView(intPctTv);
+        rc.addView(sr);
+        intProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        intProgress.setMax(1000);
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, dp(4));
+        pLp.setMargins(0, dp(6), 0, dp(6));
+        rc.addView(intProgress, pLp);
+        intStatsTv = tv("支持 1–4 倍帧率补帧", 11, SUB, false);
+        rc.addView(intStatsTv);
+        intPreviewIv = new ImageView(this);
+        intPreviewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        intPreviewIv.setBackground(bg(Color.BLACK, 12, 0));
+        intPreviewIv.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(180));
+        ivLp.setMargins(0, dp(8), 0, 0);
+        intPreviewIv.setLayoutParams(ivLp);
+        intPreviewIv.setOnClickListener(v -> { if (intPreviewBmp != null) showBitmapDialog(intPreviewBmp, "补帧预览"); });
+        rc.addView(intPreviewIv);
+
+        intDoneRow = new LinearLayout(this);
+        intDoneRow.setOrientation(LinearLayout.HORIZONTAL);
+        intDoneRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.setMargins(0, dp(8), 0, 0);
+        intDoneRow.setLayoutParams(dlp);
+        intPlayBtn = tv("播放", 12, TEXT, true); intShareBtn = tv("分享", 12, TEXT, true);
+        styleChip(intPlayBtn, false); styleChip(intShareBtn, false);
+        intPlayBtn.setGravity(Gravity.CENTER); intShareBtn.setGravity(Gravity.CENTER);
+        intPlayBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1f));
+        LinearLayout.LayoutParams isLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        isLp.setMargins(dp(8), 0, 0, 0); intShareBtn.setLayoutParams(isLp);
+        intPlayBtn.setOnClickListener(v -> openOutput(intOutputUri, "video/mp4"));
+        intShareBtn.setOnClickListener(v -> shareOutput(intOutputUri, "video/mp4"));
+        intDoneRow.addView(intPlayBtn); intDoneRow.addView(intShareBtn);
+        rc.addView(intDoneRow);
+        root.addView(rc);
+        updateIntFpsLabel();
+        return sv;
+    }
+
+    private void refreshIntChips() {
+        for (int i = 0; i < 4; i++) {
+            styleChip((TextView) intFactorRow.getChildAt(i), intFactor == i + 1);
+            styleChip((TextView) intDurRow.getChildAt(i), intDurIdx == i);
+        }
+    }
+
+    private void updateIntFpsLabel() {
+        double target = intFactor == 1 ? intSourceFps : Math.min(120, intSourceFps * intFactor);
+        intFpsTv.setText(String.format(Locale.US, "目标帧率 %.1f fps（原 %.1f fps）", target, intSourceFps));
+    }
+
+    private void adoptInterpUri(Uri uri) {
+        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+        intVideoUri = uri; intDirectFile = null;
+        prefs.edit().putString("interp_uri", uri.toString()).apply();
+        intName = queryName(uri);
+        readInterpMeta(uri);
+    }
+
+    private void adoptInterpDirectFile(File f) {
+        intDirectFile = f; intVideoUri = null;
+        intName = f.getName().replaceAll("\\.[^.]+$", "");
+        prefs.edit().remove("interp_uri").apply();
+        readInterpMeta(f.getAbsolutePath());
+    }
+
+    private void readInterpMeta(final Uri u) {
+        new Thread(() -> {
+            int w = 0, h = 0; double fps = 30, dur = 0;
+            Bitmap t = null;
+            try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
+                mmr.setDataSource(this, u);
+                w = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
+                h = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+                String r = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                if (r != null && (Integer.parseInt(r) == 90 || Integer.parseInt(r) == 270)) { int s = w; w = h; h = s; }
+                fps = Double.parseDouble(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE) != null
+                        ? mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE) : "30");
+                if (fps < 1) fps = 30;
+                dur = Double.parseDouble(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)) / 1000.0;
+                t = mmr.getFrameAtTime(50000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            } catch (Exception ignored) {}
+            final String info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", fps) + "fps · " + String.format(Locale.US, "%.1f", dur) + "秒";
+            final double ffps = fps;
+            runOnUiThread(() -> {
+                if (intVideoUri != u) return;
+                intBaseName = intName.contains(".") ? intName.substring(0, intName.lastIndexOf('.')) : intName;
+                intInfoTv.setText(info); intNameTv.setText(intName);
+                intSourceFps = ffps; updateIntFpsLabel();
+                intOutputUri = null; intDoneRow.setVisibility(View.GONE);
+                intStageTv.setText("已就绪"); intProgress.setProgress(0); intPctTv.setText("0%");
+            });
+        }).start();
+    }
+
+    private void readInterpMeta(final String path) {
+        new Thread(() -> {
+            int w = 0, h = 0; double fps = 30, dur = 0;
+            try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
+                mmr.setDataSource(path);
+                w = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
+                h = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+                dur = Double.parseDouble(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)) / 1000.0;
+            } catch (Exception ignored) {}
+            final String info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", fps) + "fps · " + String.format(Locale.US, "%.1f", dur) + "秒";
+            runOnUiThread(() -> {
+                intNameTv.setText(intName); intInfoTv.setText(info);
+                intSourceFps = fps; updateIntFpsLabel();
+                intOutputUri = null; intDoneRow.setVisibility(View.GONE);
+                intStageTv.setText("已就绪"); intProgress.setProgress(0); intPctTv.setText("0%");
+            });
+        }).start();
+    }
+
+    private void startInterpTask() {
+        if (intVideoUri == null && intDirectFile == null) { toast("请先选择视频"); return; }
+        intRunning = true;
+        intStartBtn.setText("停止补帧"); styleMainBtn(intStartBtn, true, true);
+        intDoneRow.setVisibility(View.GONE);
+        intStageTv.setText("初始化补帧…"); intProgress.setProgress(0); intPctTv.setText("0%");
+        final double maxDur = DUR_VALUES[intDurIdx];
+        final int factor = intFactor;
+        new Thread(() -> {
+            try {
+                final File f = intDirectFile != null ? intDirectFile : new File(VideoProcessor.findVideoPath(this, intVideoUri));
+                final String base = intDirectFile != null ? f.getName().replaceAll("\\.[^.]+$", "") : intBaseName;
+                FrameInterpProcessor.run(this, f, base, factor, maxDur, new VideoProcessor.Callback() {
+                    @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
+                    @Override public void onProgress(double pct, int done, int total, double fps, double eta, long el, String stg) {
+                        runOnUiThread(() -> {
+                            intStageTv.setText(stg); intProgress.setProgress((int) (pct * 10)); intPctTv.setText(Math.round(pct) + "%");
+                            intStatsTv.setText(String.format(Locale.US, "已输出 %d/%d 帧 · %.1f 帧/秒", done, total, fps));
+                        });
+                    }
+                    @Override public void onPreview(Bitmap orig, Bitmap sr, Bitmap co, Bitmap cs, int idx, int ow, int oh) {
+                        runOnUiThread(() -> {
+                            intPreviewBmp = orig;
+                            intPreviewIv.setImageBitmap(orig); intPreviewIv.setVisibility(View.VISIBLE);
+                        });
+                    }
+                    @Override public void onDone(Uri uri, String p, int frames, double sec, double mb) {
+                        runOnUiThread(() -> {
+                            intRunning = false; intOutputUri = uri;
+                            intStartBtn.setText("开始补帧"); styleMainBtn(intStartBtn, true, false);
+                            intStageTv.setText("补帧完成 · 已存相册"); intProgress.setProgress(1000); intPctTv.setText("100%");
+                            intStatsTv.setText(String.format(Locale.US, "共 %d 帧 · %.1f MB · %.1f 秒", frames, mb, sec));
+                            intDoneRow.setVisibility(View.VISIBLE);
+                        });
+                    }
+                    @Override public void onError(String msg) {
+                        runOnUiThread(() -> {
+                            intRunning = false;
+                            intStartBtn.setText("开始补帧"); styleMainBtn(intStartBtn, true, false);
+                            intStageTv.setText(msg != null && msg.contains("取消") ? "已停止" : "补帧出错");
+                            toast(msg);
+                        });
+                    }
+                });
+            } catch (Throwable e) {
+                runOnUiThread(() -> { intRunning = false; intStartBtn.setText("开始补帧"); styleMainBtn(intStartBtn, true, false); toast("补帧失败：" + e.getMessage()); });
+            }
+        }).start();
+    }
+
+    // ==================== 第 2 页：图片放大（仅图片，可选倍率） ====================
+
+    private View buildImagePage() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, 0, 0, dp(20));
+        sv.addView(root);
+        headerRow(root, "图片放大");
+
+        LinearLayout sc = cleanCard();
+        imgPlaceholder = tv("放入图片（不支持视频）", 12, SUB, false);
+        ((TextView) imgPlaceholder).setGravity(Gravity.CENTER);
+        imgPlaceholder.setBackground(bg(isNight ? 0x14FFFFFF : 0x0F000000, 12, 0));
+        sc.addView(imgPlaceholder, new LinearLayout.LayoutParams(-1, dp(88)));
+
+        imgPreviewIv = new ImageView(this);
+        imgPreviewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        imgPreviewIv.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(165));
+        ivLp.setMargins(0, 0, 0, dp(6));
+        imgPreviewIv.setLayoutParams(ivLp);
+        imgPreviewIv.setOnClickListener(v -> { if (imgOrigP != null) showBitmapDialog(imgOrigP, "图片素材预览"); });
+        sc.addView(imgPreviewIv);
+
+        LinearLayout br = new LinearLayout(this);
+        br.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.setMargins(0, dp(8), 0, 0);
+        br.setLayoutParams(blp);
+        br.addView(smallActionBtn("相册选图", v -> pickImage(false)), new LinearLayout.LayoutParams(0, -2, 1f));
+        View sp = new View(this); br.addView(sp, new LinearLayout.LayoutParams(dp(8), 1));
+        br.addView(smallActionBtn("文件选图", v -> pickImage(true)), new LinearLayout.LayoutParams(0, -2, 1f));
+        sc.addView(br);
+        root.addView(sc);
+
+        LinearLayout pc = cleanCard();
+        imgScaleRow = new LinearLayout(this);
+        imgScaleRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] sKeys = {"2", "4", "native"}, sNames = {"2×", "4×", "原生"};
+        for (int i = 0; i < 3; i++) {
+            final String key = sKeys[i];
+            TextView c = cleanChip(sNames[i], imgScaleKey.equals(key), v -> { imgScaleKey = key; refreshImgScaleChips(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            imgScaleRow.addView(c, lp);
+        }
+        addParamRow(pc, "倍率", imgScaleRow);
+
+        LinearLayout mRow = new LinearLayout(this);
+        mRow.setOrientation(LinearLayout.HORIZONTAL);
+        imgModelTv = tv(BUILTIN_MODELS[0][2], 12, TEXT, true);
+        imgModelTv.setGravity(Gravity.CENTER_VERTICAL);
+        imgModelTv.setPadding(dp(10), 0, dp(10), 0);
+        imgModelTv.setBackground(chipBg(false));
+        imgModelTv.setOnClickListener(v -> { if (!imgRunning) showModelSelectDialog(true); });
+        mRow.addView(imgModelTv, new LinearLayout.LayoutParams(-1, dp(32)));
+        addParamRow(pc, "模型", mRow);
+        root.addView(pc);
+
+        imgStartBtn = mainBtn("开始无损放大");
+        styleMainBtn(imgStartBtn, false, false);
+        imgStartBtn.setOnClickListener(v -> startImgTask());
+        root.addView(imgStartBtn);
+
+        LinearLayout rc = cleanCard();
+        imgStageTv = tv("待开始", 14, TEXT, true);
+        rc.addView(imgStageTv);
+        imgResultTv = tv("", 11, SUB, false);
+        imgResultTv.setPadding(0, dp(4), 0, dp(6));
+        rc.addView(imgResultTv);
+        imgCompare = new CompareView(this);
+        imgCompare.setLabels("原图", "放大后");
+        imgCompare.setLabels("原图", "放大后");
+        imgCompare.setBackground(bg(Color.BLACK, 14, 0));
+        imgCompare.setClipToOutline(true);
+        rc.addView(imgCompare, new LinearLayout.LayoutParams(-1, dp(200)));
+
+        imgDoneRow = new LinearLayout(this);
+        imgDoneRow.setOrientation(LinearLayout.HORIZONTAL);
+        imgDoneRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.setMargins(0, dp(8), 0, 0);
+        imgDoneRow.setLayoutParams(dlp);
+        imgShareBtn = tv("分享 PNG", 12, TEXT, true);
+        styleChip(imgShareBtn, false); imgShareBtn.setGravity(Gravity.CENTER);
+        imgShareBtn.setOnClickListener(v -> { if (imgOutputMediaUri != null) shareOutput(imgOutputMediaUri, "image/png"); });
+        imgDoneRow.addView(imgShareBtn, new LinearLayout.LayoutParams(-1, dp(36)));
+        rc.addView(imgDoneRow);
+        root.addView(rc);
+        return sv;
+    }
+
+    private void refreshImgScaleChips() {
+        String[] sKeys = {"2", "4", "native"};
+        for (int i = 0; i < 3; i++) styleChip((TextView) imgScaleRow.getChildAt(i), imgScaleKey.equals(sKeys[i]));
+    }
+
+    private void pickImage(boolean fileMode) {
+        Intent i;
+        if (fileMode) { i = new Intent(Intent.ACTION_GET_CONTENT); i.setType("image/*"); i.addCategory(Intent.CATEGORY_OPENABLE); }
+        else { i = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI); }
+        try { startActivityForResult(i, fileMode ? REQ_IMG_FILE : REQ_IMG_ALBUM); } catch (Exception e) { toast("未找到图片选择器"); }
+    }
+
+    private void adoptImageUri(Uri uri) {
+        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+        try {
+            Bitmap b = ImageUpscaleProcessor.loadImageOnly(this, uri);
+            imgUri = uri; imgOrigP = b; imgSrP = null; imgOutputMediaUri = null;
+            prefs.edit().putString("img_uri", uri.toString()).apply();
+            showImgPreview(b);
+            imgStageTv.setText("已就绪"); imgResultTv.setText(""); imgDoneRow.setVisibility(View.GONE);
+        } catch (Throwable e) {
+            new AlertDialog.Builder(MainActivity.this).setTitle("无法处理该文件")
+                    .setMessage(e.getMessage() != null ? e.getMessage() : "仅支持图片")
+                    .setPositiveButton("知道了", null).show();
+        }
+    }
+
+    private void showImgPreview(Bitmap b) {
+        imgPlaceholder.setVisibility(View.GONE);
+        imgPreviewIv.setVisibility(View.VISIBLE);
+        imgPreviewIv.setImageBitmap(b);
+        imgCompare.setImages(imgOrigP, imgSrP);
+    }
+
+    private void startImgTask() {
+        if (imgUri == null) { toast("请先选择图片"); return; }
+        imgRunning = true;
+        imgStartBtn.setText("正在放大…"); styleMainBtn(imgStartBtn, true, true);
+        imgDoneRow.setVisibility(View.GONE);
+        imgStageTv.setText("AI 模型推理放大中…");
+        double mult = imgScaleKey.equals("native") ? imgModelScale : Double.parseDouble(imgScaleKey);
+        ImageUpscaleProcessor.run(this, imgUri, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, new ImageUpscaleProcessor.DoneCallback() {
+            @Override public void onDone(Uri mediaUri, String filePath, Bitmap origP, Bitmap srP, int outW, int outH, double mb) {
+                runOnUiThread(() -> {
+                    imgRunning = false; imgSaved = true;
+                    imgStartBtn.setText("开始无损放大"); styleMainBtn(imgStartBtn, true, false);
+                    imgSrP = srP; imgOutputMediaUri = mediaUri;
+                    imgCompare.setImages(origP != null ? origP : imgOrigP, srP);
+                    imgStageTv.setText("无损放大完成");
+                    imgResultTv.setText(outW + "×" + outH + " · " + String.format(Locale.US, "%.2f", mb) + " MB（无损 PNG，已存相册）");
+                    imgDoneRow.setVisibility(View.VISIBLE);
+                });
+            }
+            @Override public void onError(String msg) {
+                runOnUiThread(() -> {
+                    imgRunning = false;
+                    imgStartBtn.setText("开始无损放大"); styleMainBtn(imgStartBtn, true, false);
+                    imgStageTv.setText("放大失败"); imgResultTv.setText(msg);
+                    new AlertDialog.Builder(MainActivity.this).setTitle("放大失败").setMessage(msg).setPositiveButton("知道了", null).show();
+                });
+            }
+        });
+    }
+
+    // ==================== 第 3 页：设置 ====================
+
+    private LinearLayout settingsMatTexts;
+    private TextView setMatName, setMatInfo;
+    private ImageView setMatIv;
+
+    private View buildSettingsPage() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, 0, 0, dp(20));
+        sv.addView(root);
+        headerRow(root, "设置");
+
+        // 推理模式
+        LinearLayout c1 = cleanCard();
+        c1.addView(cardLabel("推理模式"));
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        refreshInferenceChips(r1);
+        c1.addView(r1);
+        root.addView(c1);
+
+        // 外观模式 + 玻璃模式
+        LinearLayout c2 = cleanCard();
+        c2.addView(cardLabel("外观模式"));
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        String[] aNames = {"跟随系统", "浅色", "深色"};
+        int curA = prefs.getInt("appearance", 0);
+        for (int i = 0; i < 3; i++) {
+            final int am = i;
+            TextView ch = cleanChip(aNames[i], curA == i, v -> {
+                prefs.edit().putInt("appearance", am).apply();
+                recreate();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(6), 0, 0, 0);
+            r2.addView(ch, lp);
+        }
+        c2.addView(r2);
+
+        TextView gLabel = cardLabel("液态玻璃模式");
+        LinearLayout.LayoutParams glLp = new LinearLayout.LayoutParams(-1, -2);
+        glLp.setMargins(0, dp(10), 0, dp(4));
+        gLabel.setLayoutParams(glLp);
+        c2.addView(gLabel);
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        String[] gNames = {"标准玻璃", "省电模式", "扁平黑白"};
+        int curG = prefs.getInt("glass_mode", 0);
+        for (int i = 0; i < 3; i++) {
+            final int gm = i;
+            TextView ch = cleanChip(gNames[i], curG == i, v -> {
+                prefs.edit().putInt("glass_mode", gm).apply();
+                recreate();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(6), 0, 0, 0);
+            r3.addView(ch, lp);
+        }
+        c2.addView(r3);
+        root.addView(c2);
+
+        // 素材预览
+        LinearLayout c3 = cleanCard();
+        c3.addView(cardLabel("当前素材预览"));
+        LinearLayout mr = new LinearLayout(this);
+        mr.setOrientation(LinearLayout.HORIZONTAL);
+        mr.setGravity(Gravity.CENTER_VERTICAL);
+        setMatIv = new ImageView(this);
+        setMatIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        setMatIv.setBackground(bg(CHIP_BG, 8, 0));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(58), dp(44));
+        ilp.setMargins(0, 0, dp(10), 0);
+        setMatIv.setLayoutParams(ilp);
+        mr.addView(setMatIv);
+        settingsMatTexts = new LinearLayout(this);
+        settingsMatTexts.setOrientation(LinearLayout.VERTICAL);
+        setMatName = tv("暂无素材", 13, TEXT, true);
+        setMatInfo = tv("在超分辨率页选择素材后可预览", 11, SUB, false);
+        settingsMatTexts.addView(setMatName); settingsMatTexts.addView(setMatInfo);
+        mr.addView(settingsMatTexts, new LinearLayout.LayoutParams(0, -2, 1f));
+        c3.addView(mr);
+        LinearLayout r4 = new LinearLayout(this);
+        r4.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r4lp = new LinearLayout.LayoutParams(-1, -2);
+        r4lp.setMargins(0, dp(8), 0, 0);
+        r4.setLayoutParams(r4lp);
+        r4.addView(cleanChip("放大预览素材", false, v -> previewCurrentMaterial()), new LinearLayout.LayoutParams(0, dp(32), 1f));
+        TextView go = cleanChip("去超分处理", true, v -> switchTab(0));
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        glp.setMargins(dp(6), 0, 0, 0);
+        r4.addView(go, glp);
+        c3.addView(r4);
+        root.addView(c3);
+        return sv;
+    }
+
+    private void refreshInferenceChips(LinearLayout row) {
+        row.removeAllViews();
+        TextView a = cleanChip("硬件加速", !VideoProcessor.forceCpu, v -> setInference(false));
+        TextView b = cleanChip("稳定 CPU", VideoProcessor.forceCpu, v -> setInference(true));
+        a.setLayoutParams(new LinearLayout.LayoutParams(0, dp(32), 1f));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        blp.setMargins(dp(6), 0, 0, 0); b.setLayoutParams(blp);
+        row.addView(a); row.addView(b);
+    }
+
+    private void setInference(boolean cpu) {
+        VideoProcessor.forceCpu = cpu;
+        prefs.edit().putBoolean("force_cpu", cpu).apply();
+        recreate();
+    }
+
+    private void refreshSettingsMaterialPreview() {
+        if (setMatName == null) return;
+        setMatName.setText(srVideoUri != null || srDirectFile != null ? srNameTv.getText().toString() : "暂无素材");
+        setMatInfo.setText(srVideoUri != null || srDirectFile != null ? srDetailTv.getText().toString() : "在超分辨率页选择素材后可预览");
+        if (prevOrig != null) setMatIv.setImageBitmap(prevOrig);
+    }
+
+    // ==================== 状态恢复与工具 ====================
+
+    private void restoreSavedState() {
+        // 恢复模型与分辨率倍率时长设置
+        String savedModel = prefs.getString("last_model_base", BUILTIN_MODELS[0][0]);
+        modelIndex = 0;
+        for (int i = 0; i < modelItems.size(); i++) if (modelItems.get(i)[0].equals(savedModel)) modelIndex = i;
+        modelScale = Integer.parseInt(modelItems.get(modelIndex)[1]);
+        srModelTv.setText(modelItems.get(modelIndex)[2]);
+
+        srResIdx = Math.max(0, Math.min(RES_SHORT_EDGES.length - 1, prefs.getInt("last_res_idx", 1)));
+        srDurIdx = Math.max(0, Math.min(3, prefs.getInt("last_dur_idx", 0)));
+        refreshSrChips();
+
+        imgModelId = prefs.getString("img_model_base", BUILTIN_MODELS[0][0]);
+        for (String[] m : modelItems) if (m[0].equals(imgModelId)) { imgModelScale = Integer.parseInt(m[1]); imgModelTv.setText(m[2]); }
+
+        // 恢复超分上次视频
+        String sUri = prefs.getString("last_video_uri", null);
+        if (sUri != null) {
+            try { adoptSrUriSilent(Uri.parse(sUri)); } catch (Exception ignored) {}
+        }
+        // 恢复补帧上次视频
+        String iUri = prefs.getString("interp_uri", null);
+        if (iUri != null) {
+            try {
+                Uri u = Uri.parse(iUri);
+                intVideoUri = u; intName = queryName(u);
+                readInterpMeta(u);
+            } catch (Exception ignored) {}
+        }
+        // 恢复图片上次素材
+        String imUri = prefs.getString("img_uri", null);
+        if (imUri != null) {
+            try {
+                Uri u = Uri.parse(imUri);
+                new Thread(() -> {
+                    try {
+                        Bitmap b = ImageUpscaleProcessor.loadImageOnly(this, u);
+                        runOnUiThread(() -> { if (imgUri == null) { imgUri = u; imgOrigP = b; showImgPreview(b); imgStageTv.setText("已就绪"); } });
+                    } catch (Exception ignored) {}
+                }).start();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void adoptSrUriSilent(Uri u) {
+        srVideoUri = u; srDirectFile = null;
+        loadSrInfoAndThumb(null);
+    }
+
+    private void startImportZip(Uri uri) {
+        if (importingModel) return;
+        importingModel = true;
+        toast("正在导入并验证外部模型，请稍候…");
+        new Thread(() -> {
+            try {
+                CustomModelStore.Record rec = CustomModelStore.importFromZip(this, uri);
                 runOnUiThread(() -> {
                     importingModel = false;
-                    reloadModelItems();
-                    rebuildModelRows();
+                    loadModelItems();
                     for (int i = 0; i < modelItems.size(); i++) {
-                        if (modelItems.get(i)[0].equals("custom:" + rec.id)) { selectModel(i); break; }
+                        if (modelItems.get(i)[0].equals("custom:" + rec.id)) { modelIndex = i; modelScale = rec.scale; break; }
                     }
-                    Toast.makeText(this, "模型导入成功：" + rec.title, Toast.LENGTH_LONG).show();
-                    log("模型导入成功：" + rec.title + "（" + rec.scale + "×，" + CustomModelStore.formatSize(rec.bytes) + "）");
+                    srModelTv.setText(modelItems.get(modelIndex)[2]);
+                    updateSrEstText();
+                    toast("模型导入成功：" + rec.title);
                     android.util.Log.i("VideoSR_Test", "IMPORT_OK id=" + rec.id + " scale=" + rec.scale);
                 });
             } catch (Throwable e) {
                 runOnUiThread(() -> {
                     importingModel = false;
-                    selectModel(modelIndex);
-                    String msg = e.getMessage() != null ? e.getMessage() : "未知错误";
-                    new AlertDialog.Builder(this)
-                            .setTitle("模型导入失败")
-                            .setMessage(msg)
-                            .setPositiveButton("知道了", null)
-                            .show();
-                    log("模型导入失败：" + msg);
-                    android.util.Log.i("VideoSR_Test", "IMPORT_FAIL " + msg);
+                    android.util.Log.i("VideoSR_Test", "IMPORT_FAIL " + e.getMessage());
+                    new AlertDialog.Builder(MainActivity.this).setTitle("模型导入失败").setMessage(e.getMessage()).setPositiveButton("知道了", null).show();
                 });
-            }
-        }).start();
-    }
-
-    private void onVideoPicked(Uri uri) {
-        if (running) return;
-        pickedVideoUri = uri;
-        pickedVideoName = queryName(uri);
-        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
-        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putString("last_video_uri", uri.toString()).apply();
-        tvPickMain.setText(pickedVideoName);
-        tvPickSub.setText("正在读取视频信息…");
-        btnChangePick.setVisibility(View.VISIBLE);
-        tvOutPath.setText("");
-        btnPlay.setVisibility(View.GONE);
-        btnShare.setVisibility(View.GONE);
-        LinearLayout ob = (LinearLayout) btnPlay.getParent();
-        if (ob != null) ob.setVisibility(View.GONE);
-        log("已选择视频：" + pickedVideoName);
-
-        new Thread(() -> {
-            try {
-                MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-                mmr.setDataSource(this, uri);
-                String ws = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
-                String hs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
-                String ds = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-                String rs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
-                Bitmap frame = mmr.getFrameAtTime(0);
-                mmr.release();
-                int w = ws != null ? Integer.parseInt(ws) : 0;
-                int h = hs != null ? Integer.parseInt(hs) : 0;
-                int rot = rs != null ? Integer.parseInt(rs) % 360 : 0;
-                if (rot == 90 || rot == 270) { int t = w; w = h; h = t; }
-                final int fw = w, fh = h;
-                long durMs = ds != null ? Long.parseLong(ds) : 0;
-                mainHandler.post(() -> {
-                    inputWGuess = Math.max(1, fw);
-                    inputHGuess = Math.max(1, fh);
-                    refreshResHint();
-                    if (frame != null) { ivThumb.setImageBitmap(frame); ivThumb.setVisibility(View.VISIBLE); }
-                    tvPickSub.setText(fw + "×" + fh + " · " + String.format(Locale.US, "%.1f 秒", durMs / 1000.0));
-                });
-            } catch (Exception e) {
-                mainHandler.post(() -> tvPickSub.setText("已选视频，可直接开始"));
             }
         }).start();
     }
 
     private String queryName(Uri uri) {
-        String result = null;
-        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+        try (android.database.Cursor c = getContentResolver().query(uri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
-                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) result = c.getString(idx);
+                String s = c.getString(0);
+                if (s != null) { srDisplayBase = s.replaceAll("\\.[^.]+$", ""); return s; }
             }
         } catch (Exception ignored) {}
-        if (result == null) result = "video.mp4";
-        return result;
+        return "video";
     }
 
-    private void log(String msg) {
-        android.util.Log.i("VideoSRApp", msg);
-        runOnUiThread(() -> {
-            String stamp = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-            tvLog.append("[" + stamp + "] " + msg + "\n");
-            View parent = (View) tvLog.getParent();
-            if (parent != null) parent.post(() -> ((ScrollView) parent).fullScroll(View.FOCUS_DOWN));
-        });
+    private void toast(String m) {
+        if (m != null) Toast.makeText(this, m, Toast.LENGTH_SHORT).show();
     }
 
-    private void startTask() {
-        if (running) return;
-        if (pickedVideoUri == null && VideoProcessor.currentInputFile == null) {
-            Toast.makeText(this, "请先选择视频", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (VideoProcessor.hadUncleanRun(this)) {
-            VideoProcessor.forceCpu = true;
-            refreshGpuLabel();
-            Toast.makeText(this, "检测到上次任务异常中断，本次已自动切换稳定 CPU 模式", Toast.LENGTH_LONG).show();
-            log("安全保护：上次任务非正常结束，自动改用 CPU 稳定模式运行");
-        }
-        running = true;
-        refreshButtons();
-        btnPlay.setVisibility(View.GONE);
-        btnShare.setVisibility(View.GONE);
-        LinearLayout ob = (LinearLayout) btnPlay.getParent();
-        if (ob != null) ob.setVisibility(View.GONE);
-        tvOutPath.setText("");
-        progressBar.setProgress(0);
-        tvPct.setText("0%");
-        log("开始：目标分辨率 " + (targetShortEdge == 0 ? "模型原生" : RES_PRESETS[resIndex][0]) + "，" + modelItems.get(modelIndex)[2] + "，" + DUR_LABELS[durIndex]);
+    // ==================== 测试 intent 支持（adb 自测） ====================
 
-        new Thread(() -> {
-            try {
-                File f;
-                if (pickedVideoUri != null) {
-                    String path = VideoProcessor.findVideoPath(this, pickedVideoUri);
-                    f = new File(path);
-                } else {
-                    f = VideoProcessor.currentInputFile;
-                }
-                VideoProcessor.run(this, f, baseName(pickedVideoName), selectedModelBase, modelScale, selectedDuration, targetShortEdge,
-                        new VideoProcessor.Callback() {
-                            @Override public void onLog(String line) { log(line); }
-                            @Override public void onProgress(double percent, int done, int total, double fps, double etaSec, long elapsedSec, String stage) {
-                                runOnUiThread(() -> {
-                                    tvStage.setText(stage);
-                                    tvPct.setText(Math.round(percent) + "%");
-                                    progressBar.setProgress((int) (percent * 10));
-                                    lastStats = String.format(Locale.US, "已处理 %d/%d 帧 · %.1f 帧/秒 · 预计剩余 %.0f 秒 · 用时 %d 秒",
-                                            done, total, fps, etaSec, elapsedSec);
-                                    tvStats.setText(lastStats);
-                                });
-                            }
-                            @Override public void onPreview(Bitmap orig, Bitmap sr, Bitmap cropOrig, Bitmap cropSr, int frameIdx, int outW, int outH) {
-                                runOnUiThread(() -> {
-                                    thumbOrig = orig; thumbSr = sr; thumbCropO = cropOrig; thumbCropS = cropSr;
-                                    tvStats.setText(lastStats + "\n输出分辨率：" + outW + " × " + outH);
-                                    refreshPreview();
-                                });
-                            }
-                            @Override public void onDone(Uri contentUri, String displayPath, int frames, double elapsedSec, double sizeMB) {
-                                runOnUiThread(() -> {
-                                    running = false;
-                                    refreshButtons();
-                                    tvStage.setText("完成 · 已保存到相册");
-                                    progressBar.setProgress(1000);
-                                    tvPct.setText("100%");
-                                    tvStats.setText(String.format(Locale.US, "共 %d 帧 · 用时 %.1f 秒 · 文件大小 %.1f MB", frames, elapsedSec, sizeMB));
-                                    outputUri = contentUri;
-                                    tvOutPath.setText("✓ 已保存到相册 Movies/VideoSR（点下方播放查看）");
-                                    btnPlay.setVisibility(View.VISIBLE);
-                                    btnShare.setVisibility(View.VISIBLE);
-                                    LinearLayout ob = (LinearLayout) btnPlay.getParent();
-                                    if (ob != null) ob.setVisibility(View.VISIBLE);
-                                    Toast.makeText(MainActivity.this, "超分完成，已保存到相册", Toast.LENGTH_LONG).show();
-                                });
-                            }
-                            @Override public void onError(String message) {
-                                runOnUiThread(() -> {
-                                    running = false;
-                                    refreshButtons();
-                                    tvStage.setText(message.startsWith("已取消") ? "已取消" : "出错：" + message);
-                                    Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
-                                });
-                            }
-                        });
-            } catch (Throwable e) {
-                log("任务异常：" + e.getMessage() + "（可在日志中查看）");
-                runOnUiThread(() -> {
-                    running = false;
-                    refreshButtons();
-                    tvStage.setText("失败：" + e.getMessage());
-                });
+    private boolean intentHasTest(Intent intent) {
+        return intent != null && (intent.getStringExtra("testVideoPath") != null || intent.getStringExtra("testImagePath") != null || intent.getStringExtra("importModelZipPath") != null);
+    }
+
+    private void handleIntentExtras(Intent intent) {
+        if (intent == null) return;
+        String zip = intent.getStringExtra("importModelZipPath");
+        if (zip != null) startImportZip(Uri.fromFile(new File(zip)));
+
+        String mb = intent.getStringExtra("modelBase");
+        if (mb != null) {
+            loadModelItems();
+            for (int i = 0; i < modelItems.size(); i++) {
+                if (modelItems.get(i)[0].equals(mb)) { modelIndex = i; modelScale = Integer.parseInt(modelItems.get(i)[1]); srModelTv.setText(modelItems.get(i)[2]); break; }
             }
-        }).start();
-    }
-
-    private void playOutput() {
-        if (outputUri != null) {
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(outputUri, "video/mp4");
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            try { startActivity(i); } catch (Exception e) { Toast.makeText(this, "未找到播放器", Toast.LENGTH_SHORT).show(); }
+        }
+        if (intent.hasExtra("targetShortEdge")) {
+            int se = intent.getIntExtra("targetShortEdge", 1080);
+            for (int i = 0; i < RES_SHORT_EDGES.length; i++) if (RES_SHORT_EDGES[i] == se) srResIdx = i;
+            srScaleChoice = "auto"; refreshSrChips(); updateSrEstText();
+        }
+        if (intent.hasExtra("maxDuration")) {
+            testOverrideDur = intent.getDoubleExtra("maxDuration", 0);
+        }
+        String tvPath = intent.getStringExtra("testVideoPath");
+        if (tvPath != null) {
+            srDirectFile = new File(tvPath); srVideoUri = null;
+            srNameTv.setText(srDirectFile.getName()); srDetailTv.setText("本地测试素材");
+            int offW = 320, offH = 180;
+            try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
+                mmr.setDataSource(tvPath);
+                offW = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
+                offH = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+                Bitmap t = mmr.getFrameAtTime(50000);
+                if (t != null) { srThumbIv.setImageBitmap(t); srThumbIv.setVisibility(View.VISIBLE); prevOrig = t; refreshSrCompare(); }
+            } catch (Exception ignored) {}
+            srSrcW = offW; srSrcH = offH; updateSrEstText();
+            srDisplayBase = tvPath.substring(tvPath.lastIndexOf('/') + 1).replaceAll("\\.[^.]+$", "");
+            switchTab(intent.getIntExtra("tab", 0));
+            if (intent.getBooleanExtra("autoStart", true)) new android.os.Handler(getMainLooper()).postDelayed(this::startSRTask, 700);
+        }
+        String intPath = intent.getStringExtra("testInterpPath");
+        if (intPath != null) {
+            adoptInterpDirectFile(new File(intPath));
+            intFactor = intent.getIntExtra("factor", 2); refreshIntChips();
+            switchTab(1);
+            new android.os.Handler(getMainLooper()).postDelayed(this::startInterpTask, 600);
+        }
+        String imgPath = intent.getStringExtra("testImagePath");
+        if (imgPath != null) {
+            switchTab(2);
+            // 将文件路径转成可解码 Uri 走统一严格图片校验
+            adoptImageUri(Uri.fromFile(new File(imgPath)));
+            if (imgUri != null) {
+                if (intent.hasExtra("scale")) imgScaleKey = String.valueOf(intent.getIntExtra("scale", 2));
+                refreshImgScaleChips();
+                new android.os.Handler(getMainLooper()).postDelayed(this::startImgTask, 600);
+            }
         }
     }
 
-    private void shareOutput() {
-        if (outputUri != null) {
-            Intent i = new Intent(Intent.ACTION_SEND);
-            i.setType("video/mp4");
-            i.putExtra(Intent.EXTRA_STREAM, outputUri);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            try { startActivity(Intent.createChooser(i, "分享超分成品")); } catch (Exception e) { Toast.makeText(this, "分享失败", Toast.LENGTH_SHORT).show(); }
-        }
-    }
-
-    private String baseName(String name) {
-        int dot = name.lastIndexOf('.');
-        return dot > 0 ? name.substring(0, dot) : name;
-    }
 }

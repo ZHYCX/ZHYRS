@@ -1,0 +1,159 @@
+package com.videosr.app;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.MediaStore;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+/** 图片无损放大：严格仅接受图片（拒绝视频），用 NCNN 超分模型推理并输出无损 PNG */
+public class ImageUpscaleProcessor {
+    public interface DoneCallback {
+        void onDone(Uri mediaUri, String filePath, Bitmap origPreview, Bitmap srPreview, int outW, int outH, double sizeMB);
+        void onError(String message);
+    }
+
+    public static Bitmap loadImageOnly(Context ctx, Uri uri) throws Exception {
+        String name = queryName(ctx, uri).toLowerCase();
+        if (name.endsWith(".mp4") || name.endsWith(".mov") || name.endsWith(".mkv") || name.endsWith(".avi") || name.endsWith(".webm")) {
+            throw new Exception("图片放大只能放入图片，不能放视频");
+        }
+        String mime = ctx.getContentResolver().getType(uri);
+        if (mime != null && !mime.toLowerCase().startsWith("image/")) {
+            throw new Exception("图片放大只能放入图片，不能放视频（检测到 " + mime + "）");
+        }
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+            BitmapFactory.decodeStream(in, null, bounds);
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw new Exception("无法读取为图片，请确认选择的是图片而非视频或损坏文件");
+        }
+        int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+        int sample = 1;
+        while (maxDim / (sample * 2) > 1800) sample *= 2;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+            Bitmap bmp = BitmapFactory.decodeStream(in, null, opts);
+            if (bmp == null) throw new Exception("图片解码失败");
+            return bmp;
+        }
+    }
+
+    public static void run(final Context ctx, final Uri imageUri, final String modelBase, final int modelScale,
+                           final double outMult, final boolean forceCpu, final DoneCallback cb) {
+        new Thread(() -> {
+            try {
+                Bitmap src = loadImageOnly(ctx, imageUri);
+                int w = src.getWidth() & ~1, h = src.getHeight() & ~1;
+                if (w < 4 || h < 4) throw new Exception("图片尺寸过小");
+
+                double scale = outMult > 0 ? outMult : modelScale;
+                double tw = w * scale, th = h * scale;
+                if (tw * th > 16_000_000.0) {
+                    double k = Math.sqrt(16_000_000.0 / (tw * th));
+                    scale *= k; tw = w * scale; th = h * scale;
+                }
+                final int outW = Math.max(2, (int) Math.round(tw) & ~1);
+                final int outH = Math.max(2, (int) Math.round(th) & ~1);
+
+                int[] srcPix = new int[w * h];
+                src.getPixels(srcPix, 0, w, 0, 0, w, h);
+                byte[] rgb = new byte[w * h * 3];
+                for (int i = 0; i < w * h; i++) {
+                    int p = srcPix[i];
+                    rgb[i * 3] = (byte) ((p >> 16) & 0xff);
+                    rgb[i * 3 + 1] = (byte) ((p >> 8) & 0xff);
+                    rgb[i * 3 + 2] = (byte) (p & 0xff);
+                }
+
+                boolean isEmu = isEmulator();
+                File[] mf = CustomModelStore.resolveFiles(ctx, modelBase);
+                String backend = SRNative.initModel(mf[0].getAbsolutePath(), mf[1].getAbsolutePath(), !forceCpu && !isEmu, "auto", Math.max(1, modelScale));
+                if (backend == null) throw new Exception("AI 模型加载失败，请尝试切换其他模型");
+
+                long t0 = System.currentTimeMillis();
+                byte[] srRgb = SRNative.processFrame(rgb, w, h, outW, outH);
+                if (srRgb == null || srRgb.length != outW * outH * 3) throw new Exception("超分推理返回异常");
+
+                int[] outPix = new int[outW * outH];
+                for (int i = 0; i < outW * outH; i++) {
+                    int r = srRgb[i * 3] & 0xff, g = srRgb[i * 3 + 1] & 0xff, b = srRgb[i * 3 + 2] & 0xff;
+                    outPix[i] = 0xff000000 | (r << 16) | (g << 8) | b;
+                }
+                Bitmap srBmp = Bitmap.createBitmap(outPix, outW, outH, Bitmap.Config.ARGB_8888);
+
+                // 保存无损 PNG 到相册 Pictures/ZHYRS
+                ContentValues v = new ContentValues();
+                String name = "ZHYRS_图片放大_" + String.format("%.1f", scale).replaceAll("\\.0$", "") + "x_" + System.currentTimeMillis() + ".png";
+                v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                if (Build.VERSION.SDK_INT >= 29) {
+                    v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ZHYRS");
+                    v.put(MediaStore.Images.Media.IS_PENDING, 1);
+                }
+                Uri collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                Uri item = ctx.getContentResolver().insert(collection, v);
+                if (item == null) throw new Exception("创建相册图片记录失败");
+                OutputStream out = ctx.getContentResolver().openOutputStream(item, "w");
+                if (out == null) throw new Exception("无法写入 PNG 文件");
+                srBmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+                out.close();
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    ctx.getContentResolver().update(item, done, null, null);
+                }
+
+                long sizeBytes = (long) (itemBytes(ctx, item));
+                double sizeMB = sizeBytes / 1048576.0;
+                Bitmap origP = scaleTo(src, 800);
+                Bitmap srP = scaleTo(srBmp, 800);
+                src.recycle();
+                Log.i("VideoSRApp", "图片放大完成 " + outW + "x" + outH + " 耗时 " + (System.currentTimeMillis() - t0) + "ms 后端 " + backend);
+                cb.onDone(item, "相册 Pictures/ZHYRS", origP, srP, outW, outH, sizeMB);
+            } catch (Throwable e) {
+                String m = e.getMessage() != null ? e.getMessage() : e.toString();
+                cb.onError(m);
+            }
+        }).start();
+    }
+
+    private static String queryName(Context ctx, Uri uri) {
+        try (android.database.Cursor c = ctx.getContentResolver().query(uri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getString(0) != null ? c.getString(0) : "";
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private static long itemBytes(Context ctx, Uri item) {
+        try (android.database.Cursor c = ctx.getContentResolver().query(item, new String[]{MediaStore.Images.Media.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getLong(0);
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    private static Bitmap scaleTo(Bitmap b, int maxW) {
+        if (b.getWidth() <= maxW) return b;
+        int w = maxW, h = Math.max(2, Math.round(b.getHeight() * (w / (float) b.getWidth())));
+        return Bitmap.createScaledBitmap(b, w, h, true);
+    }
+
+    public static boolean isEmulator() {
+        String f = android.os.Build.FINGERPRINT, m = android.os.Build.MODEL, p = android.os.Build.PRODUCT;
+        return (f != null && (f.contains("generic") || f.contains("emulator"))) ||
+                (m != null && (m.contains("sdk_gphone") || m.contains("Emulator"))) ||
+                (p != null && (p.contains("sdk") || p.contains("emulator")));
+    }
+}
