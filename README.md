@@ -163,3 +163,10 @@ cd ios
 本项目代码基于 [MIT License](LICENSE) 开源。
 
 模型权重与部分算法来自 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)（BSD-3-Clause）、[NCNN](https://github.com/Tencent/ncnn)（BSD-3-Clause）与 [coremltools](https://github.com/apple/coremltools)（BSD-3-Clause），版权归各自作者所有，使用时请遵守对应许可证。
+
+### iOS 外部模型与 Liquid Glass（2GB 预算支持）
+- iOS 端支持导入 **2GB 以内**的外部 CoreML 超分模型：`.mlmodelc` / `.mlpackage` / `.zip`（支持从「文件」App 选择或通过链接下载导入，也可直接放入「文件 › VideoSR › CustomModels」自动识别）。
+- 自动识别模型输入瓦片尺寸（不限于 256，支持 128/512 等）与放大倍率，支持 FP32 / FP16 输入输出及非连续内存步长；内置严格的 2GB 体积上限、路径穿越与 ZIP 炸弹防护、可用内存检查。
+- 大模型与自定义模型在真机优先使用 Metal GPU 推理（`.cpuAndGPU`），避免部分 Transformer 网络在 ANE 上编译失败或 FP16 CPU 溢出，加载失败自动回退。
+- 内置新增 DRCT-L 写实精修大模型（27.6M 参数，128×128 瓦片，FP16）。
+- 使用 `tools/convert_custom_model.py` 可基于 `spandrel` 将社区 `.pth` / `.safetensors` 模型一键转为可导入的 CoreML 格式。
