@@ -17,6 +17,7 @@ static std::mutex g_mutex;
 static bool g_gpu_inited = false;
 static bool g_use_gpu = false;
 static std::string g_in_name = "data";
+static std::string g_out_name = "output";
 static int g_scale = 4;
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -43,8 +44,13 @@ Java_com_videosr_app_SRNative_initModel(JNIEnv* env, jclass, jstring jparam, jst
 
     const char* cp = env->GetStringUTFChars(jparam, nullptr);
     const char* cb = env->GetStringUTFChars(jbin, nullptr);
-    int r1 = net->load_param(cp);
-    int r2 = net->load_model(cb);
+    int r1 = -1, r2 = -1;
+    try {
+        r1 = net->load_param(cp);
+        r2 = net->load_model(cb);
+    } catch (...) {
+        r1 = -9; r2 = -9;
+    }
     LOGI("load_param=%d load_model=%d gpu=%d", r1, r2, (int)gpu);
     env->ReleaseStringUTFChars(jparam, cp);
     env->ReleaseStringUTFChars(jbin, cb);
@@ -56,9 +62,18 @@ Java_com_videosr_app_SRNative_initModel(JNIEnv* env, jclass, jstring jparam, jst
     g_net = net;
     g_use_gpu = gpu;
     const char* cin = env->GetStringUTFChars(jInName, nullptr);
-    g_in_name = std::string(cin);
-    g_scale = modelScale;
+    std::string reqIn = std::string(cin);
     env->ReleaseStringUTFChars(jInName, cin);
+    if (reqIn.empty() || reqIn == "auto") {
+        const std::vector<const char*>& ins = net->input_names();
+        g_in_name = (!ins.empty() && ins[0]) ? ins[0] : "data";
+    } else {
+        g_in_name = reqIn;
+    }
+    const std::vector<const char*>& outs = net->output_names();
+    g_out_name = (!outs.empty() && outs[0]) ? outs[0] : "output";
+    g_scale = modelScale > 0 ? modelScale : 4;
+    LOGI("blob names in=%s out=%s scale=%d", g_in_name.c_str(), g_out_name.c_str(), g_scale);
     return env->NewStringUTF(gpu ? "GPU (Vulkan)" : "CPU (多线程)");
 }
 
@@ -95,7 +110,11 @@ Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb,
 
     const int s = g_scale;
     const int T = 256, margin = 32, stride = T - 2 * margin; // 192
-    const int nativeW = w * s, nativeH = h * s;
+    const long long nativeW = (long long)w * s, nativeH = (long long)h * s;
+    if (w <= 0 || h <= 0 || nativeW * nativeH > 64LL * 1024 * 1024) {
+        LOGE("native output too large %lld x %lld", nativeW, nativeH);
+        return nullptr;
+    }
     std::vector<unsigned char> nativeOut((size_t)nativeW * nativeH * 3, 0);
 
     std::vector<int> xs, ys;
@@ -140,7 +159,7 @@ Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb,
                     LOGE("extractor input failed");
                     return nullptr;
                 }
-                if (ex.extract("output", out) != 0) {
+                if (ex.extract(g_out_name.c_str(), out) != 0) {
                     LOGE("extractor extract failed");
                     return nullptr;
                 }
@@ -197,6 +216,63 @@ Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb,
     jbyteArray res = env->NewByteArray((jsize)finalRgb.size());
     if (res) env->SetByteArrayRegion(res, 0, (jsize)finalRgb.size(), reinterpret_cast<const jbyte*>(finalRgb.data()));
     return res;
+}
+
+
+// 导入模型时试跑一次 64x64 瓦片，验证算子兼容性并探测输入/输出名与放大倍率
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_videosr_app_SRNative_probeModel(JNIEnv* env, jclass, jstring jparam, jstring jbin) {
+    ncnn::Net* net = new ncnn::Net();
+    net->opt.use_vulkan_compute = false;
+    net->opt.use_fp16_arithmetic = false;
+    net->opt.use_fp16_storage = false;
+    net->opt.use_packing_layout = false;
+    net->opt.num_threads = 2;
+    const char* cp = env->GetStringUTFChars(jparam, nullptr);
+    const char* cb = env->GetStringUTFChars(jbin, nullptr);
+    int r1 = -1, r2 = -1;
+    try { r1 = net->load_param(cp); r2 = net->load_model(cb); } catch (...) { r1 = -1; }
+    env->ReleaseStringUTFChars(jparam, cp);
+    env->ReleaseStringUTFChars(jbin, cb);
+    if (r1 != 0 || r2 != 0) {
+        delete net;
+        return env->NewStringUTF("ERR:模型文件加载失败，请确认是正确的 NCNN .param/.bin");
+    }
+    std::vector<const char*> ins = net->input_names();
+    std::vector<const char*> outs = net->output_names();
+    std::string inName = (ins.empty() || !ins[0]) ? "data" : ins[0];
+    std::string outName = (outs.empty() || !outs[0]) ? "output" : outs[0];
+    try {
+        ncnn::Mat in(64, 64, 3, (size_t)4u);
+        in.fill(0.5f);
+        ncnn::Mat out;
+        {
+            ncnn::Extractor ex = net->create_extractor();
+            ex.set_light_mode(true);
+            if (ex.input(inName.c_str(), in) != 0) {
+                delete net;
+                return env->NewStringUTF("ERR:输入层执行失败");
+            }
+            if (ex.extract(outName.c_str(), out) != 0) {
+                delete net;
+                return env->NewStringUTF("ERR:模型包含当前推理引擎不支持的算子层");
+            }
+        }
+        if (out.empty() || out.w <= 0 || out.h <= 0) {
+            delete net;
+            return env->NewStringUTF("ERR:模型输出为空");
+        }
+        int scale = (int)(out.w / 64.0f + 0.5f);
+        if (scale < 1) scale = 1;
+        if (scale > 8) scale = 8;
+        char buf[512];
+        snprintf(buf, sizeof(buf), "OK|%s|%s|%d|%d", inName.c_str(), outName.c_str(), scale, out.w);
+        delete net;
+        return env->NewStringUTF(buf);
+    } catch (...) {
+        delete net;
+        return env->NewStringUTF("ERR:模型试跑时发生内存或算子异常");
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL

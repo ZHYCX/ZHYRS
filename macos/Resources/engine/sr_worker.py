@@ -19,6 +19,10 @@ import numpy as np
 from PIL import Image
 import coremltools as ct
 from coremltools.models import MLModel
+try:
+    from coremltools.models.model import _MLModelProxy
+except Exception:
+    _MLModelProxy = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MODEL_DIR = SCRIPT_DIR / "models_coreml"
@@ -38,6 +42,11 @@ MODELS = {
         "file": "RealESRGAN_x4plus_256.mlpackage",
         "scale": 4, "tile": 256, "stride": 224,
         "label": "官方极致画质 RealESRGAN_x4plus (4x · ANE 精修)",
+    },
+    "drct-webphoto-4x": {
+        "file": "drct_l_webphoto_128.mlpackage",
+        "scale": 4, "tile": 128, "stride": 112, "gpu": True,
+        "label": "DRCT-L 写实大模型 (4x · 27.6M 参数 · GPU 加速)",
     },
 }
 
@@ -109,17 +118,45 @@ def read_exact_fast(stream, n: int):
 
 
 class TiledSuperRes:
-    """将任意尺寸帧切分为固定尺寸瓦片送 CoreML(ANE) 推理，再带羽化权重无缝拼贴"""
+    """将任意尺寸帧切分为固定尺寸瓦片送 CoreML(ANE/GPU) 推理，再带羽化权重无缝拼贴"""
 
-    def __init__(self, model_path: str, scale: int, w: int, h: int, tile: int = 256, stride: int = 224):
-        self.m = MLModel(model_path, compute_units=ct.ComputeUnit.ALL)
-        spec = self.m.get_spec()
-        self.in_key = spec.description.input[0].name
-        self.out_key = spec.description.output[0].name
+    def __init__(self, model_path: str, scale: int, w: int, h: int, tile: int = 256, stride: int = 224, use_gpu: bool = False, in_key: str = "", out_key: str = ""):
         self.scale = scale
         self.T = tile
         self.w, self.h = w, h
         s = scale
+        self.is_proxy = model_path.endswith(".mlmodelc")
+        if self.is_proxy:
+            if _MLModelProxy is None:
+                raise RuntimeError("coremltools 原生代理不可用，无法加载 .mlmodelc")
+            cu = "CPU_AND_GPU" if use_gpu else "ALL"
+            try:
+                self.proxy = _MLModelProxy(model_path, cu, "", {}, None)
+            except Exception:
+                cu = "CPU_AND_GPU"
+                self.proxy = _MLModelProxy(model_path, cu, "", {}, None)
+                use_gpu = True
+            self.state = self.proxy.newState()
+            self.in_key = in_key or "input"
+            self.out_key = out_key or "output"
+        else:
+            if use_gpu:
+                self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_AND_GPU)
+            else:
+                try:
+                    self.m = MLModel(model_path, compute_units=ct.ComputeUnit.ALL)
+                except Exception:
+                    self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_AND_GPU)
+                    use_gpu = True
+            spec = self.m.get_spec()
+            multi_in = [i for i in spec.description.input if i.type.WhichOneof("Type") == "multiArrayType"] or list(spec.description.input)
+            self.in_key = in_key or multi_in[0].name
+            multi_out = [o for o in spec.description.output if o.type.WhichOneof("Type") == "multiArrayType"] or list(spec.description.output)
+            self.out_key = out_key or multi_out[0].name
+            arr_shape = list(multi_in[0].type.multiArrayType.shape)
+            if len(arr_shape) == 4 and arr_shape[2] > 0 and arr_shape[3] > 0:
+                tile = int(arr_shape[2])
+                stride = max(16, int(tile * 0.875))
 
         def positions(length):
             if length <= tile:
@@ -157,12 +194,25 @@ class TiledSuperRes:
         tiles_total = len(self.coords)
         for i, (x, y) in enumerate(self.coords):
             t = np.ascontiguousarray(chw[:, y:y + self.T, x:x + self.T][None, ...])
-            res = self.m.predict({self.in_key: t})[self.out_key][0].transpose(1, 2, 0)
+            if self.is_proxy:
+                pred = self.proxy.predict({self.in_key: t}, self.state)
+                out_val = pred[self.out_key] if self.out_key in pred else next(iter(pred.values()))
+                res = np.asarray(out_val)[0].transpose(1, 2, 0).astype(np.float32)
+            else:
+                res = self.m.predict({self.in_key: t})[self.out_key][0].transpose(1, 2, 0).astype(np.float32)
             yy, xx = y * s, x * s
-            self.acc[yy:yy + self.oh, xx:xx + self.ow] += res * self.win
-            self.wsum[yy:yy + self.oh, xx:xx + self.ow] += self.win
+            rh = min(res.shape[0], self.acc.shape[0] - yy)
+            rw = min(res.shape[1], self.acc.shape[1] - xx)
+            if rh <= 0 or rw <= 0:
+                continue
+            res = res[:rh, :rw, :3]
+            win = self.win[:rh, :rw, :]
+            self.acc[yy:yy + rh, xx:xx + rw] += np.nan_to_num(res, nan=0.0, posinf=1.0, neginf=0.0) * win
+            self.wsum[yy:yy + rh, xx:xx + rw] += win
 
-        out = np.clip(self.acc / np.maximum(self.wsum, 1e-6), 0.0, 1.0)
+        acc = np.nan_to_num(self.acc, nan=0.0, posinf=1.0, neginf=0.0)
+        wsum = np.nan_to_num(self.wsum, nan=0.0, posinf=1.0, neginf=0.0)
+        out = np.clip(acc / np.maximum(wsum, 1e-6), 0.0, 1.0)
         out_u8 = (out * 255.0 + 0.5).astype(np.uint8)
         return out_u8.tobytes(), tiles_total, tiles_total
 
@@ -212,7 +262,13 @@ def main():
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--model", default="general-4x", choices=list(MODELS.keys()))
+    ap.add_argument("--model", default="general-4x")
+    ap.add_argument("--model-path", default="", help="自定义模型 .mlmodelc / .mlpackage 绝对路径（优先于 --model）")
+    ap.add_argument("--model-scale", type=int, default=4)
+    ap.add_argument("--model-tile", type=int, default=256)
+    ap.add_argument("--model-label", default="自定义模型")
+    ap.add_argument("--in-key", default="")
+    ap.add_argument("--out-key", default="")
     ap.add_argument("--max-duration", type=float, default=0.0)
     ap.add_argument("--preview-interval", type=int, default=6)
     ap.add_argument("--out-short-edge", type=int, default=0, help="目标输出短边像素，0 表示模型原生倍率")
@@ -227,10 +283,20 @@ def main():
         except OSError:
             pass
 
-    mconf = MODELS[args.model]
-    model_path = MODEL_DIR / mconf["file"]
-    if not model_path.exists():
-        raise RuntimeError(f"找不到 CoreML 模型文件：{model_path}")
+    if args.model_path:
+        mp = Path(args.model_path)
+        if not mp.exists():
+            raise RuntimeError(f"找不到自定义 CoreML 模型：{mp}")
+        model_path = mp
+        mconf = {"scale": max(1, args.model_scale), "tile": args.model_tile,
+                 "stride": max(16, int(args.model_tile * 0.875)), "gpu": True, "label": args.model_label}
+    else:
+        if args.model not in MODELS:
+            raise RuntimeError(f"未知内置模型：{args.model}")
+        mconf = MODELS[args.model]
+        model_path = MODEL_DIR / mconf["file"]
+        if not model_path.exists():
+            raise RuntimeError(f"找不到 CoreML 模型文件：{model_path}")
 
     log(f"[初始化] 正在读取视频信息：{args.input}")
     info = probe_video(args.input)
@@ -257,9 +323,10 @@ def main():
     })
     log(f"[初始化] 原始 {w}x{h} @ {fps:.2f}fps，模型原生 {nsw}x{nsh} → 目标输出 {sw}x{sh}（{mconf['label']}）")
 
-    log("[模型加载] 正在加载 CoreML 模型到苹果神经网络引擎 (ANE) ...")
-    tiler = TiledSuperRes(str(model_path), scale, w, h, mconf["tile"], mconf["stride"])
-    log(f"[模型加载] CoreML 模型已就绪，每帧切分为 {len(tiler.coords)} 个瓦片在 ANE 上推理")
+    use_gpu = bool(mconf.get("gpu", False))
+    log("[模型加载] 正在加载 CoreML 模型到 " + ("Metal GPU ..." if use_gpu else "苹果神经网络引擎 (ANE) ..."))
+    tiler = TiledSuperRes(str(model_path), scale, w, h, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key)
+    log(f"[模型加载] CoreML 模型已就绪（输入 {tiler.in_key} / 输出 {tiler.out_key}），每帧切分为 {len(tiler.coords)} 个 {tiler.T}×{tiler.T} 瓦片推理")
 
     dec_cmd = [FFMPEG, "-v", "error"]
     if args.max_duration > 0:
@@ -285,7 +352,7 @@ def main():
 
     frame_bytes = w * h * 3
     idx = 0
-    stage = "AI 超分推理中 (CoreML 神经网络引擎)"
+    stage = "AI 超分推理中"
     emit({"type": "stage", "stage": stage})
 
     try:

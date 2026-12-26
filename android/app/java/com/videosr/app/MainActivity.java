@@ -1,6 +1,7 @@
 package com.videosr.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.database.Cursor;
@@ -38,6 +39,7 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK_VIDEO = 1001;
+    private static final int REQ_PICK_MODEL = 1002;
 
     // 纯黑白配色（深浅色模式跟随系统，运行时决定）
     private boolean isNight;
@@ -52,6 +54,7 @@ public class MainActivity extends Activity {
             {"realesr-general-x4v3", "4", "通用高清（推荐）", "适合真人、风景和日常视频，细节清晰"},
             {"realesr-animevideov3-x2", "2", "极速模式", "速度最快，适合快速看效果"},
             {"realesrgan-x4plus-anime", "4", "动漫模式", "适合动画、插画、线条画面"},
+            {"realesrgan-x4plus", "4", "极致精修（大模型）", "官方 23 层完整网络（67MB 权重），细节最强但速度慢"},
     };
     private static final String[] DUR_LABELS = {"前 3 秒", "前 5 秒", "前 10 秒", "完整"};
     private static final double[] DUR_VALUES = {3, 5, 10, 0};
@@ -84,6 +87,9 @@ public class MainActivity extends Activity {
     private final List<View> resChips = new ArrayList<>();
     private final List<View> modelRows = new ArrayList<>();
     private final List<TextView> modelChecks = new ArrayList<>();
+    private final List<String[]> modelItems = new ArrayList<>();
+    private LinearLayout modelListContainer;
+    private boolean importingModel = false;
     private final List<TextView> durChips = new ArrayList<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean running = false;
@@ -274,33 +280,11 @@ public class MainActivity extends Activity {
 
         // 3. AI 模型
         LinearLayout sModel = section("AI 模型");
-        for (int i = 0; i < MODELS.length; i++) {
-            final int idx = i;
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(16), dp(13), dp(16), dp(13));
-            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
-            rLp.setMargins(0, 0, 0, dp(8));
-            row.setLayoutParams(rLp);
-
-            TextView check = tv("✓", 15, TEXT, true);
-            check.setPadding(0, 0, dp(10), 0);
-            row.addView(check);
-            modelChecks.add(check);
-
-            LinearLayout texts = new LinearLayout(this);
-            texts.setOrientation(LinearLayout.VERTICAL);
-            texts.addView(tv(MODELS[i][2], 14, TEXT, true));
-            TextView desc = tv(MODELS[i][3], 12, SUB, false);
-            desc.setPadding(0, dp(2), 0, 0);
-            texts.addView(desc);
-            row.addView(texts);
-
-            row.setOnClickListener(v -> { if (!running) selectModel(idx); });
-            modelRows.add(row);
-            sModel.addView(row);
-        }
+        modelListContainer = new LinearLayout(this);
+        modelListContainer.setOrientation(LinearLayout.VERTICAL);
+        sModel.addView(modelListContainer);
+        reloadModelItems();
+        rebuildModelRows();
         LinearLayout hintRow = new LinearLayout(this);
         hintRow.setOrientation(LinearLayout.HORIZONTAL);
         hintRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -315,6 +299,17 @@ public class MainActivity extends Activity {
         });
         hintRow.addView(tvGpuToggle);
         sModel.addView(hintRow);
+
+        Button btnImportModel = makeOutlineBtn(importingModel ? "正在导入模型…" : "导入外部模型包（.zip，最大 2GB）");
+        btnImportModel.setTextSize(13);
+        LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(-1, -2);
+        ibLp.setMargins(0, dp(10), 0, dp(4));
+        btnImportModel.setLayoutParams(ibLp);
+        btnImportModel.setOnClickListener(v -> openModelZipPicker());
+        sModel.addView(btnImportModel);
+        TextView importTip = tv("支持 NCNN 格式：zip 内包含同名的 .param 和 .bin（倍率自动识别）。导入时会试跑验证，模型保存在 App 内。", 11, SUB, false);
+        importTip.setPadding(0, dp(4), 0, dp(2));
+        sModel.addView(importTip);
         root.addView(sModel);
 
         // 4. 处理时长
@@ -536,9 +531,11 @@ public class MainActivity extends Activity {
     }
 
     private void selectModel(int idx) {
+        if (modelItems.isEmpty()) reloadModelItems();
+        if (idx < 0 || idx >= modelItems.size()) idx = 0;
         modelIndex = idx;
-        selectedModelBase = MODELS[idx][0];
-        modelScale = Integer.parseInt(MODELS[idx][1]);
+        selectedModelBase = modelItems.get(idx)[0];
+        modelScale = Integer.parseInt(modelItems.get(idx)[1]);
         for (int i = 0; i < modelRows.size(); i++) {
             boolean sel = i == idx;
             modelRows.get(i).setBackground(bg(sel ? CHIP_BG : CARD, 12, sel ? TEXT : BORDER));
@@ -599,12 +596,17 @@ public class MainActivity extends Activity {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
             if (uri != null) onVideoPicked(uri);
         }
+        String importZipPath = intent.getStringExtra("importModelZipPath");
+        if (importZipPath != null) {
+            startImportModelZip(android.net.Uri.fromFile(new File(importZipPath)));
+        }
         String testPath = intent.getStringExtra("testVideoPath");
         if (testPath != null) {
             String mb = intent.getStringExtra("modelBase");
             if (mb != null) {
-                for (int i = 0; i < MODELS.length; i++) {
-                    if (MODELS[i][0].equals(mb)) { selectModel(i); break; }
+                reloadModelItems();
+                for (int i = 0; i < modelItems.size(); i++) {
+                    if (modelItems.get(i)[0].equals(mb)) { rebuildModelRows(); selectModel(i); break; }
                 }
             }
             int se = intent.getIntExtra("targetShortEdge", targetShortEdge);
@@ -644,7 +646,126 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_PICK_VIDEO && resultCode == RESULT_OK && data != null && data.getData() != null) {
             onVideoPicked(data.getData());
+        } else if (requestCode == REQ_PICK_MODEL && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            startImportModelZip(data.getData());
         }
+    }
+
+    private void reloadModelItems() {
+        modelItems.clear();
+        for (String[] m : MODELS) modelItems.add(new String[]{m[0], m[1], m[2], m[3]});
+        for (CustomModelStore.Record r : CustomModelStore.list(this)) {
+            modelItems.add(new String[]{"custom:" + r.id, String.valueOf(r.scale), r.title,
+                    "自定义 · " + r.scale + "× · " + CustomModelStore.formatSize(r.bytes) + " · NCNN"});
+        }
+    }
+
+    private void rebuildModelRows() {
+        if (modelListContainer == null) return;
+        modelListContainer.removeAllViews();
+        modelRows.clear();
+        modelChecks.clear();
+        for (int i = 0; i < modelItems.size(); i++) {
+            final int idx = i;
+            final boolean isCustom = modelItems.get(i)[0].startsWith("custom:");
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(16), dp(13), dp(10), dp(13));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
+            rLp.setMargins(0, 0, 0, dp(8));
+            row.setLayoutParams(rLp);
+
+            TextView check = tv("✓", 15, TEXT, true);
+            check.setPadding(0, 0, dp(10), 0);
+            row.addView(check);
+            modelChecks.add(check);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.addView(tv(modelItems.get(i)[2], 14, TEXT, true));
+            TextView desc = tv(modelItems.get(i)[3], 12, SUB, false);
+            desc.setPadding(0, dp(2), 0, 0);
+            texts.addView(desc);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            texts.setLayoutParams(tLp);
+            row.addView(texts);
+
+            if (isCustom) {
+                TextView del = tv("删除", 12, SUB, true);
+                del.setPadding(dp(10), dp(6), dp(6), dp(6));
+                final String baseId = modelItems.get(i)[0];
+                del.setOnClickListener(v -> {
+                    if (running) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle("删除自定义模型？")
+                            .setMessage("将从手机中移除该模型文件，不影响原压缩包。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("删除", (d, w) -> {
+                                CustomModelStore.delete(MainActivity.this, baseId.substring("custom:".length()));
+                                boolean stillExists = false;
+                                reloadModelItems();
+                                rebuildModelRows();
+                                for (int k = 0; k < modelItems.size(); k++) {
+                                    if (modelItems.get(k)[0].equals(selectedModelBase)) { selectModel(k); stillExists = true; break; }
+                                }
+                                if (!stillExists) selectModel(0);
+                            })
+                            .show();
+                });
+                row.addView(del);
+            }
+
+            row.setOnClickListener(v -> { if (!running && !importingModel) selectModel(idx); });
+            modelRows.add(row);
+            modelListContainer.addView(row);
+        }
+    }
+
+    private void openModelZipPicker() {
+        if (importingModel || running) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try { startActivityForResult(intent, REQ_PICK_MODEL); }
+        catch (Exception e) { Toast.makeText(this, "未找到文件选择器", Toast.LENGTH_SHORT).show(); }
+    }
+
+    private void startImportModelZip(Uri uri) {
+        if (importingModel) return;
+        importingModel = true;
+        tvModelHint.setText("正在解压并试跑验证模型，请稍候…");
+        Toast.makeText(this, "开始导入模型，大模型试跑可能需要十几秒", Toast.LENGTH_LONG).show();
+        log("开始导入外部模型包…");
+        new Thread(() -> {
+            try {
+                CustomModelStore.Record rec = CustomModelStore.importFromZip(MainActivity.this, uri);
+                runOnUiThread(() -> {
+                    importingModel = false;
+                    reloadModelItems();
+                    rebuildModelRows();
+                    for (int i = 0; i < modelItems.size(); i++) {
+                        if (modelItems.get(i)[0].equals("custom:" + rec.id)) { selectModel(i); break; }
+                    }
+                    Toast.makeText(this, "模型导入成功：" + rec.title, Toast.LENGTH_LONG).show();
+                    log("模型导入成功：" + rec.title + "（" + rec.scale + "×，" + CustomModelStore.formatSize(rec.bytes) + "）");
+                    android.util.Log.i("VideoSR_Test", "IMPORT_OK id=" + rec.id + " scale=" + rec.scale);
+                });
+            } catch (Throwable e) {
+                runOnUiThread(() -> {
+                    importingModel = false;
+                    selectModel(modelIndex);
+                    String msg = e.getMessage() != null ? e.getMessage() : "未知错误";
+                    new AlertDialog.Builder(this)
+                            .setTitle("模型导入失败")
+                            .setMessage(msg)
+                            .setPositiveButton("知道了", null)
+                            .show();
+                    log("模型导入失败：" + msg);
+                    android.util.Log.i("VideoSR_Test", "IMPORT_FAIL " + msg);
+                });
+            }
+        }).start();
     }
 
     private void onVideoPicked(Uri uri) {
@@ -730,7 +851,7 @@ public class MainActivity extends Activity {
         tvOutPath.setText("");
         progressBar.setProgress(0);
         tvPct.setText("0%");
-        log("开始：目标分辨率 " + (targetShortEdge == 0 ? "模型原生" : RES_PRESETS[resIndex][0]) + "，" + MODELS[modelIndex][2] + "，" + DUR_LABELS[durIndex]);
+        log("开始：目标分辨率 " + (targetShortEdge == 0 ? "模型原生" : RES_PRESETS[resIndex][0]) + "，" + modelItems.get(modelIndex)[2] + "，" + DUR_LABELS[durIndex]);
 
         new Thread(() -> {
             try {

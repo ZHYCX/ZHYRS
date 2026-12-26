@@ -7,5 +7,6 @@ public class SRNative {
     }
     public static native String initModel(String paramPath, String binPath, boolean useGpu, String inputName, int scale);
     public static native byte[] processFrame(byte[] rgbBytes, int width, int height, int outW, int outH);
+    public static native String probeModel(String paramPath, String binPath);
     public static native String backendInfo();
 }

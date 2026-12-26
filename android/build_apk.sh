@@ -4,33 +4,31 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 APP="$ROOT/app"
 BUILD="$ROOT/build"
-# 可通过环境变量覆盖；默认自动探测本机 Android SDK / NDK / JDK 最新版本
-SDK="${ANDROID_SDK:-$HOME/Library/Android/sdk}"
-BT="${ANDROID_BUILD_TOOLS:-$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
-ANDROID_JAR="${ANDROID_PLATFORM_JAR:-$(ls -d "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)}"
-NDK="${ANDROID_NDK:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+SDK="/Users/zhy/Library/Android/sdk"
+BT="$SDK/build-tools/36.0.0"
+ANDROID_JAR="$SDK/platforms/android-36/android.jar"
+NDK="$SDK/ndk/28.2.13676358"
 NDK_PREBUILT="$NDK/toolchains/llvm/prebuilt/darwin-x86_64"
-JDK="${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null || echo /Library/Java/JavaVirtualMachines/jdk-21.0.13+9/Contents/Home)}"
-NCNN_PKG="${NCNN_PKG:-$ROOT/ncnn_pkg/ncnn-20261020-android-vulkan-shared}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+JDK="/Users/zhy/Library/Java/JavaVirtualMachines/jdk-21.0.13+9/Contents/Home"
+NCNN_PKG="$ROOT/ncnn_pkg/ncnn-20261020-android-vulkan-shared"
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/stage/lib/arm64-v8a" "$BUILD/stage/lib/armeabi-v7a" "$BUILD/stage/assets" "$BUILD/stage/res"
 
 echo "==> 生成应用图标"
-"$PYTHON_BIN" - "$BUILD/res" <<'PY'
-import sys, os, math
+"$ROOT/../../VideoSR/.venv/bin/python" - "$BUILD/res" <<'PY'
+import sys, os
 from PIL import Image, ImageDraw
 out = sys.argv[1]
 os.makedirs(f"{out}/mipmap-xxhdpi", exist_ok=True)
 os.makedirs(f"{out}/mipmap-mdpi", exist_ok=True)
-S = 192
-img = Image.new("RGBA", (S, S), (0,0,0,0))
+S = 512
+img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 d = ImageDraw.Draw(img)
-d.rounded_rectangle([4,4,S-4,S-4], radius=38, fill=(124,92,255,255))
-d.polygon([(74,60),(74,132),(134,96)], fill=(255,255,255,255))
+d.rounded_rectangle([8, 8, S-8, S-8], radius=108, fill=(17, 17, 17, 255))
+d.polygon([(205, 156), (205, 356), (364, 256)], fill=(255, 255, 255, 255))
 img.save(f"{out}/mipmap-xxhdpi/ic_launcher.png")
-img.resize((48,48), Image.Resampling.LANCZOS).save(f"{out}/mipmap-mdpi/ic_launcher.png")
+img.resize((48, 48), Image.Resampling.LANCZOS).save(f"{out}/mipmap-mdpi/ic_launcher.png")
 PY
 
 echo "==> 编译 JNI C++ 超分库 (arm64-v8a / armeabi-v7a)"

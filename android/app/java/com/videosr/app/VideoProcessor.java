@@ -137,10 +137,16 @@ public class VideoProcessor {
     }
 
     private static byte[] subRgb(byte[] src, int w, int x0, int y0, int cw, int ch) {
-        byte[] out = new byte[cw * ch * 3];
-        for (int yy = 0; yy < ch; yy++) {
-            int from = ((y0 + yy) * w + x0) * 3;
-            System.arraycopy(src, from, out, yy * cw * 3, cw * 3);
+        int safeX = Math.max(0, Math.min(x0, w - 1));
+        int safeY = Math.max(0, Math.min(y0, Math.max(0, src.length / (3 * Math.max(1, w)) - 1)));
+        int maxRows = Math.max(1, src.length / (3 * Math.max(1, w)));
+        int safeW = Math.max(1, Math.min(cw, w - safeX));
+        int safeH = Math.max(1, Math.min(ch, maxRows - safeY));
+        byte[] out = new byte[safeW * safeH * 3];
+        for (int yy = 0; yy < safeH; yy++) {
+            int from = ((safeY + yy) * w + safeX) * 3;
+            int len = Math.min(safeW * 3, src.length - from);
+            if (len > 0) System.arraycopy(src, from, out, yy * safeW * 3, len);
         }
         return out;
     }
@@ -279,29 +285,24 @@ public class VideoProcessor {
             }
             cb.onLog(audioFormat != null ? "检测到原视频音轨，完成后将直接无损封装进去" : "原视频无音轨，仅输出画面");
 
-            // 加载 AI 模型
-            cb.onLog("正在从 assets 释放模型并加载 AI 模型 " + modelBase + "…");
-            File modelDir = new File(ctx.getFilesDir(), "models");
-            modelDir.mkdirs();
-            String[] exts = {".param", ".bin"};
-            for (String ext : exts) {
-                String assetName = "models/" + modelBase + ext;
-                File target = new File(modelDir, modelBase + ext);
-                try (InputStream in = ctx.getAssets().open(assetName);
-                     FileOutputStream outStream = new FileOutputStream(target)) {
-                    byte[] b = new byte[65536];
-                    int n;
-                    while ((n = in.read(b)) > 0) outStream.write(b, 0, n);
-                }
+            // 加载 AI 模型（内置或外部导入）
+            boolean isCustomModel = modelBase != null && modelBase.startsWith("custom:");
+            cb.onLog(isCustomModel ? "正在加载外部导入模型…" : ("正在释放并加载内置模型 " + modelBase + "…"));
+            File[] modelFiles = CustomModelStore.resolveFiles(ctx, modelBase);
+            android.app.ActivityManager am = (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                cb.onLog("当前系统可用内存约 " + CustomModelStore.formatSize(mi.availMem));
             }
             boolean isEmu = Build.FINGERPRINT.contains("generic") || Build.FINGERPRINT.contains("emulator")
                     || Build.MODEL.contains("Emulator") || Build.HARDWARE.contains("ranchu") || Build.HARDWARE.contains("goldfish");
             boolean useGpu = !isEmu && !forceCpu;
-            String inputName = "data";
+            String inputName = "auto";
             cb.onLog("推理设备策略：" + (isEmu ? "检测到模拟器，使用 CPU 多线程避免虚拟显卡兼容问题" : (forceCpu ? "稳定 CPU 模式" : "真机启用 Vulkan GPU 加速（256 瓦片低显存）")));
             String backend = SRNative.initModel(
-                    new File(modelDir, modelBase + ".param").getAbsolutePath(),
-                    new File(modelDir, modelBase + ".bin").getAbsolutePath(),
+                    modelFiles[0].getAbsolutePath(),
+                    modelFiles[1].getAbsolutePath(),
                     useGpu, inputName, scale);
             if (backend == null) throw new Exception("AI 模型加载失败");
             cb.onLog("AI 模型就绪！推理后端：" + backend + "，采用 256×256 瓦片逐块超分（低内存占用）");
@@ -377,16 +378,20 @@ public class VideoProcessor {
                             int cw = img.getWidth();
                             int ch = img.getHeight();
                             img.close();
-                            if (cw != cwEven || ch != chEven) {
-                                // 按编码尺寸裁剪到偶数
-                                rgb = subRgb(rgb, cw, 0, 0, cwEven, chEven);
+                            // 以解码帧真实尺寸为准裁剪偶数，避免元数据缺失/不符时数组越界
+                            int cropW = Math.min(cw, cwEven) & ~1;
+                            int cropH = Math.min(ch, chEven) & ~1;
+                            if (cw != cropW || ch != cropH) {
+                                rgb = subRgb(rgb, cw, 0, 0, cropW, cropH);
                             }
+                            int frameW = cropW, frameH = cropH;
                             if (rotation != 0) {
-                                rgb = rotateRGB(rgb, cwEven, chEven, rotation);
+                                rgb = rotateRGB(rgb, cropW, cropH, rotation);
+                                if (rotation == 90 || rotation == 270) { frameW = cropH; frameH = cropW; }
                             }
 
                             long tF = System.currentTimeMillis();
-                            byte[] srRgb = SRNative.processFrame(rgb, srcW, srcH, outW, outH);
+                            byte[] srRgb = SRNative.processFrame(rgb, frameW, frameH, outW, outH);
                             long frameMs = System.currentTimeMillis() - tF;
                             if (srRgb == null) throw new Exception("第 " + (frames + 1) + " 帧 AI 推理返回空");
 
@@ -401,20 +406,23 @@ public class VideoProcessor {
                             cb.onProgress(pct, frames, totalFrames, avgFps, eta, (long) elapsedSec, "AI 超分推理中 (" + frameMs + "ms/帧)");
 
                             if (frames == 1 || frames % 8 == 0 || (totalFrames > 0 && frames == totalFrames)) {
-                                int ccw = Math.min(240, srcW / 2);
-                                int cch = Math.min(180, srcH / 2);
-                                int ccx = (srcW - ccw) / 2;
-                                int ccy = Math.max(0, (srcH - cch) / 2 - srcH / 10);
-                                byte[] coBytes = subRgb(rgb, srcW, ccx, ccy, ccw, cch);
+                                int ccw = Math.max(16, Math.min(240, frameW / 2));
+                                int cch = Math.max(16, Math.min(180, frameH / 2));
+                                int ccx = Math.max(0, (frameW - ccw) / 2);
+                                int ccy = Math.max(0, (frameH - cch) / 2 - frameH / 10);
+                                byte[] coBytes = subRgb(rgb, frameW, ccx, ccy, ccw, cch);
                                 Bitmap cropO = bytesToBitmap(coBytes, ccw, cch);
-                                Bitmap cropOS = Bitmap.createScaledBitmap(cropO, ccw * scale, cch * scale, false);
-                                cropO.recycle();
-                                int scx = ccx * scale, scy = ccy * scale;
-                                int scw = Math.min(ccw * scale, outW - scx), sch = Math.min(cch * scale, outH - scy);
+                                double rw = (double) outW / Math.max(1, frameW), rh = (double) outH / Math.max(1, frameH);
+                                int scx = Math.max(0, Math.min(outW - 1, (int) (ccx * rw)));
+                                int scy = Math.max(0, Math.min(outH - 1, (int) (ccy * rh)));
+                                int scw = Math.max(1, Math.min(outW - scx, (int) Math.round(ccw * rw)));
+                                int sch = Math.max(1, Math.min(outH - scy, (int) Math.round(cch * rh)));
                                 byte[] csBytes = subRgb(srRgb, outW, scx, scy, scw, sch);
                                 Bitmap cropS = scaleMax(bytesToBitmap(csBytes, scw, sch), 360, true);
-                                cb.onPreview(makePreview(rgb, srcW, srcH, 720),
-                                        makePreview(srRgb, outW, outH, 720), scaleMax(cropOS, 360, false), cropS, frames, outW, outH);
+                                Bitmap cropOS = scaleMax(Bitmap.createScaledBitmap(cropO, scw, sch, false), 360, false);
+                                cropO.recycle();
+                                cb.onPreview(makePreview(rgb, frameW, frameH, 720),
+                                        makePreview(srRgb, outW, outH, 720), cropOS, cropS, frames, outW, outH);
                             }
                             if (frames % 30 == 0 || frames == 1) {
                                 cb.onLog(String.format(Locale.US, "第 %d/%d 帧完成 | 平均 %.1f 帧/秒 | 单帧推理 %dms | 预计剩余 %.0f 秒",

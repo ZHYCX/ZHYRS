@@ -16,6 +16,7 @@ echo "==> 编译 SwiftUI 主程序"
 swiftc -O -parse-as-library -swift-version 5 \
   -target arm64-apple-macosx14.0 \
   -sdk "$(xcrun --show-sdk-path)" \
+  -framework CoreML -framework Foundation \
   "$ROOT/Sources/VideoSRApp.swift" \
   -o "$MACOS/VideoSR"
 
@@ -74,21 +75,14 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 PLIST
 
 echo "==> 打包独立 Python 3.12 运行时"
-# Python 3.12 运行时（可用环境变量 PY_BASE 指定，默认用 uv 安装的 3.12）
-if [ -z "${PY_BASE:-}" ]; then
-  UV_PY="$(command -v uv >/dev/null 2>&1 && uv python find 3.12 2>/dev/null || true)"
-  if [ -n "$UV_PY" ]; then PY_BASE="$(dirname "$(dirname "$UV_PY")")"; fi
-fi
-PY_BASE="${PY_BASE:-/Users/zhy/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+PY_BASE="/Users/zhy/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none"
 cp -R "$PY_BASE" "$RES/runtime"
 SITE="$RES/runtime/lib/python3.12/site-packages"
 rm -rf "$SITE/pip" "$SITE/setuptools" "$SITE/pkg_resources" 2>/dev/null || true
 rm -rf "$RES/runtime/lib/python3.12/test" "$RES/runtime/include" "$RES/runtime/share" 2>/dev/null || true
 
 # 纯 CoreML 运行时依赖（无 PyTorch、无 NCNN）
-# 纯 CoreML 依赖目录：uv venv /tmp/sr_coreml_env && uv pip install coremltools pillow
-COREML_VENV="${COREML_SITE:-/tmp/sr_coreml_env/lib/python3.12/site-packages}"
+COREML_VENV="/tmp/sr_coreml_env/lib/python3.12/site-packages"
 cp -R "$COREML_VENV/"* "$SITE/"
 find "$SITE" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 rm -rf "$SITE/coremltools/test" "$SITE/coremltools/testing" 2>/dev/null || true
@@ -99,6 +93,7 @@ rm -rf "$RES/engine/models" 2>/dev/null || true
 cp -R "$ROOT/models_hd/realesr-general-x4v3_256.mlpackage" "$RES/engine/models_coreml/"
 cp -R "$ROOT/models_hd/RealESRGAN_x2plus_256.mlpackage" "$RES/engine/models_coreml/"
 cp -R "$ROOT/models_hd/RealESRGAN_x4plus_256.mlpackage" "$RES/engine/models_coreml/"
+cp -R "$ROOT/models_hd/drct_l_webphoto_128.mlpackage" "$RES/engine/models_coreml/"
 
 cp "$ROOT/Resources/engine/sr_worker.py" "$RES/engine/sr_worker.py"
 
@@ -110,7 +105,7 @@ fi
 echo "==> 生成应用图标"
 ICONSET="$BUILD/AppIcon.iconset"
 mkdir -p "$ICONSET"
-"$PYTHON_BIN" - "$ICONSET" <<'PY'
+./.venv/bin/python - "$ICONSET" <<'PY'
 import sys, math
 from PIL import Image, ImageDraw
 

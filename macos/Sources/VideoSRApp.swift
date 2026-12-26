@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import CoreML
 
 // MARK: - 模型与分辨率选项
 
@@ -11,12 +12,28 @@ struct SRModelOption: Identifiable, Hashable {
     let badge: String
     let detail: String
     let scale: Int
+    var customPath: String? = nil
+    var tile: Int = 256
+    var inKey: String = ""
+    var outKey: String = ""
 
     static let all: [SRModelOption] = [
         SRModelOption(id: "general-4x", title: "通用高清（推荐）", scaleLabel: "4x", badge: "", detail: "适合真人、风景和日常视频，速度与画质均衡", scale: 4),
         SRModelOption(id: "x2plus-2x", title: "高画质均衡", scaleLabel: "2x", badge: "", detail: "23 层完整残差网络，细节自然，适合中长视频", scale: 2),
         SRModelOption(id: "x4plus-4x", title: "极致精修", scaleLabel: "4x", badge: "", detail: "官方最高画质模型，细节最丰富，速度较慢（适合短片精修）", scale: 4),
+        SRModelOption(id: "drct-webphoto-4x", title: "DRCT-L 写实精修（大模型）", scaleLabel: "4x", badge: "大模型", detail: "2700 万参数 Transformer，真实纹理出色，走 GPU 加速", scale: 4, tile: 128),
     ]
+}
+
+struct CustomModelMeta: Codable {
+    let id: String
+    let title: String
+    let scale: Int
+    let tile: Int
+    let fileName: String
+    let bytes: Int64
+    var inKey: String? = nil
+    var outKey: String? = nil
 }
 
 struct ResolutionOption: Identifiable, Hashable {
@@ -52,6 +69,227 @@ final class VideoSRViewModel: ObservableObject {
     @Published var videoThumb: NSImage? = nil
 
     @Published var selectedModel: SRModelOption = SRModelOption.all[0]
+    @Published var customModels: [SRModelOption] = []
+    @Published var isImportingModel: Bool = false
+    var allModels: [SRModelOption] { SRModelOption.all + customModels }
+
+    static let maxCustomBytes: Int64 = 2_000_000_000 // 2GB
+
+    var customModelsDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VideoSR/CustomModels", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
+    func loadCustomModels() {
+        guard let data = UserDefaults.standard.data(forKey: "mac_custom_models_v1"),
+              let list = try? JSONDecoder().decode([CustomModelMeta].self, from: data) else {
+            customModels = []
+            return
+        }
+        customModels = list.compactMap { m in
+            let url = customModelsDir.appendingPathComponent(m.fileName)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let detail = "自定义模型 · 倍率 \(m.scale)× · 瓦片 \(m.tile) · \(formatBytes(m.bytes))"
+            return SRModelOption(id: "custom-" + m.id, title: m.title, scaleLabel: "\(m.scale)x", badge: "自定义",
+                                 detail: detail, scale: m.scale, customPath: url.path, tile: m.tile,
+                                 inKey: m.inKey ?? "", outKey: m.outKey ?? "")
+        }
+    }
+
+    private func saveCustomMetas(_ list: [CustomModelMeta]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: "mac_custom_models_v1")
+        }
+    }
+
+    private func formatBytes(_ b: Int64) -> String {
+        if b >= 1_000_000_000 { return String(format: "%.2f GB", Double(b)/1e9) }
+        return String(format: "%.1f MB", Double(b)/1e6)
+    }
+
+    private static func folderSize(_ url: URL) -> Int64 {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            return Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        var total: Int64 = 0
+        if let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey]) {
+            for case let u as URL in en {
+                let rv = try? u.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+                if rv?.isDirectory == false { total += Int64(rv?.fileSize ?? 0) }
+            }
+        }
+        return total
+    }
+
+    func importModelPanel() {
+        guard !isImportingModel else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择外部 CoreML 模型（最大 2GB）"
+        panel.message = "支持 .mlmodelc、.mlpackage、.mlmodel 或包含它们的 .zip 压缩包"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        let types: [UTType] = [UTType(filenameExtension: "mlmodelc") ?? .bundle,
+                               UTType(filenameExtension: "mlpackage") ?? .package,
+                               UTType(filenameExtension: "mlmodel") ?? .data,
+                               .zip]
+        panel.allowedContentTypes = types
+        if panel.runModal() == .OK, let url = panel.url {
+            importCustomModel(from: url)
+        }
+    }
+
+    func importCustomModel(from src: URL) {
+        guard !isImportingModel else { return }
+        isImportingModel = true
+        appendLog("开始导入外部模型：\(src.lastPathComponent)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let opt = try self.performImport(src: src)
+                DispatchQueue.main.async {
+                    self.isImportingModel = false
+                    self.loadCustomModels()
+                    if let found = self.customModels.first(where: { $0.id == opt.id }) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) { self.selectedModel = found }
+                    }
+                    self.appendLog("外部模型导入成功：\(opt.title)")
+                    self.showBanner("模型导入成功：\(opt.title)", isError: false)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isImportingModel = false
+                    self.appendLog("外部模型导入失败：\(error.localizedDescription)")
+                    self.showBanner("模型导入失败：\(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
+    private func performImport(src: URL) throws -> SRModelOption {
+        let fm = FileManager.default
+        let srcBytes = Self.folderSize(src)
+        guard srcBytes <= Self.maxCustomBytes else {
+            throw NSError(domain: "VideoSR", code: 2, userInfo: [NSLocalizedDescriptionKey: "模型体积 \(formatBytes(srcBytes)) 超过 2GB 上限"])
+        }
+        let stage = customModelsDir.appendingPathComponent("_import_\(UUID().uuidString)", isDirectory: true)
+        try? fm.removeItem(at: stage)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stage) }
+
+        var modelBundle: URL? = nil
+        let ext = src.pathExtension.lowercased()
+        if ext == "zip" {
+            let unzipDir = stage.appendingPathComponent("unzipped", isDirectory: true)
+            try fm.createDirectory(at: unzipDir, withIntermediateDirectories: true)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            p.arguments = ["-x", "-k", src.path, unzipDir.path]
+            try p.run(); p.waitUntilExit()
+            guard p.terminationStatus == 0 else {
+                throw NSError(domain: "VideoSR", code: 3, userInfo: [NSLocalizedDescriptionKey: "解压 zip 失败"])
+            }
+            modelBundle = findBundle(in: unzipDir)
+            if modelBundle == nil {
+                throw NSError(domain: "VideoSR", code: 4, userInfo: [NSLocalizedDescriptionKey: "zip 内未找到 .mlmodelc 或 .mlpackage"])
+            }
+        } else {
+            let dst = stage.appendingPathComponent(src.lastPathComponent)
+            try fm.copyItem(at: src, to: dst)
+            modelBundle = dst
+        }
+
+        guard let mb = modelBundle else { throw NSError(domain: "VideoSR", code: 5, userInfo: [NSLocalizedDescriptionKey: "未找到有效模型文件"]) }
+        let finalBundle: URL
+        if mb.pathExtension.lowercased() == "mlmodelc" {
+            finalBundle = mb
+        } else {
+            let compDir = stage.appendingPathComponent("compiled", isDirectory: true)
+            try fm.createDirectory(at: compDir, withIntermediateDirectories: true)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            p.arguments = ["coremlcompiler", "compile", mb.path, compDir.path, "--platform", "macOS", "--deployment-target", "14.0"]
+            let errPipe = Pipe(); p.standardError = errPipe
+            try p.run(); p.waitUntilExit()
+            guard p.terminationStatus == 0, let found = findBundle(in: compDir) else {
+                throw NSError(domain: "VideoSR", code: 6, userInfo: [NSLocalizedDescriptionKey: "CoreML 模型编译失败"])
+            }
+            finalBundle = found
+        }
+
+        let totalBytes = Self.folderSize(finalBundle)
+        guard totalBytes <= Self.maxCustomBytes else {
+            throw NSError(domain: "VideoSR", code: 7, userInfo: [NSLocalizedDescriptionKey: "模型体积 \(formatBytes(totalBytes)) 超过 2GB 上限"])
+        }
+
+        // 用 CoreML 读取模型结构自动识别输入瓦片与放大倍率
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        let m = try MLModel(contentsOf: finalBundle, configuration: cfg)
+        let desc = m.modelDescription
+        let sortedIns = desc.inputDescriptionsByName.sorted(by: { $0.key < $1.key })
+        guard let (inNameKey, inDesc) = sortedIns.first(where: { $0.value.multiArrayConstraint != nil }),
+              let inC = inDesc.multiArrayConstraint else {
+            throw NSError(domain: "VideoSR", code: 8, userInfo: [NSLocalizedDescriptionKey: "仅支持张量输入的 CoreML 超分模型"])
+        }
+        let sh = inC.shape.map { $0.intValue }
+        guard sh.count == 4, sh[1] == 3 else {
+            throw NSError(domain: "VideoSR", code: 9, userInfo: [NSLocalizedDescriptionKey: "输入需为 [1,3,H,W] RGB 张量"])
+        }
+        let tile = sh[2] > 0 ? sh[2] : (totalBytes > 150_000_000 ? 128 : 256)
+        var scale = 4
+        let sortedOuts = desc.outputDescriptionsByName.sorted(by: { $0.key < $1.key })
+        let outNameKey = sortedOuts.first(where: { $0.value.multiArrayConstraint != nil })?.key ?? desc.outputDescriptionsByName.keys.sorted().first ?? ""
+        if let (_, outDesc) = sortedOuts.first(where: { $0.value.multiArrayConstraint != nil }),
+           let osh = outDesc.multiArrayConstraint?.shape.map({ $0.intValue }), osh.count == 4, osh[3] > 0, tile > 0 {
+            scale = max(1, Int((Double(osh[3]) / Double(tile)).rounded()))
+        }
+
+        let uuid = UUID().uuidString
+        let fileName = "\(uuid).mlmodelc"
+        let finalDest = customModelsDir.appendingPathComponent(fileName)
+        try fm.moveItem(at: finalBundle, to: finalDest)
+
+        let rawTitle = src.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_256", with: "")
+        let title = String(rawTitle.prefix(30))
+        let meta = CustomModelMeta(id: uuid, title: title.isEmpty ? "自定义模型" : title, scale: scale, tile: tile, fileName: fileName, bytes: totalBytes, inKey: inNameKey, outKey: outNameKey)
+        var list: [CustomModelMeta] = []
+        if let data = UserDefaults.standard.data(forKey: "mac_custom_models_v1") {
+            list = (try? JSONDecoder().decode([CustomModelMeta].self, from: data)) ?? []
+        }
+        list.append(meta)
+        saveCustomMetas(list)
+        return SRModelOption(id: "custom-" + uuid, title: meta.title, scaleLabel: "\(scale)x", badge: "自定义", detail: "", scale: scale, customPath: finalDest.path, tile: tile, inKey: inNameKey, outKey: outNameKey)
+    }
+
+    private func findBundle(in root: URL) -> URL? {
+        for ext in ["mlmodelc", "mlpackage"] {
+            if let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
+                for case let u as URL in en {
+                    if u.pathComponents.contains("__MACOSX") || u.lastPathComponent.hasPrefix(".") { continue }
+                    if u.pathExtension.lowercased() == ext { en.skipDescendants(); return u }
+                }
+            }
+        }
+        return nil
+    }
+
+    func deleteCustomModel(_ opt: SRModelOption) {
+        guard let path = opt.customPath else { return }
+        try? FileManager.default.removeItem(atPath: path)
+        let uuid = String(opt.id.dropFirst("custom-".count))
+        var list: [CustomModelMeta] = []
+        if let data = UserDefaults.standard.data(forKey: "mac_custom_models_v1") {
+            list = (try? JSONDecoder().decode([CustomModelMeta].self, from: data)) ?? []
+        }
+        list.removeAll { $0.id == uuid }
+        saveCustomMetas(list)
+        loadCustomModels()
+        if selectedModel.id == opt.id { selectedModel = SRModelOption.all[0] }
+    }
     @Published var selectedDuration: DurationOption = DurationOption.all[0]
     @Published var selectedRes: ResolutionOption = ResolutionOption.all[1]
     @Published var sourceW: Int = 1920
@@ -285,7 +523,7 @@ final class VideoSRViewModel: ObservableObject {
 
         let p = Process()
         p.executableURL = pythonBin
-        p.arguments = [
+        var pArgs = [
             scriptURL.path,
             "--input", input.path,
             "--output", rawOut.path,
@@ -295,6 +533,15 @@ final class VideoSRViewModel: ObservableObject {
             "--preview-interval", "8",
             "--out-short-edge", String(selectedRes.shortEdge),
         ]
+        if let cPath = selectedModel.customPath {
+            pArgs += ["--model-path", cPath, "--model-scale", String(selectedModel.scale),
+                      "--model-tile", String(selectedModel.tile), "--model-label", selectedModel.title]
+            if !selectedModel.inKey.isEmpty { pArgs += ["--in-key", selectedModel.inKey] }
+            if !selectedModel.outKey.isEmpty { pArgs += ["--out-key", selectedModel.outKey] }
+            if !selectedModel.inKey.isEmpty { pArgs += ["--in-key", selectedModel.inKey] }
+            if !selectedModel.outKey.isEmpty { pArgs += ["--out-key", selectedModel.outKey] }
+        }
+        p.arguments = pArgs
         var env = ProcessInfo.processInfo.environment
         env["PYTHONHOME"] = runtimeDir.path
         env["PYTHONNOUSERSITE"] = "1"
@@ -557,7 +804,93 @@ private struct OutlineButtonStyle: ButtonStyle {
     }
 }
 
+
+// MARK: - macOS 26 Liquid Glass 兼容样式
+
+private extension View {
+    @ViewBuilder
+    func macGlassCard(cornerRadius: CGFloat = 16) -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            self.background(RoundedRectangle(cornerRadius: cornerRadius).fill(Color(NSColor.textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+        }
+    }
+}
+
+private struct MacGlassBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        ZStack {
+            Color(NSColor.windowBackgroundColor)
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Color(white: 0.30, opacity: 0.30), Color.clear]
+                    : [Color.white, Color.clear],
+                center: .topLeading, startRadius: 0, endRadius: 620
+            )
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Color(white: 0.26, opacity: 0.22), Color.clear]
+                    : [Color(white: 0.80, opacity: 0.35), Color.clear],
+                center: .bottomTrailing, startRadius: 0, endRadius: 680
+            )
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private struct ResChipGlassModifier: ViewModifier {
+    let selected: Bool
+    let ns: Namespace.ID
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if selected {
+                content
+                    .glassEffect(.regular.tint(Color.primary).interactive(), in: Capsule())
+                    .glassEffectID("mac.activeResolution", in: ns)
+            } else {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+        } else {
+            content
+                .background(Capsule().fill(selected ? Color.primary : Color.clear))
+                .overlay(Capsule().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
+        }
+    }
+}
+
+private struct ModelGlassModifier: ViewModifier {
+    let selected: Bool
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if selected {
+                content.glassEffect(.regular.tint(Color.primary.opacity(0.14)).interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        } else {
+            content
+                .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Color(NSColor.textBackgroundColor) : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.primary : Color.secondary.opacity(0.25), lineWidth: 1))
+        }
+    }
+}
+
+private struct ImportGlassBtnStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffect(.regular.tint(Color.primary.opacity(0.12)).interactive(), in: Capsule())
+        } else {
+            content.background(Capsule().stroke(Color.secondary.opacity(0.4), lineWidth: 1))
+        }
+    }
+}
+
 struct ContentView: View {
+    @Namespace private var resNS
     @StateObject private var vm = VideoSRViewModel()
 
     private var cardBg: Color { Color(NSColor.textBackgroundColor) }
@@ -585,19 +918,11 @@ struct ContentView: View {
                         Spacer()
                         Text(resHintText).font(.caption).foregroundColor(.secondary)
                     }
-                    HStack(spacing: 10) {
-                        ForEach(ResolutionOption.all) { opt in
-                            Button {
-                                if !vm.isRunning { vm.selectedRes = opt }
-                            } label: {
-                                Text(opt.title)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .frame(minWidth: 74, minHeight: 32)
-                                    .foregroundColor(vm.selectedRes == opt ? Color(NSColor.windowBackgroundColor) : .primary)
-                                    .background(RoundedRectangle(cornerRadius: 18).fill(vm.selectedRes == opt ? Color.primary : Color.clear))
-                                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.secondary.opacity(0.3), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
+                    Group {
+                        if #available(macOS 26.0, *) {
+                            GlassEffectContainer(spacing: 10) { resChipsRow }
+                        } else {
+                            resChipsRow
                         }
                     }
                 }
@@ -605,25 +930,62 @@ struct ContentView: View {
                 // 3. 模型与时长（并排两列，简洁）
                 HStack(alignment: .top, spacing: 20) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("AI 模型").font(.headline)
-                        ForEach(SRModelOption.all) { m in
-                            Button {
-                                if !vm.isRunning { vm.selectedModel = m }
-                            } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(vm.selectedModel == m ? "●" : "○").font(.system(size: 11))
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(m.title).font(.system(size: 13, weight: .semibold))
-                                        Text(m.detail).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    Spacer()
-                                }
-                                .padding(10)
-                                .background(RoundedRectangle(cornerRadius: 10).fill(vm.selectedModel == m ? cardBg : Color.clear))
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(vm.selectedModel == m ? Color.primary : Color.secondary.opacity(0.25), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
+                        HStack {
+                            Text("AI 模型").font(.headline)
+                            Spacer()
+                            Text("支持 ≤2GB 模型").font(.caption2).foregroundColor(.secondary)
                         }
+                        ForEach(vm.allModels) { m in
+                            HStack(spacing: 6) {
+                                Button {
+                                    if !vm.isRunning && !vm.isImportingModel {
+                                        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) { vm.selectedModel = m }
+                                    }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Text(vm.selectedModel.id == m.id ? "●" : "○").font(.system(size: 11))
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 5) {
+                                                Text(m.title).font(.system(size: 13, weight: .semibold))
+                                                if !m.badge.isEmpty {
+                                                    Text(m.badge).font(.caption2.weight(.semibold)).padding(.horizontal, 5).padding(.vertical, 1)
+                                                        .background(Capsule().fill(Color.primary.opacity(0.09)))
+                                                }
+                                            }
+                                            Text(m.detail).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(RoundedRectangle(cornerRadius: 14))
+                                }
+                                .buttonStyle(.plain)
+                                if m.customPath != nil {
+                                    Button { vm.deleteCustomModel(m) } label: {
+                                        Image(systemName: "trash").font(.system(size: 12)).foregroundColor(.secondary)
+                                    }.buttonStyle(.plain).padding(.trailing, 8).disabled(vm.isRunning)
+                                }
+                            }
+                            .modifier(ModelGlassModifier(selected: vm.selectedModel.id == m.id))
+                            .padding(.bottom, 6)
+                            .opacity(vm.isRunning && vm.selectedModel.id != m.id ? 0.7 : 1)
+                        }
+
+                        Button {
+                            vm.importModelPanel()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if vm.isImportingModel { ProgressView().scaleEffect(0.7) }
+                                Label(vm.isImportingModel ? "正在导入编译模型…" : "导入外部模型（≤2GB）", systemImage: "plus.square.on.square")
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .modifier(ImportGlassBtnStyle())
+                        .disabled(vm.isImportingModel || vm.isRunning)
+                        Text("支持 .mlmodelc / .mlpackage / .zip，自动识别倍率与瓦片尺寸").font(.caption2).foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -694,8 +1056,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(16)
-                .background(RoundedRectangle(cornerRadius: 14).fill(cardBg))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+                .macGlassCard(cornerRadius: 18)
 
                 // 可折叠日志
                 VStack(alignment: .leading, spacing: 8) {
@@ -735,14 +1096,37 @@ struct ContentView: View {
             }
             .padding(24)
         }
-        .frame(minWidth: 860, minHeight: 760)
-        .background(Color(NSColor.windowBackgroundColor))
+        .frame(minWidth: 880, minHeight: 780)
+        .background(MacGlassBackdrop())
+        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: vm.selectedRes)
+        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: vm.selectedModel)
         .onAppear {
             AppDelegate.sharedVM = vm
+            vm.loadCustomModels()
             vm.appendLog("VideoSR 已启动 · 本地 CoreML 神经网络引擎 · 自动跟随系统深浅色模式")
             handleArgs()
         }
         .onOpenURL { url in vm.setInput(url) }
+    }
+
+    private var resChipsRow: some View {
+        HStack(spacing: 10) {
+            ForEach(ResolutionOption.all) { opt in
+                Button {
+                    if !vm.isRunning {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) { vm.selectedRes = opt }
+                    }
+                } label: {
+                    Text(opt.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(minWidth: 74, minHeight: 32)
+                        .foregroundColor(vm.selectedRes == opt ? Color(NSColor.windowBackgroundColor) : .primary)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .modifier(ResChipGlassModifier(selected: vm.selectedRes == opt, ns: resNS))
+            }
+        }
     }
 
     private var resHintText: String {
@@ -769,8 +1153,21 @@ struct ContentView: View {
             }
             return
         }
+        if let ii = args.firstIndex(of: "-importModel"), ii + 1 < args.count {
+            let path = args[ii + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                vm.importCustomModel(from: URL(fileURLWithPath: path))
+            }
+        }
         if let idx = args.firstIndex(of: "-autotest"), idx + 1 < args.count {
             let url = URL(fileURLWithPath: args[idx + 1])
+            if let mi = args.firstIndex(of: "-model"), mi + 1 < args.count {
+                let mid = args[mi + 1]
+                if let m = vm.allModels.first(where: { $0.id == mid }) { vm.selectedModel = m }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if let m = vm.allModels.first(where: { $0.id == mid }) { vm.selectedModel = m }
+                }
+            }
             if let ri = args.firstIndex(of: "-res"), ri + 1 < args.count,
                let opt = ResolutionOption.all.first(where: { $0.id == args[ri + 1] }) {
                 vm.selectedRes = opt
