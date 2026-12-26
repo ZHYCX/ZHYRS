@@ -70,6 +70,95 @@ final class VideoSRViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var savedToPhotos = false
 
+    @Published var customModels: [SRModelSpec] = []
+    @Published var isImportingModel = false
+    @Published var modelImportStatus: String = ""
+
+    var allModels: [SRModelSpec] { SRModelSpec.all + customModels }
+
+    func loadCustomModels() {
+        Task.detached(priority: .utility) {
+            let _ = ModelStore.shared.discoverUnlistedFiles()
+            let specs = ModelStore.shared.specs()
+            await MainActor.run { self.customModels = specs }
+        }
+    }
+
+    func importModelFiles(_ urls: [URL]) {
+        guard !urls.isEmpty, !isImportingModel else { return }
+        isImportingModel = true
+        modelImportStatus = "正在导入并解析模型…"
+        Task.detached(priority: .userInitiated) { [self] in
+            var added: [SRModelSpec] = []
+            var firstError: Error? = nil
+            for (idx, url) in urls.enumerated() {
+                await MainActor.run {
+                    self.modelImportStatus = urls.count > 1
+                        ? "正在处理第 \(idx + 1)/\(urls.count) 个模型…（大模型编译需耐心等候）"
+                        : "正在编译/解析模型…（大模型可能需要 1–3 分钟）"
+                }
+                do {
+                    let spec = try ModelStore.shared.importFromFile(url)
+                    added.append(spec)
+                } catch {
+                    firstError = error
+                    let msg = error.localizedDescription
+                    await MainActor.run { self.appendLog("模型导入失败：\(msg)") }
+                    break
+                }
+            }
+            let addedCopy = added
+            let errText = firstError?.localizedDescription
+            let finalSpecs = ModelStore.shared.specs()
+            await MainActor.run {
+                self.customModels = finalSpecs
+                self.isImportingModel = false
+                self.modelImportStatus = ""
+                if let last = addedCopy.last {
+                    withAnimation(VSRAnim.morph) { self.selectedModel = last }
+                    self.appendLog("成功导入模型：\(last.title)（\(last.weightMB)，倍率 \(last.scale)×）")
+                }
+                if let msg = errText {
+                    self.errorMessage = msg
+                }
+            }
+        }
+    }
+
+    func importModelFromURLString(_ urlText: String) {
+        guard !isImportingModel else { return }
+        isImportingModel = true
+        modelImportStatus = "正在从链接下载模型（上限 2GB）…"
+        Task.detached(priority: .userInitiated) { [self] in
+            do {
+                let spec = try await ModelStore.shared.importFromURLString(urlText)
+                let finalSpecs = ModelStore.shared.specs()
+                await MainActor.run {
+                    self.customModels = finalSpecs
+                    self.isImportingModel = false
+                    self.modelImportStatus = ""
+                    withAnimation(VSRAnim.morph) { self.selectedModel = spec }
+                    self.appendLog("下载并导入成功：\(spec.title)")
+                }
+            } catch {
+                await MainActor.run {
+                    self.isImportingModel = false
+                    self.modelImportStatus = ""
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func deleteCustomModel(_ spec: SRModelSpec) {
+        ModelStore.shared.delete(spec: spec)
+        customModels = ModelStore.shared.specs()
+        if selectedModel.id == spec.id {
+            selectedModel = SRModelSpec.all[0]
+        }
+    }
+
+
     private var engine: VideoEngine?
     let durationTitles = ["前 3 秒", "前 5 秒", "前 10 秒", "完整"]
     let durationValues: [Double] = [3, 5, 10, 0]
@@ -445,6 +534,10 @@ struct ContentView: View {
     @StateObject private var vm = VideoSRViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showFileImporter = false
+    @State private var showModelImporter = false
+    @State private var showURLImport = false
+    @State private var modelURLText = ""
+    @State private var modelToDelete: SRModelSpec?
     @State private var photoItem: PhotosPickerItem?
     @State private var autoTested = false
     @Namespace private var resNS
@@ -462,7 +555,7 @@ struct ContentView: View {
                     headerSection
                     sourceSection
                     resolutionSection
-                    modelSection
+                    modelSection.id("modelSection")
                     durationSection
                     actionButtons
                     statusSection.id("statusCard")
@@ -473,9 +566,15 @@ struct ContentView: View {
                 .padding(.bottom, 32)
             }
             .onAppear {
-                if ProcessInfo.processInfo.arguments.contains("-showStatus") {
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("-showStatus") {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                         withAnimation { scrollProxy.scrollTo("statusCard", anchor: .top) }
+                    }
+                }
+                if args.contains("-showModels") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        withAnimation { scrollProxy.scrollTo("modelSection", anchor: .top) }
                     }
                 }
             }
@@ -502,6 +601,18 @@ struct ContentView: View {
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { vm.setInput(url) }
         }
+        .fileImporter(isPresented: $showModelImporter, allowedContentTypes: Self.modelImportTypes, allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { vm.importModelFiles(urls) }
+        }
+        .alert("删除自定义模型？", isPresented: Binding(get: { modelToDelete != nil }, set: { if !$0 { modelToDelete = nil } })) {
+            Button("取消", role: .cancel) { modelToDelete = nil }
+            Button("删除", role: .destructive) {
+                if let m = modelToDelete { withAnimation(VSRAnim.morph) { vm.deleteCustomModel(m) } }
+                modelToDelete = nil
+            }
+        } message: {
+            Text("将从本机移除「\(modelToDelete?.title ?? "")」（\(modelToDelete?.weightMB ?? "")），不影响其他文件。")
+        }
         .onChange(of: photoItem) { _, newItem in
             guard let newItem = newItem else { return }
             Task {
@@ -516,7 +627,15 @@ struct ContentView: View {
             Text(vm.errorMessage ?? "")
         }
         .onAppear {
-            vm.appendLog("VideoSR iOS 已启动 · Liquid Glass 液态玻璃界面")
+            vm.loadCustomModels()
+            vm.appendLog("VideoSR iOS 已启动 · Liquid Glass · 支持最大 2GB 外部模型导入")
+            let args = ProcessInfo.processInfo.arguments
+            if let ii = args.firstIndex(of: "-importModel"), ii + 1 < args.count {
+                let importPath = args[ii + 1]
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    vm.importModelFiles([URL(fileURLWithPath: importPath)])
+                }
+            }
             runAutoTestIfNeeded()
         }
     }
@@ -652,51 +771,168 @@ struct ContentView: View {
         .opacity(vm.isRunning && !isSelected ? 0.72 : 1)
     }
 
+    static let modelImportTypes: [UTType] = [
+        UTType(filenameExtension: "mlmodelc") ?? .item,
+        UTType(filenameExtension: "mlpackage") ?? .item,
+        UTType(filenameExtension: "mlmodel") ?? .item,
+        .zip,
+        .item,
+    ]
+
     private var modelSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("AI 模型", systemImage: "cpu")
-                .font(.headline)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("AI 模型", systemImage: "cpu")
+                    .font(.headline)
+                Spacer()
+                Text("支持 ≤ 2GB 模型")
+                    .font(.caption2.weight(.medium))
+                    .foregroundColor(.secondary)
+            }
+
             VStack(spacing: 10) {
-                ForEach(SRModelSpec.all) { spec in
+                ForEach(vm.allModels) { spec in
                     modelRow(spec)
                 }
             }
+
+            HStack(spacing: 10) {
+                Button {
+                    guard !vm.isImportingModel else { return }
+                    showModelImporter = true
+                } label: {
+                    Label("导入模型", systemImage: "plus.square.on.square")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LegacyPressStyle())
+                .vsrInteractiveCapsule(tint: Color.primary.opacity(0.10))
+                .disabled(vm.isImportingModel || vm.isRunning)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : VSRAnim.morph) { showURLImport.toggle() }
+                } label: {
+                    Label("链接下载", systemImage: "link")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LegacyPressStyle())
+                .vsrInteractiveCapsule(tint: nil)
+                .disabled(vm.isImportingModel || vm.isRunning)
+            }
+
+            if showURLImport {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField("粘贴模型下载链接（.zip / .mlpackage / .mlmodelc）", text: $modelURLText)
+                        .font(.footnote)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.06)))
+                    HStack {
+                        Text("支持 zip 压缩包或已编译模型，上限 2GB")
+                            .font(.caption2).foregroundColor(.secondary)
+                        Spacer()
+                        Button("下载并导入") {
+                            let urlText = modelURLText
+                            modelURLText = ""
+                            withAnimation(VSRAnim.snappy) { showURLImport = false }
+                            vm.importModelFromURLString(urlText)
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .vsrInteractiveCapsule(tint: Color.primary.opacity(0.12))
+                        .buttonStyle(.plain)
+                        .disabled(vm.isImportingModel || modelURLText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                .padding(14)
+                .vsrGlassCard(cornerRadius: 22)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            if vm.isImportingModel {
+                HStack(spacing: 10) {
+                    ProgressView().scaleEffect(0.85)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(vm.modelImportStatus).font(.footnote.weight(.medium))
+                        Text("大模型首次编译和加载会占用较多内存，请稍候")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .vsrGlassCard(cornerRadius: 22)
+                .transition(.opacity)
+            }
+
+            Text("支持 .mlmodelc / .mlpackage / .zip。也可在「文件」App 中把模型放进 VideoSR › CustomModels 文件夹后自动识别；模型保存在本机，不会打进安装包。")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .animation(VSRAnim.morph, value: vm.customModels.count)
+        .animation(VSRAnim.morph, value: vm.isImportingModel)
     }
 
     private func modelRow(_ spec: SRModelSpec) -> some View {
-        let selected = vm.selectedModel == spec
-        return Button {
-            withAnimation(reduceMotion ? nil : VSRAnim.morph) {
-                vm.selectedModel = spec
-            }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundColor(selected ? .primary : .secondary)
-                    .contentTransition(.symbolEffect(.replace))
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(spec.title).font(.subheadline.weight(.semibold)).foregroundColor(.primary)
-                        Text("\(spec.scale)×")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(Color.primary.opacity(0.09)))
-                            .foregroundColor(.primary)
-                    }
-                    Text(spec.detail).font(.caption).foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        let selected = vm.selectedModel.id == spec.id
+        let isCustom = spec.customFileName != nil
+        return HStack(spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : VSRAnim.morph) {
+                    vm.selectedModel = spec
                 }
-                Spacer(minLength: 0)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundColor(selected ? .primary : .secondary)
+                        .contentTransition(.symbolEffect(.replace))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(spec.title).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                            Text("\(spec.scale)×")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Capsule().fill(Color.primary.opacity(0.09)))
+                                .foregroundColor(.primary)
+                        }
+                        Text(spec.detail).font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .buttonStyle(.plain)
+
+            if isCustom {
+                Button {
+                    modelToDelete = spec
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .padding(10)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isRunning)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: isCustom ? 6 : 14))
+        .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(ModelCardGlassModifier(isSelected: selected))
-        .disabled(vm.isRunning)
+        .disabled(vm.isRunning && !isCustom)
         .opacity(vm.isRunning && !selected ? 0.78 : 1)
     }
 
@@ -808,6 +1044,8 @@ struct ContentView: View {
                 Text("\(Int(vm.percent.rounded()))%")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .contentTransition(.numericText())
             }
 
@@ -948,9 +1186,17 @@ struct ContentView: View {
         guard let i = args.firstIndex(of: "-autotest"), i + 1 < args.count else { return }
         autoTested = true
         let url = URL(fileURLWithPath: args[i + 1])
-        if let mi = args.firstIndex(of: "-model"), mi + 1 < args.count,
-           let spec = SRModelSpec.all.first(where: { $0.id == args[mi + 1] }) {
-            vm.selectedModel = spec
+        if let mi = args.firstIndex(of: "-model"), mi + 1 < args.count {
+            // 优先匹配内置或已加载的自定义模型
+            if let spec = vm.allModels.first(where: { $0.id == args[mi + 1] }) {
+                vm.selectedModel = spec
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    if let spec = vm.allModels.first(where: { $0.id == args[mi + 1] }) {
+                        vm.selectedModel = spec
+                    }
+                }
+            }
         }
         if let di = args.firstIndex(of: "-maxdur"), di + 1 < args.count, let d = Double(args[di + 1]) {
             vm.overrideMaxDuration = d

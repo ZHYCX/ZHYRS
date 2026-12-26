@@ -33,7 +33,7 @@ rm -rf "$BUILD"
 mkdir -p "$APP"
 
 echo "==> 编译 CoreML 模型 (.mlpackage -> .mlmodelc)"
-for m in realesr-general-x4v3_256 RealESRGAN_x2plus_256 RealESRGAN_x4plus_256; do
+for m in realesr-general-x4v3_256 RealESRGAN_x2plus_256 RealESRGAN_x4plus_256 drct_l_webphoto_128; do
   if [ -d "$MODELS_SRC/$m.mlpackage" ]; then
     xcrun coremlcompiler compile "$MODELS_SRC/$m.mlpackage" "$APP" --platform iOS --deployment-target 17.0 >/dev/null
   else

@@ -1,15 +1,40 @@
 import Foundation
 import CoreML
 
-/// 单个超分模型的描述（与 Mac 端 CoreML 模型完全同款）
+/// 单个超分模型的描述（内置模型或外部导入模型）
 struct SRModelSpec: Identifiable, Hashable {
     let id: String
     let title: String
     let badge: String
     let detail: String
     let scale: Int
-    let resource: String     // 编译后的 .mlmodelc 资源名（不含扩展名）
+    let resource: String     // 内置编译后的 .mlmodelc 资源名（不含扩展名）；外部模型为空
     let weightMB: String
+    let customFileName: String?  // 外部模型在 Documents/CustomModels/ 下的文件名
+    let tileSize: Int            // 模型输入瓦片边长
+    let preferGPU: Bool          // 大模型或自定义模型优先走 Metal GPU，避免 ANE 拓扑不兼容
+
+    init(id: String, title: String, badge: String, detail: String, scale: Int, resource: String, weightMB: String, customFileName: String? = nil, tileSize: Int = 256, preferGPU: Bool = false) {
+        self.id = id
+        self.title = title
+        self.badge = badge
+        self.detail = detail
+        self.scale = scale
+        self.resource = resource
+        self.weightMB = weightMB
+        self.customFileName = customFileName
+        self.tileSize = tileSize
+        self.preferGPU = preferGPU
+    }
+
+    var modelURL: URL? {
+        if let fn = customFileName {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let url = docs.appendingPathComponent("CustomModels", isDirectory: true).appendingPathComponent(fn)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+        return Bundle.main.url(forResource: resource, withExtension: "mlmodelc")
+    }
 
     static let all: [SRModelSpec] = [
         SRModelSpec(
@@ -39,6 +64,17 @@ struct SRModelSpec: Identifiable, Hashable {
             resource: "RealESRGAN_x4plus_256",
             weightMB: "67 MB"
         ),
+        SRModelSpec(
+            id: "drct-webphoto-4x",
+            title: "DRCT-L 写实精修（大模型）",
+            badge: "大模型",
+            detail: "2700 万参数 DRCT-L 网络，擅长真实照片纹理，GPU 推理内存更稳",
+            scale: 4,
+            resource: "drct_l_webphoto_128",
+            weightMB: "87 MB",
+            tileSize: 128,
+            preferGPU: true
+        ),
     ]
 }
 
@@ -47,18 +83,21 @@ enum VideoSRError: LocalizedError {
     case noVideoTrack
     case outputTooLarge(Int, Int)
     case writerFailed(String)
+    case modelIncompatible(String)
     case cancelled
 
     var errorDescription: String? {
         switch self {
         case .modelMissing(let name):
-            return "找不到内置模型：\(name)"
+            return "找不到模型文件：\(name)"
         case .noVideoTrack:
             return "这个文件里没有找到视频轨道"
         case .outputTooLarge(let w, let h):
-            return "输出分辨率 \(w)×\(h) 过大（超过 3600 万像素），请改用 2 倍模型或先裁剪视频"
+            return "输出分辨率 \(w)×\(h) 过大（超过 3600 万像素），请改用较低输出分辨率"
         case .writerFailed(let msg):
             return "视频编码失败：\(msg)"
+        case .modelIncompatible(let msg):
+            return "模型不兼容：\(msg)"
         case .cancelled:
             return "任务已停止"
         }
@@ -66,7 +105,7 @@ enum VideoSRError: LocalizedError {
 }
 
 /// 固定输入特征提供者，复用同一块 MLMultiArray，避免每块瓦片重复分配内存
-private final class SRInputProvider: MLFeatureProvider {
+final class SRInputProvider: MLFeatureProvider {
     let arr: MLMultiArray
     let name: String
     init(name: String, arr: MLMultiArray) {
@@ -94,6 +133,7 @@ final class SRTiler {
     private let outputName: String
     private let provider: SRInputProvider
     private let inputArr: MLMultiArray
+    private let inDataType: MLMultiArrayDataType
 
     let scale: Int
     let width: Int
@@ -101,46 +141,85 @@ final class SRTiler {
     let outWidth: Int
     let outHeight: Int
     let tileCount: Int
+    var tileSizeForLog: Int { tile }
 
     private let tile: Int
+    private let strideLen: Int
     private let pW: Int
     private let pH: Int
     private let plans: [TilePlan]
     private var padded: [Float]
+    private var inputF32: [Float]
     private var acc: [Float]
     private var wsum: [Float]
     private var outBGRA: [UInt8]
 
-    init(modelURL: URL, scale: Int, width: Int, height: Int, targetW: Int, targetH: Int, tile: Int = 256, stride: Int = 224) throws {
-        let cfg = MLModelConfiguration()
+    init(modelURL: URL, scale: Int, width: Int, height: Int, targetW: Int, targetH: Int, tile: Int = 256, stride: Int? = nil, preferGPU: Bool = false) throws {
+        // 大模型/自定义模型优先 GPU（避免部分网络在 ANE 编译失败或 FP16 CPU 溢出）；
+        // 若指定后端加载失败，按顺序自动回退 GPU -> CPU
+        let order: [MLComputeUnits]
         #if targetEnvironment(simulator)
-        cfg.computeUnits = .cpuOnly   // 模拟器没有 ANE，走 CPU
+        // 模拟器 Metal GPU 服务不稳定，强制 CPU 推理（DRCT/ESRGAN 在 CPU 下数值均稳定）
+        order = [.cpuOnly]
         #else
-        cfg.computeUnits = .all       // 真机使用苹果神经网络引擎
+        if preferGPU {
+            order = [.cpuAndGPU, .all, .cpuOnly]
+        } else {
+            order = [.all, .cpuAndGPU, .cpuOnly]
+        }
         #endif
-        let m = try MLModel(contentsOf: modelURL, configuration: cfg)
+        var loadedModel: MLModel? = nil
+        var lastErr: Error? = nil
+        for unit in order {
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = unit
+            do {
+                loadedModel = try MLModel(contentsOf: modelURL, configuration: cfg)
+                break
+            } catch {
+                lastErr = error
+            }
+        }
+        guard let m = loadedModel else {
+            throw lastErr ?? VideoSRError.modelIncompatible("模型加载失败")
+        }
         self.model = m
         let desc = m.modelDescription
-        self.inputName = desc.inputDescriptionsByName.keys.sorted().first ?? "input"
+        guard let (inKey, inDesc) = desc.inputDescriptionsByName.sorted(by: { $0.key < $1.key })
+            .first(where: { $0.value.multiArrayConstraint != nil }),
+              let inConstraint = inDesc.multiArrayConstraint else {
+            throw VideoSRError.modelIncompatible("模型输入必须是 RGB 张量（MLMultiArray）")
+        }
+        let inShape = inConstraint.shape.map { $0.intValue }
+        guard inShape.count == 4, inShape[1] == 3 else {
+            throw VideoSRError.modelIncompatible("仅支持 [1,3,H,W] 输入模型，检测到维度 \(inShape)")
+        }
+        self.inputName = inKey
         self.outputName = desc.outputDescriptionsByName.keys.sorted().first ?? "output"
+        self.inDataType = (inConstraint.dataType == .float16) ? .float16 : .float32
+
+        // 若模型是固定输入形状，必须以模型原生尺寸喂入
+        let fixedTile = (inShape[2] > 0 && inShape[3] > 0) ? inShape[2] : tile
+        self.tile = fixedTile
+        self.strideLen = stride ?? max(16, fixedTile * 7 / 8)
 
         self.scale = scale
         self.width = width
         self.height = height
         self.outWidth = targetW
         self.outHeight = targetH
-        self.tile = tile
-        self.pW = max(width, tile)
-        self.pH = max(height, tile)
+        self.pW = max(width, fixedTile)
+        self.pH = max(height, fixedTile)
 
         if targetW * targetH > 36_000_000 {
             throw VideoSRError.outputTooLarge(targetW, targetH)
         }
 
+        let st = self.strideLen
         func positions(_ length: Int) -> [Int] {
-            if length <= tile { return [0] }
-            var xs = Array(Swift.stride(from: 0, through: length - tile, by: stride))
-            if xs.last != length - tile { xs.append(length - tile) }
+            if length <= fixedTile { return [0] }
+            var xs = Array(Swift.stride(from: 0, through: length - fixedTile, by: st))
+            if xs.last != length - fixedTile { xs.append(length - fixedTile) }
             return xs
         }
         let xs = positions(width)
@@ -150,9 +229,9 @@ final class SRTiler {
             for x0 in xs {
                 let tx0 = min(targetW - 1, Int((Double(x0) * Double(targetW) / Double(width)).rounded()))
                 let ty0 = min(targetH - 1, Int((Double(y0) * Double(targetH) / Double(height)).rounded()))
-                let tx1 = max(tx0 + 1, min(targetW, Int((Double(x0 + tile) * Double(targetW) / Double(width)).rounded())))
-                let ty1 = max(ty0 + 1, min(targetH, Int((Double(y0 + tile) * Double(targetH) / Double(height)).rounded())))
-                let tw = tx1 - tx0, th = ty1 - ty0
+                let tx1 = max(tx0 + 1, min(targetW, Int((Double(x0 + fixedTile) * Double(targetW) / Double(width)).rounded())))
+                let ty1 = max(ty0 + 1, min(targetH, Int((Double(y0 + fixedTile) * Double(targetH) / Double(height)).rounded())))
+                let tw = max(1, tx1 - tx0), th = max(1, ty1 - ty0)
                 // 边缘羽化：边界处渐变，消除接缝
                 let ramp = max(1, Int(Double(min(tw, th)) * 0.14))
                 var wx = [Float](repeating: 1.0, count: tw)
@@ -178,13 +257,21 @@ final class SRTiler {
         self.tileCount = list.count
 
         self.padded = [Float](repeating: 0, count: 3 * self.pW * self.pH)
+        self.inputF32 = [Float](repeating: 0, count: 3 * fixedTile * fixedTile)
         self.acc = [Float](repeating: 0, count: targetW * targetH * 3)
         self.wsum = [Float](repeating: 0, count: targetW * targetH)
         self.outBGRA = [UInt8](repeating: 255, count: targetW * targetH * 4)
 
-        let arr = try MLMultiArray(shape: [1, 3, NSNumber(value: tile), NSNumber(value: tile)], dataType: .float32)
+        let arr = try MLMultiArray(shape: [1, 3, NSNumber(value: fixedTile), NSNumber(value: fixedTile)], dataType: self.inDataType)
         self.inputArr = arr
         self.provider = SRInputProvider(name: self.inputName, arr: arr)
+    }
+
+    @inline(__always)
+    private static func toByte(_ v: Float) -> UInt8 {
+        if !v.isFinite || v <= 0 { return 0 }
+        if v >= 1 { return 255 }
+        return UInt8(v * 255.0 + 0.5)
     }
 
     @inline(__always)
@@ -196,18 +283,18 @@ final class SRTiler {
         return x < n ? x : period - x
     }
 
-    /// 双线性从模型输出平面取一个像素
+    /// 双线性从模型输出取一个像素（兼容任意内存步长布局与 float32 / float16）
     @inline(__always)
-    private func sample(_ src: UnsafePointer<Float32>, plane: Int, w: Int, h: Int, fx: Float, fy: Float, _ ch: Int) -> Float {
+    private func sample<T: BinaryFloatingPoint>(_ src: UnsafePointer<T>, sC: Int, sH: Int, sW: Int, w: Int, h: Int, fx: Float, fy: Float, _ ch: Int) -> Float {
         let x0 = max(0, min(w - 1, Int(floor(fx))))
         let y0 = max(0, min(h - 1, Int(floor(fy))))
         let x1 = min(w - 1, x0 + 1)
         let y1 = min(h - 1, y0 + 1)
         let wx = max(0, min(1, fx - Float(floor(fx))))
         let wy = max(0, min(1, fy - Float(floor(fy))))
-        let o = ch * plane
-        let top = src[o + y0 * w + x0] * (1 - wx) + src[o + y0 * w + x1] * wx
-        let bot = src[o + y1 * w + x0] * (1 - wx) + src[o + y1 * w + x1] * wx
+        let o = ch * sC
+        let top = Float(src[o + y0 * sH + x0]) * (1 - wx) + Float(src[o + y0 * sH + x1]) * wx
+        let bot = Float(src[o + y1 * sH + x0]) * (1 - wx) + Float(src[o + y1 * sH + x1]) * wx
         return top * (1 - wy) + bot * wy
     }
 
@@ -237,42 +324,68 @@ final class SRTiler {
         acc.withUnsafeMutableBufferPointer { $0.baseAddress!.update(repeating: 0, count: outPixels * 3) }
         wsum.withUnsafeMutableBufferPointer { $0.baseAddress!.update(repeating: 0, count: outPixels) }
 
-        let inPtr = inputArr.dataPointer.bindMemory(to: Float32.self, capacity: 3 * T * T)
         let planeT = T * T
 
         padded.withUnsafeBufferPointer { pBuf in
             let pBase = pBuf.baseAddress!
-            acc.withUnsafeMutableBufferPointer { accBuf in
-                wsum.withUnsafeMutableBufferPointer { wsumBuf in
-                    let accBase = accBuf.baseAddress!
-                    let wsumBase = wsumBuf.baseAddress!
-                    for plan in plans {
-                        for ch in 0..<3 {
-                            let srcPlane = pBase + ch * planeP
-                            let dstPlane = inPtr + ch * planeT
-                            for r in 0..<T {
-                                memcpy(dstPlane + r * T, srcPlane + (plan.y0 + r) * pW + plan.x0, T * MemoryLayout<Float>.size)
+            inputF32.withUnsafeMutableBufferPointer { inF32Buf in
+                let inF32 = inF32Buf.baseAddress!
+                acc.withUnsafeMutableBufferPointer { accBuf in
+                    wsum.withUnsafeMutableBufferPointer { wsumBuf in
+                        let accBase = accBuf.baseAddress!
+                        let wsumBase = wsumBuf.baseAddress!
+                        for plan in plans {
+                            // 拷贝输入瓦片到临时 Float32 平面缓冲
+                            for ch in 0..<3 {
+                                let srcPlane = pBase + ch * planeP
+                                let dstPlane = inF32 + ch * planeT
+                                for r in 0..<T {
+                                    memcpy(dstPlane + r * T, srcPlane + (plan.y0 + r) * pW + plan.x0, T * MemoryLayout<Float>.size)
+                                }
                             }
-                        }
-                        guard let out = try? model.prediction(from: provider),
-                              let outArr = out.featureValue(for: outputName)?.multiArrayValue else { continue }
-                        let totalElems = outArr.count
-                        let outSide = Int((Double(totalElems / 3)).squareRoot())
-                        let realPlane = outSide * outSide
-                        let outPtr = outArr.dataPointer.bindMemory(to: Float32.self, capacity: totalElems)
-                        let sxStep = Float(outSide) / Float(plan.tw)
-                        let syStep = Float(outSide) / Float(plan.th)
-                        for r in 0..<plan.th {
-                            let fy = (Float(r) + 0.5) * syStep - 0.5
-                            let rowIdx = (plan.ty0 + r) * outWidth + plan.tx0
-                            for c in 0..<plan.tw {
-                                let fx = (Float(c) + 0.5) * sxStep - 0.5
-                                let wt = plan.win[r * plan.tw + c]
-                                let ai = (rowIdx + c) * 3
-                                accBase[ai] += sample(outPtr, plane: realPlane, w: outSide, h: outSide, fx: fx, fy: fy, 0) * wt
-                                accBase[ai + 1] += sample(outPtr, plane: realPlane, w: outSide, h: outSide, fx: fx, fy: fy, 1) * wt
-                                accBase[ai + 2] += sample(outPtr, plane: realPlane, w: outSide, h: outSide, fx: fx, fy: fy, 2) * wt
-                                wsumBase[rowIdx + c] += wt
+                            // 按模型要求的数据类型写入输入 MLMultiArray
+                            if inDataType == .float16 {
+                                let dst16 = inputArr.dataPointer.bindMemory(to: Float16.self, capacity: 3 * T * T)
+                                for i in 0..<(3 * T * T) { dst16[i] = Float16(inF32[i]) }
+                            } else {
+                                let dst32 = inputArr.dataPointer.bindMemory(to: Float32.self, capacity: 3 * T * T)
+                                memcpy(dst32, inF32, 3 * T * T * MemoryLayout<Float>.size)
+                            }
+
+                            guard let out = try? model.prediction(from: provider),
+                                  let outArr = out.featureValue(for: outputName)?.multiArrayValue else { continue }
+                            let oShape = outArr.shape.map { $0.intValue }
+                            let oStrides = outArr.strides.map { $0.intValue }
+                            let outW = oShape.count >= 4 ? oShape[3] : Int((Double(outArr.count / 3)).squareRoot())
+                            let outH = oShape.count >= 4 ? oShape[2] : outW
+                            guard outW > 0, outH > 0 else { continue }
+                            let sC = oStrides.count >= 4 ? oStrides[1] : outW * outH
+                            let sH = oStrides.count >= 4 ? oStrides[2] : outW
+                            let sW = oStrides.count >= 4 ? oStrides[3] : 1
+                            let sxStep = Float(outW) / Float(plan.tw)
+                            let syStep = Float(outH) / Float(plan.th)
+                            let isF16 = outArr.dataType == .float16
+                            let ptrF16 = isF16 ? outArr.dataPointer.bindMemory(to: Float16.self, capacity: outArr.count) : nil
+                            let ptrF32 = isF16 ? nil : outArr.dataPointer.bindMemory(to: Float32.self, capacity: outArr.count)
+
+                            for r in 0..<plan.th {
+                                let fy = (Float(r) + 0.5) * syStep - 0.5
+                                let rowIdx = (plan.ty0 + r) * outWidth + plan.tx0
+                                for c in 0..<plan.tw {
+                                    let fx = (Float(c) + 0.5) * sxStep - 0.5
+                                    let wt = plan.win[r * plan.tw + c]
+                                    let ai = (rowIdx + c) * 3
+                                    if let p16 = ptrF16 {
+                                        accBase[ai] += sample(p16, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 0) * wt
+                                        accBase[ai + 1] += sample(p16, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 1) * wt
+                                        accBase[ai + 2] += sample(p16, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 2) * wt
+                                    } else if let p32 = ptrF32 {
+                                        accBase[ai] += sample(p32, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 0) * wt
+                                        accBase[ai + 1] += sample(p32, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 1) * wt
+                                        accBase[ai + 2] += sample(p32, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 2) * wt
+                                    }
+                                    wsumBase[rowIdx + c] += wt
+                                }
                             }
                         }
                     }
@@ -286,15 +399,15 @@ final class SRTiler {
                 outBGRA.withUnsafeMutableBufferPointer { outBuf in
                     let a = accBuf.baseAddress!, ws = wsumBuf.baseAddress!, o = outBuf.baseAddress!
                     for i in 0..<outPixels {
-                        let inv = 1.0 / max(ws[i], 1e-6)
-                        var r = a[i * 3] * inv, g = a[i * 3 + 1] * inv, b = a[i * 3 + 2] * inv
-                        if r < 0 { r = 0 } else if r > 1 { r = 1 }
-                        if g < 0 { g = 0 } else if g > 1 { g = 1 }
-                        if b < 0 { b = 0 } else if b > 1 { b = 1 }
+                        let w0 = ws[i]
+                        let inv = (w0.isFinite && w0 > 1e-6) ? (1.0 / w0) : 0
+                        let r = Self.toByte(a[i * 3] * inv)
+                        let g = Self.toByte(a[i * 3 + 1] * inv)
+                        let b = Self.toByte(a[i * 3 + 2] * inv)
                         let oi = i * 4
-                        o[oi] = UInt8(b * 255.0 + 0.5)
-                        o[oi + 1] = UInt8(g * 255.0 + 0.5)
-                        o[oi + 2] = UInt8(r * 255.0 + 0.5)
+                        o[oi] = b
+                        o[oi + 1] = g
+                        o[oi + 2] = r
                         o[oi + 3] = 255
                     }
                 }

@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import CoreGraphics
 import UIKit
+import os
 
 struct EngineMeta {
     let width: Int
@@ -93,13 +94,15 @@ final class VideoEngine {
         }
         let totalFrames = max(1, Int((effDuration * fps).rounded()))
 
-        // 加载 CoreML 模型
+        // 加载 CoreML 模型（内置或外部导入）
         onStage("加载 CoreML 模型到苹果神经网络引擎")
-        guard let modelURL = Bundle.main.url(forResource: spec.resource, withExtension: "mlmodelc") else {
-            throw VideoSRError.modelMissing(spec.resource)
+        guard let modelURL = spec.modelURL else {
+            throw VideoSRError.modelMissing(spec.customFileName ?? spec.resource)
         }
-        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h, targetW: sw, targetH: sh)
-        onLog("[模型加载] \(spec.title) 已就绪（权重 \(spec.weightMB)），每帧切分为 \(tiler.tileCount) 个 256×256 瓦片送 ANE 推理")
+        let availGB = Double(os_proc_available_memory()) / 1_000_000_000.0
+        onLog(String(format: "[内存] 模型加载前当前可用内存约 %.2f GB", availGB))
+        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h, targetW: sw, targetH: sh, tile: spec.tileSize, preferGPU: spec.preferGPU)
+        onLog("[模型加载] \(spec.title) 已就绪（权重 \(spec.weightMB)），每帧切分为 \(tiler.tileCount) 个 \(tiler.tileSizeForLog)×\(tiler.tileSizeForLog) 瓦片推理")
 
         let meta = EngineMeta(
             width: w, height: h, fps: fps, duration: duration,
@@ -174,7 +177,7 @@ final class VideoEngine {
             throw VideoSRError.writerFailed(reader.error?.localizedDescription ?? "无法开始解码")
         }
 
-        let stage = "AI 超分推理中 (CoreML 神经网络引擎)"
+        let stage = "AI 超分推理中"
         onStage(stage)
 
         var idx = 0
