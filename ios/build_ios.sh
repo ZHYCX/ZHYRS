@@ -98,8 +98,13 @@ cat > "$APP/Info.plist" <<PLIST
 </plist>
 PLIST
 
+echo "==> 编译 Objective-C 异常守卫桥"
+xcrun --sdk "$PLATFORM_DIR" clang -O -fobjc-arc -target "$TARGET" -isysroot "$SDK" \
+  -c "$ROOT/Sources/ObjCGuard.m" -o "$BUILD/ObjCGuard.o"
+
 echo "==> 编译 Swift 源码 ($TARGET)"
 xcrun --sdk "$PLATFORM_DIR" swiftc -O -swift-version 5 -parse-as-library \
+  -import-objc-header "$ROOT/Sources/BridgingHeader.h" \
   -target "$TARGET" \
   -sdk "$SDK" \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libSwiftUIMacros.dylib" \
@@ -107,7 +112,7 @@ xcrun --sdk "$PLATFORM_DIR" swiftc -O -swift-version 5 -parse-as-library \
   -framework SwiftUI -framework UIKit -framework Foundation -framework AVFoundation \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreML \
   -framework PhotosUI -framework Photos -framework UniformTypeIdentifiers -framework ActivityKit \
-  "$ROOT"/Sources/*.swift \
+  "$ROOT"/Sources/*.swift "$BUILD/ObjCGuard.o" \
   -o "$APP/VideoSRiOS"
 
 echo "==> 编译灵动岛实时活动扩展 (.appex)"

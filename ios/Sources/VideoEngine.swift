@@ -55,6 +55,7 @@ final class VideoEngine {
         output: URL,
         spec: SRModelSpec,
         maxDuration: Double,
+        forceCPU: Bool = false,
         targetShortEdge: Int,
         onMeta: @escaping (EngineMeta) -> Void,
         onStage: @escaping (String) -> Void,
@@ -101,7 +102,8 @@ final class VideoEngine {
         }
         let availGB = Double(os_proc_available_memory()) / 1_000_000_000.0
         onLog(String(format: "[内存] 模型加载前当前可用内存约 %.2f GB", availGB))
-        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h, targetW: sw, targetH: sh, tile: spec.tileSize, preferGPU: spec.preferGPU)
+        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h, targetW: sw, targetH: sh, tile: spec.tileSize, preferGPU: spec.preferGPU, forceCPU: forceCPU)
+        onLog(forceCPU ? "[推理模式] 已启用稳定 CPU 推理（规避 ANE/GPU 驱动异常）" : "[推理模式] 硬件加速模式")
         onLog("[模型加载] \(spec.title) 已就绪（权重 \(spec.weightMB)），每帧切分为 \(tiler.tileCount) 个 \(tiler.tileSizeForLog)×\(tiler.tileSizeForLog) 瓦片推理")
 
         let meta = EngineMeta(
@@ -175,8 +177,10 @@ final class VideoEngine {
 
         var (writer, vInput, adaptor, aInput) = setupWriter(hevc: preferHEVC)
         onLog("[编码] 尝试使用 \(preferHEVC ? "HEVC (H.265)" : "H.264") 编码，目标分辨率 \(sw)×\(sh) @ \(Int(fps))fps")
-        if !writer.startWriting() {
-            let firstErr = writer.error?.localizedDescription ?? "未知原因"
+        var startedOK = false
+        let wGuardErr = ZHYRSRunGuarded("视频编码器初始化") { startedOK = writer.startWriting() }
+        if !startedOK {
+            let firstErr = wGuardErr ?? (writer.error?.localizedDescription ?? "未知原因")
             writer.cancelWriting()
             if !preferHEVC {
                 preferHEVC = true
@@ -254,7 +258,12 @@ final class VideoEngine {
                     }
                 }
                 CVPixelBufferUnlockBaseAddress(opb, [])
-                adaptor.append(opb, withPresentationTime: pts)
+                var appendOK = false
+                let appErr = ZHYRSRunGuarded("视频编码帧写入") { appendOK = adaptor.append(opb, withPresentationTime: pts) }
+                if let appErr { throw VideoSRError.writerFailed("写入编码器被系统拒绝：\(appErr)") }
+                if !appendOK && writer.status != .writing {
+                    throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器写入状态异常")
+                }
 
                 let elapsed = Date().timeIntervalSince(tStart)
                 let avgFps = elapsed > 0 ? Double(idx) / elapsed : 0

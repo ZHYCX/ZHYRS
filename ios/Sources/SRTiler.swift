@@ -155,31 +155,35 @@ final class SRTiler {
     private var wsum: [Float]
     private var outBGRA: [UInt8]
 
-    init(modelURL: URL, scale: Int, width: Int, height: Int, targetW: Int, targetH: Int, tile: Int = 256, stride: Int? = nil, preferGPU: Bool = false) throws {
+    init(modelURL: URL, scale: Int, width: Int, height: Int, targetW: Int, targetH: Int, tile: Int = 256, stride: Int? = nil, preferGPU: Bool = false, forceCPU: Bool = false) throws {
         // 大模型/自定义模型优先 GPU（避免部分网络在 ANE 编译失败或 FP16 CPU 溢出）；
         // 若指定后端加载失败，按顺序自动回退 GPU -> CPU
         let order: [MLComputeUnits]
-        #if targetEnvironment(simulator)
-        // 模拟器 Metal GPU 服务不稳定，强制 CPU 推理（DRCT/ESRGAN 在 CPU 下数值均稳定）
-        order = [.cpuOnly]
-        #else
-        if preferGPU {
-            order = [.cpuAndGPU, .all, .cpuOnly]
+        if forceCPU {
+            order = [.cpuOnly]
         } else {
-            order = [.all, .cpuAndGPU, .cpuOnly]
+            #if targetEnvironment(simulator)
+            order = [.cpuOnly]
+            #else
+            if preferGPU {
+                order = [.cpuAndGPU, .all, .cpuOnly]
+            } else {
+                order = [.all, .cpuAndGPU, .cpuOnly]
+            }
+            #endif
         }
-        #endif
         var loadedModel: MLModel? = nil
         var lastErr: Error? = nil
         for unit in order {
             let cfg = MLModelConfiguration()
             cfg.computeUnits = unit
-            do {
-                loadedModel = try MLModel(contentsOf: modelURL, configuration: cfg)
-                break
-            } catch {
-                lastErr = error
+            var candidate: MLModel? = nil
+            let objcErr = ZHYRSRunGuarded("CoreML 模型加载") {
+                candidate = try? MLModel(contentsOf: modelURL, configuration: cfg)
             }
+            if let e = objcErr { lastErr = VideoSRError.modelIncompatible(e); continue }
+            if let candidate { loadedModel = candidate; break }
+            lastErr = VideoSRError.modelIncompatible("后端加载失败")
         }
         guard let m = loadedModel else {
             throw lastErr ?? VideoSRError.modelIncompatible("模型加载失败")
@@ -353,7 +357,11 @@ final class SRTiler {
                                 memcpy(dst32, inF32, 3 * T * T * MemoryLayout<Float>.size)
                             }
 
-                            guard let out = try? model.prediction(from: provider),
+                            var predResult: MLFeatureProvider? = nil
+                            let predGuardErr = ZHYRSRunGuarded("CoreML 模型推理") {
+                                predResult = try? model.prediction(from: provider)
+                            }
+                            guard predGuardErr == nil, let out = predResult,
                                   let outArr = out.featureValue(for: outputName)?.multiArrayValue else { continue }
                             let oShape = outArr.shape.map { $0.intValue }
                             let oStrides = outArr.strides.map { $0.intValue }

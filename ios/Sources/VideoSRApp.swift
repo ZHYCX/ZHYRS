@@ -164,6 +164,8 @@ final class VideoSRViewModel: ObservableObject {
     let durationValues: [Double] = [3, 5, 10, 0]
 
     @Published var scaleChoice: String = "auto"
+    @Published var forceCPUStable: Bool = UserDefaults.standard.bool(forKey: "vsr_force_cpu_stable")
+    @Published var showResumeBanner: Bool = false
 
     var effectiveTargetShortEdge: Int {
         switch scaleChoice {
@@ -205,6 +207,106 @@ final class VideoSRViewModel: ObservableObject {
         return selectedRes.id
     }
 
+    private var lastInputDir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let d = docs.appendingPathComponent("LastInput", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    func clearStaleFlagOnly() {
+        if FileManager.default.fileExists(atPath: runFlagURL.path) {
+            try? FileManager.default.removeItem(at: runFlagURL)
+            forceCPUStable = true
+        }
+    }
+
+    private var runFlagURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("vsr_task_running.flag")
+    }
+
+    func persistInput(_ url: URL, copyToLocal: Bool) {
+        if copyToLocal { UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_display_name") }
+        guard copyToLocal else {
+            if url.path.contains("/LastInput/") {
+                UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_input_name")
+            } else {
+                UserDefaults.standard.set(url.path, forKey: "vsr_last_input_abs")
+            }
+            return
+        }
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
+        let dir = lastInputDir
+        let dst = dir.appendingPathComponent("last_input.\(ext)")
+        let srcURL = url
+        Task.detached(priority: .utility) {
+            let srcAccessing = srcURL.startAccessingSecurityScopedResource()
+            defer { if srcAccessing { srcURL.stopAccessingSecurityScopedResource() } }
+            let srcPath = srcURL.path
+            let fm = FileManager.default
+            if srcPath != dst.path {
+                try? fm.removeItem(at: dst)
+                if let list = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    for old in list where old.lastPathComponent.hasPrefix("last_input") && old != dst {
+                        try? fm.removeItem(at: old)
+                    }
+                }
+                // APFS 本地文件克隆极快，跨沙盒文件也可安全复制
+                try? fm.copyItem(at: URL(fileURLWithPath: srcPath), to: dst)
+                // 清理临时 picked_ 文件释放空间
+                let tmpDir = FileManager.default.temporaryDirectory
+                if let tmps = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                    for f in tmps where f.lastPathComponent.hasPrefix("picked_") {
+                        try? fm.removeItem(at: f)
+                    }
+                }
+            }
+            await MainActor.run {
+                UserDefaults.standard.set(dst.lastPathComponent, forKey: "vsr_last_input_name")
+                UserDefaults.standard.removeObject(forKey: "vsr_last_input_abs")
+            }
+        }
+    }
+
+    func restoreLastSession() {
+        // 恢复上次使用的模型、倍率、分辨率
+        let lastMid = UserDefaults.standard.string(forKey: "vsr_last_model_id")
+        if let mid = lastMid, let m = allModels.first(where: { $0.id == mid }) {
+            selectedModel = m
+        }
+        if let sc = UserDefaults.standard.string(forKey: "vsr_last_scale_choice") {
+            scaleChoice = sc
+        }
+        if let rid = UserDefaults.standard.string(forKey: "vsr_last_res_id"), let r = ResPreset.all.first(where: { $0.id == rid }) {
+            selectedRes = r
+        }
+        // 恢复上次未完成的素材（优先沙盒永久副本，其次绝对路径）
+        if inputURL == nil {
+            if let fn = UserDefaults.standard.string(forKey: "vsr_last_input_name") {
+                let local = lastInputDir.appendingPathComponent(fn)
+                if FileManager.default.fileExists(atPath: local.path) {
+                    let origName = UserDefaults.standard.string(forKey: "vsr_last_display_name") ?? local.lastPathComponent
+                    UserDefaults.standard.set(origName, forKey: "vsr_pending_display_name")
+                    setInput(local, copyToLocal: false)
+                    appendLog("已自动恢复上次选择的素材：\(local.lastPathComponent)")
+                }
+            }
+            if inputURL == nil, let absP = UserDefaults.standard.string(forKey: "vsr_last_input_abs"),
+               FileManager.default.fileExists(atPath: absP) {
+                setInput(URL(fileURLWithPath: absP), copyToLocal: true)
+                appendLog("已自动恢复上次素材路径")
+            }
+        }
+        // 检查上次是否异常中断/闪退退出：自动启用稳定 CPU 并提示一键继续
+        if FileManager.default.fileExists(atPath: runFlagURL.path) {
+            try? FileManager.default.removeItem(at: runFlagURL)
+            forceCPUStable = true
+            UserDefaults.standard.set(true, forKey: "vsr_force_cpu_stable")
+            showResumeBanner = true
+            appendLog("上次超分未正常结束，已自动开启稳定 CPU 模式。素材已恢复，可直接点「开始超分」继续")
+        }
+    }
+
     func appendLog(_ msg: String) {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -212,11 +314,17 @@ final class VideoSRViewModel: ObservableObject {
         if logs.count > 300 { logs.removeFirst(logs.count - 300) }
     }
 
-    func setInput(_ url: URL) {
+    func setInput(_ url: URL, copyToLocal: Bool = true) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         inputURL = url
-        inputTitle = url.lastPathComponent
+        persistInput(url, copyToLocal: copyToLocal)
+        if let disp = UserDefaults.standard.string(forKey: "vsr_pending_display_name") {
+            inputTitle = disp
+            UserDefaults.standard.removeObject(forKey: "vsr_pending_display_name")
+        } else {
+            inputTitle = url.lastPathComponent
+        }
         inputDetail = "正在读取视频信息…"
         outputURL = nil
         errorMessage = nil
@@ -262,6 +370,11 @@ final class VideoSRViewModel: ObservableObject {
         let targetSE: Int = effectiveTargetShortEdge
 
         isRunning = true
+        showResumeBanner = false
+        UserDefaults.standard.set(selectedModel.id, forKey: "vsr_last_model_id")
+        UserDefaults.standard.set(scaleChoice, forKey: "vsr_last_scale_choice")
+        UserDefaults.standard.set(selectedRes.id, forKey: "vsr_last_res_id")
+        try? "running".write(to: runFlagURL, atomically: true, encoding: .utf8)
         percent = 0
         outputURL = nil
         errorMessage = nil
@@ -283,6 +396,7 @@ final class VideoSRViewModel: ObservableObject {
         LiveActivityManager.shared.onLog = { [weak self] s in self?.appendLog(s) }
         LiveActivityManager.shared.start(modelTitle: spec.title, resolutionLabel: targetSE == 0 ? "原生\(spec.scale)x" : "\(targetSE)P")
 
+        let forceCPU = forceCPUStable
         let engine = VideoEngine()
         self.engine = engine
 
@@ -293,6 +407,7 @@ final class VideoSRViewModel: ObservableObject {
                     output: outURL,
                     spec: spec,
                     maxDuration: maxDur,
+                    forceCPU: forceCPU,
                     targetShortEdge: targetSE,
                     onMeta: { meta in
                         DispatchQueue.main.async {
@@ -326,12 +441,14 @@ final class VideoSRViewModel: ObservableObject {
                     self.percent = 100
                     self.stage = "完成"
                     self.outputURL = outURL
+                    try? FileManager.default.removeItem(at: self.runFlagURL)
                     self.appendLog("全部完成，成品已生成")
                     LiveActivityManager.shared.finish(percent: 100, frame: 0, total: 0, statusText: "超分完成")
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.isRunning = false
+                    try? FileManager.default.removeItem(at: self.runFlagURL)
                     self.stage = "已停止"
                     if let e = error as? VideoSRError, case .cancelled = e {
                         self.appendLog("任务已停止")
@@ -610,6 +727,20 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 13) {
                     headerSection
                     sourceSection
+                    if vm.showResumeBanner {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.clockwise.circle.fill").font(.subheadline)
+                            Text("上次超分未完成，素材已恢复并开启稳定CPU，点击下方「开始超分」继续")
+                                .font(.caption)
+                            Spacer(minLength: 4)
+                            Button { withAnimation { vm.showResumeBanner = false } } label: {
+                                Image(systemName: "xmark").font(.caption2)
+                            }.buttonStyle(.plain)
+                        }
+                        .padding(12)
+                        .vsrGlassCard(cornerRadius: 20)
+                        .transition(.opacity)
+                    }
                     resolutionSection
                     modelSection.id("modelSection")
                     durationSection
@@ -702,6 +833,13 @@ struct ContentView: View {
         }
         .onAppear {
             vm.loadCustomModels()
+            let launchArgs = ProcessInfo.processInfo.arguments
+            if !launchArgs.contains("-autotest") {
+                vm.restoreLastSession()
+            } else {
+                // 测试模式也清理遗留 flag
+                vm.clearStaleFlagOnly()
+            }
             vm.appendLog("ZHYRS 已启动 · Liquid Glass · 支持最大 2GB 外部模型导入")
             let args = ProcessInfo.processInfo.arguments
             if let ii = args.firstIndex(of: "-importModel"), ii + 1 < args.count {
@@ -915,9 +1053,22 @@ struct ContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .center, spacing: 8) {
                     Text("放大倍率").font(.subheadline.weight(.semibold))
-                    Spacer()
+                    Button {
+                        withAnimation(VSRAnim.snappy) {
+                            vm.forceCPUStable.toggle()
+                            UserDefaults.standard.set(vm.forceCPUStable, forKey: "vsr_force_cpu_stable")
+                        }
+                    } label: {
+                        Text(vm.forceCPUStable ? "稳定CPU·开" : "稳定CPU")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(vm.forceCPUStable ? Color.white : .primary)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Capsule().fill(vm.forceCPUStable ? Color.gray.opacity(0.8) : Color.primary.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 4)
                     Text(vm.estOutputText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                 }
                 HStack(spacing: 5) {

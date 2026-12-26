@@ -500,13 +500,29 @@ public class MainActivity extends Activity {
         root.addView(logContainer);
 
         setContentView(pageScroll);
-        selectRes(1);
+        android.content.SharedPreferences prefs = getSharedPreferences("vsr_prefs", MODE_PRIVATE);
+        int srIdx = Math.max(0, Math.min(RES_PRESETS.length - 1, prefs.getInt("last_res_idx", 1)));
+        int sdIdx = Math.max(0, Math.min(DUR_LABELS.length - 1, prefs.getInt("last_dur_idx", 0)));
+        selectRes(srIdx);
         selectModel(0);
-        selectDuration(0);
+        selectDuration(sdIdx);
+        String savedModel = prefs.getString("last_model_base", MODELS[0][0]);
+        if (savedModel != null) {
+            for (int k = 0; k < modelItems.size(); k++) {
+                if (modelItems.get(k)[0].equals(savedModel)) { selectModel(k); break; }
+            }
+        }
         switchPreviewMode(0);
         refreshButtons();
         log("ZHYRS 已启动（" + (isNight ? "深色" : "浅色") + "模式，跟随系统）");
 
+        String savedUriStr = prefs.getString("last_video_uri", null);
+        if (savedUriStr != null && pickedVideoUri == null && !intentHasTest(getIntent())) {
+            try {
+                android.net.Uri savedUri = android.net.Uri.parse(savedUriStr);
+                onVideoPicked(savedUri);
+            } catch (Exception ignored) {}
+        }
         handleIntentExtras(getIntent());
     }
 
@@ -536,6 +552,7 @@ public class MainActivity extends Activity {
     private void selectRes(int idx) {
         resIndex = idx;
         targetShortEdge = Integer.parseInt(RES_PRESETS[idx][1]);
+        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("last_res_idx", idx).apply();
         for (int i = 0; i < resChips.size(); i++) {
             boolean sel = i == idx;
             TextView c = (TextView) resChips.get(i);
@@ -568,6 +585,7 @@ public class MainActivity extends Activity {
         if (idx < 0 || idx >= modelItems.size()) idx = 0;
         modelIndex = idx;
         selectedModelBase = modelItems.get(idx)[0];
+        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putString("last_model_base", selectedModelBase).apply();
         modelScale = Integer.parseInt(modelItems.get(idx)[1]);
         for (int i = 0; i < modelRows.size(); i++) {
             boolean sel = i == idx;
@@ -583,6 +601,7 @@ public class MainActivity extends Activity {
     private void selectDuration(int idx) {
         durIndex = idx;
         selectedDuration = DUR_VALUES[idx];
+        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putInt("last_dur_idx", idx).apply();
         for (int i = 0; i < durChips.size(); i++) {
             boolean sel = i == idx;
             durChips.get(i).setBackground(bg(sel ? PRIMARY_BG : CHIP_BG, 20, sel ? PRIMARY_BG : BORDER));
@@ -626,6 +645,10 @@ public class MainActivity extends Activity {
         btnStart.setAlpha(running ? 0.5f : 1f);
         btnStop.setEnabled(running);
         btnStop.setAlpha(running ? 1f : 0.5f);
+    }
+
+    private boolean intentHasTest(Intent intent) {
+        return intent != null && (intent.getStringExtra("testVideoPath") != null || intent.getStringExtra("importModelZipPath") != null);
     }
 
     private void handleIntentExtras(Intent intent) {
@@ -811,6 +834,7 @@ public class MainActivity extends Activity {
         pickedVideoUri = uri;
         pickedVideoName = queryName(uri);
         try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+        getSharedPreferences("vsr_prefs", MODE_PRIVATE).edit().putString("last_video_uri", uri.toString()).apply();
         tvPickMain.setText(pickedVideoName);
         tvPickSub.setText("正在读取视频信息…");
         btnChangePick.setVisibility(View.VISIBLE);

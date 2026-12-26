@@ -127,20 +127,7 @@ final class VideoSRViewModel: ObservableObject {
 
     func importModelPanel() {
         guard !isImportingModel else { return }
-        let panel = NSOpenPanel()
-        panel.title = "选择外部 CoreML 模型（最大 2GB）"
-        panel.message = "支持 .mlmodelc、.mlpackage、.mlmodel 或包含它们的 .zip 压缩包"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        let types: [UTType] = [UTType(filenameExtension: "mlmodelc") ?? .bundle,
-                               UTType(filenameExtension: "mlpackage") ?? .package,
-                               UTType(filenameExtension: "mlmodel") ?? .data,
-                               .zip]
-        panel.allowedContentTypes = types
-        if panel.runModal() == .OK, let url = panel.url {
-            importCustomModel(from: url)
-        }
+        showModelImporter = true
     }
 
     func importCustomModel(from src: URL) {
@@ -363,21 +350,27 @@ final class VideoSRViewModel: ObservableObject {
         }
     }
 
+    @Published var showVideoImporter = false
+    @Published var showModelImporter = false
+
     func selectVideoPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "选择要超分的视频"
-        let optionalTypes: [UTType?] = [
-            UTType("public.matroska"),
-            UTType(filenameExtension: "mkv"),
-            UTType(filenameExtension: "avi"),
-            UTType(filenameExtension: "webm"),
-            UTType(filenameExtension: "flv"),
-        ]
-        panel.allowedContentTypes = [UTType.movie, UTType.video] + optionalTypes.compactMap { $0 }
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            setInput(url)
+        // 使用 SwiftUI .fileImporter（系统托管非阻塞面板），避免 NSOpenPanel.runModal 在 SwiftUI 中的模态冲突崩溃
+        showVideoImporter = true
+    }
+
+    func restoreLastSession() {
+        let ud = UserDefaults.standard
+        if let mid = ud.string(forKey: "mac_last_model_id"), let m = allModels.first(where: { $0.id == mid }) {
+            selectedModel = m
+        }
+        if let rid = ud.string(forKey: "mac_last_res_id"), let r = ResolutionOption.all.first(where: { $0.id == rid }) {
+            selectedRes = r
+        }
+        let sec = ud.double(forKey: "mac_last_dur_sec")
+        if let d = DurationOption.all.first(where: { $0.seconds == sec }) { selectedDuration = d }
+        if inputURL == nil, let p = ud.string(forKey: "mac_last_input_path"),
+           FileManager.default.fileExists(atPath: p) {
+            setInput(URL(fileURLWithPath: p))
         }
     }
 
@@ -389,6 +382,7 @@ final class VideoSRViewModel: ObservableObject {
             return
         }
         inputURL = url
+        UserDefaults.standard.set(url.path, forKey: "mac_last_input_path")
         statusBanner = ""
         desktopOutputURL = nil
         if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -517,6 +511,9 @@ final class VideoSRViewModel: ObservableObject {
         rawOutputURL = rawOut
 
         stage = "正在加载模型…"
+        UserDefaults.standard.set(selectedModel.id, forKey: "mac_last_model_id")
+        UserDefaults.standard.set(selectedRes.id, forKey: "mac_last_res_id")
+        UserDefaults.standard.set(selectedDuration.seconds, forKey: "mac_last_dur_sec")
         isRunning = true
         appendLog("========== 开始任务 ==========")
         appendLog("模型：\(selectedModel.title)，输出分辨率：\(selectedRes.title)，处理范围：\(selectedDuration.title)")
@@ -1133,12 +1130,28 @@ struct ContentView: View {
         .onAppear {
             AppDelegate.sharedVM = vm
             vm.loadCustomModels()
+            let launchArgs = ProcessInfo.processInfo.arguments
+            if !launchArgs.contains("-autotest") { vm.restoreLastSession() }
             vm.appendLog("ZHYRS 已启动 · 本地 CoreML 神经网络引擎 · 自动跟随系统深浅色模式")
             handleArgs()
         }
         .navigationTitle("ZHYRS")
         .onOpenURL { url in vm.setInput(url) }
+        .fileImporter(isPresented: $vm.showVideoImporter, allowedContentTypes: Self.videoImportTypes, allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let u = urls.first { vm.setInput(u) }
+        }
+        .fileImporter(isPresented: $vm.showModelImporter, allowedContentTypes: Self.modelImportTypes, allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let u = urls.first { vm.importCustomModel(from: u) }
+        }
     }
+
+    static let videoImportTypes: [UTType] = [UTType.movie, UTType.video,
+        UTType(filenameExtension: "mkv") ?? .data, UTType(filenameExtension: "avi") ?? .data,
+        UTType(filenameExtension: "webm") ?? .data].compactMap { $0 }
+    static let modelImportTypes: [UTType] = [
+        UTType(filenameExtension: "mlmodelc") ?? .bundle,
+        UTType(filenameExtension: "mlpackage") ?? .package,
+        UTType(filenameExtension: "mlmodel") ?? .data, .zip]
 
     private var resChipsRow: some View {
         HStack(spacing: 10) {

@@ -49,7 +49,8 @@ Java_com_videosr_app_SRNative_initModel(JNIEnv* env, jclass, jstring jparam, jst
         r1 = net->load_param(cp);
         r2 = net->load_model(cb);
     } catch (...) {
-        r1 = -9; r2 = -9;
+        delete net;
+        return nullptr;
     }
     LOGI("load_param=%d load_model=%d gpu=%d", r1, r2, (int)gpu);
     env->ReleaseStringUTFChars(jparam, cp);
@@ -92,8 +93,7 @@ static void positionsFor(int len, int T, int stride, std::vector<int>& out) {
 }
 
 // 瓦片超分 + 无缝拼贴：单次模型推理只在 256x256 小瓦片上跑，显存占用恒定
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH) {
+static jbyteArray processFrameInternal(JNIEnv* env, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_net) return nullptr;
 
@@ -159,7 +159,9 @@ Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb,
                     LOGE("extractor input failed");
                     return nullptr;
                 }
-                if (ex.extract(g_out_name.c_str(), out) != 0) {
+                int er = -1;
+                try { er = ex.extract(g_out_name.c_str(), out); } catch (...) { er = -99; }
+                if (er != 0) {
                     LOGE("extractor extract failed");
                     return nullptr;
                 }
@@ -272,6 +274,20 @@ Java_com_videosr_app_SRNative_probeModel(JNIEnv* env, jclass, jstring jparam, js
     } catch (...) {
         delete net;
         return env->NewStringUTF("ERR:模型试跑时发生内存或算子异常");
+    }
+}
+
+// 对外 JNI 包装：任何 C++ 异常（bad_alloc、ncnn 内部异常等）都不让进程崩溃，返回 null 交由 Java 处理
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_videosr_app_SRNative_processFrame(JNIEnv* env, jclass, jbyteArray jrgb, jint w, jint h, jint targetW, jint targetH) {
+    try {
+        return processFrameInternal(env, jrgb, w, h, targetW, targetH);
+    } catch (const std::bad_alloc&) {
+        LOGE("processFrame caught std::bad_alloc");
+        return nullptr;
+    } catch (...) {
+        LOGE("processFrame caught unknown native exception");
+        return nullptr;
     }
 }
 
