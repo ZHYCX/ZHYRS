@@ -1,0 +1,40 @@
+# 构建产物与本地依赖
+build/
+dist/
+*.app/
+*.ipa
+*.apk
+*.idsig
+*.class
+*.dex
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.python-version
+
+# 模型权重与转换中间产物（用 tools/convert_models.py 生成，或用 Git LFS / Releases 分发）
+*.pth
+*.pt
+*.bin
+*.param
+*.mlpackage/
+*.mlmodelc/
+*.onnx
+*.pnnx
+models_hd/
+models_coreml/
+ncnn_pkg/
+ncnn_dl/
+frameworks/
+*.zip
+videosr.keystore
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+xcuserdata/
+*.xcworkspace/xcuserdata/
