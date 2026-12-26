@@ -12,8 +12,22 @@ done
 
 BUILD="$ROOT/build"
 APP="$BUILD/VideoSR.app"
-MODELS_SRC="$ROOT/../../../VideoSR/models_hd"
-PLUGDIR="/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
+# 兼容 Mobile/ios/VideoSRiOS 与 GitHub 仓库 ios/ 两种目录层级，也可由外部环境变量覆盖
+if [[ -z "${MODELS_SRC:-}" ]]; then
+  for cand in "$ROOT/../../VideoSR/models_hd" "$ROOT/../../../VideoSR/models_hd" "$ROOT/../models_hd"; do
+    if [[ -d "$cand/realesr-general-x4v3_256.mlpackage" ]]; then
+      MODELS_SRC="$cand"
+      break
+    fi
+  done
+fi
+if [[ -z "${MODELS_SRC:-}" ]]; then
+  echo "未找到 models_hd 目录，请设置 MODELS_SRC=/path/to/models_hd"; exit 1
+fi
+PLUGDIR="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
+if [[ ! -f "$PLUGDIR/libSwiftUIMacros.dylib" ]]; then
+  PLUGDIR="/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
+fi
 ICONS="$ROOT/Resources"
 
 if [[ "$MODE" == "device" ]]; then
@@ -58,8 +72,8 @@ cat > "$APP/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRS</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -70,6 +84,11 @@ cat > "$APP/Info.plist" <<PLIST
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>
     <key>NSSupportsLiveActivities</key><true/>
     <key>NSSupportsLiveActivitiesFrequentUpdates</key><true/>
+    <key>CFBundleURLTypes</key>
+    <array><dict><key>CFBundleURLName</key><string>com.videosr.ios.task</string><key>CFBundleURLSchemes</key><array><string>zhyrs</string></array></dict></array>
+    <key>UIBackgroundModes</key><array><string>processing</string></array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>com.videosr.ios.continued.*</string></array>
     <key>NSPhotoLibraryUsageDescription</key><string>需要访问相册以选择要超分的视频</string>
     <key>NSPhotoLibraryAddUsageDescription</key><string>需要保存超分完成的视频到相册</string>
     <key>UIApplicationSceneManifest</key>
@@ -111,7 +130,7 @@ xcrun --sdk "$PLATFORM_DIR" swiftc -O -swift-version 5 -parse-as-library \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libObservationMacros.dylib" \
   -framework SwiftUI -framework UIKit -framework Foundation -framework AVFoundation \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreML \
-  -framework PhotosUI -framework Photos -framework UniformTypeIdentifiers -framework ActivityKit \
+  -framework PhotosUI -framework Photos -framework UniformTypeIdentifiers -framework ActivityKit -framework BackgroundTasks \
   "$ROOT"/Sources/*.swift "$BUILD/ObjCGuard.o" \
   -o "$APP/VideoSRiOS"
 
@@ -140,8 +159,8 @@ cat > "$EXT_DIR/Info.plist" <<EXPLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRSActivityExtension</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM_NAME</string></array>
     <key>DTPlatformName</key><string>$PLATFORM_DIR</string>

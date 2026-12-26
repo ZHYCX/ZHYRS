@@ -111,7 +111,8 @@ public class MainActivity extends Activity {
     private String imgModelId = BUILTIN_MODELS[0][0];
     private int imgModelScale = 4;
     private String imgScaleKey = "4"; // "2" "4" "native"
-    private boolean imgRunning = false, imgSaved = false;
+    private boolean imgRunning = false, imgSaved = false, imgLoading = false;
+    private int imgLoadSeq = 0;
     private TextView imgStageTv, imgResultTv, imgModelTv, imgPlayBtn, imgShareBtn;
     private Button imgStartBtn;
     private LinearLayout imgScaleRow, imgDoneRow;
@@ -264,6 +265,7 @@ public class MainActivity extends Activity {
         t.setBackground(chipBg(sel));
         t.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 1f));
         t.setOnClickListener(l);
+        attachPressAnim(t);
         return t;
     }
 
@@ -271,6 +273,29 @@ public class MainActivity extends Activity {
         t.setBackground(chipBg(sel));
         t.setTextColor(sel ? PRIMARY_TEXT : TEXT);
         t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        t.animate().cancel();
+        if (sel) {
+            t.setScaleX(0.94f); t.setScaleY(0.94f);
+            t.animate().scaleX(1f).scaleY(1f).setDuration(220)
+                    .setInterpolator(new android.view.animation.OvershootInterpolator(0.55f)).start();
+        } else {
+            t.setScaleX(1f); t.setScaleY(1f);
+        }
+    }
+
+    private void attachPressAnim(View v) {
+        v.setOnTouchListener((view, event) -> {
+            int action = event.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                view.animate().cancel();
+                view.animate().scaleX(0.965f).scaleY(0.965f).setDuration(110).start();
+            } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                view.animate().cancel();
+                view.animate().scaleX(1f).scaleY(1f).setDuration(240)
+                        .setInterpolator(new android.view.animation.OvershootInterpolator(0.5f)).start();
+            }
+            return false; // 不拦截点击事件
+        });
     }
 
     private void styleMainBtn(Button b, boolean enabled, boolean runningState) {
@@ -294,6 +319,7 @@ public class MainActivity extends Activity {
         lp.setMargins(dp(14), dp(1), dp(14), dp(10));
         b.setLayoutParams(lp);
         styleMainBtn(b, true, false);
+        attachPressAnim(b);
         return b;
     }
 
@@ -322,10 +348,18 @@ public class MainActivity extends Activity {
     }
 
     private void switchTab(int idx) {
+        int prev = currentTab;
         currentTab = Math.max(0, Math.min(3, idx));
         for (int i = 0; i < 4; i++) {
-            pages[i].setVisibility(i == currentTab ? View.VISIBLE : View.GONE);
-            styleChip(tabViews[i], i == currentTab);
+            boolean show = i == currentTab;
+            pages[i].setVisibility(show ? View.VISIBLE : View.GONE);
+            styleChip(tabViews[i], show);
+            if (show && i != prev) {
+                pages[i].setAlpha(0f);
+                pages[i].setTranslationY(dp(10));
+                pages[i].animate().alpha(1f).translationY(0f).setDuration(220)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            }
         }
         if (currentTab == 3) refreshSettingsMaterialPreview();
     }
@@ -660,6 +694,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(34));
         b.setLayoutParams(lp);
         b.setOnClickListener(l);
+        attachPressAnim(b);
         return b;
     }
 
@@ -695,9 +730,10 @@ public class MainActivity extends Activity {
 
     private void loadSrInfoAndThumb(Runnable after) {
         final Uri u = srVideoUri;
-        srNameTv.setText(queryName(u));
+        srNameTv.setText("正在读取素材…");
         srDetailTv.setText("正在读取素材信息…");
         new Thread(() -> {
+            String resolvedName = queryFileName(u);
             String info = "视频素材"; int w = srSrcW, h = srSrcH;
             Bitmap thumb = null;
             try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
@@ -717,6 +753,10 @@ public class MainActivity extends Activity {
             final String fi = info; final int fw = w, fh = h; final Bitmap ft = thumb;
             runOnUiThread(() -> {
                 if (srVideoUri != u) return;
+                if (!resolvedName.isEmpty()) {
+                    srDisplayBase = resolvedName.contains(".") ? resolvedName.substring(0, resolvedName.lastIndexOf('.')) : resolvedName;
+                    srNameTv.setText(resolvedName);
+                }
                 srSrcW = fw; srSrcH = fh;
                 srDetailTv.setText(fi);
                 if (ft != null) { srThumbIv.setImageBitmap(ft); srThumbIv.setVisibility(View.VISIBLE); }
@@ -749,7 +789,7 @@ public class MainActivity extends Activity {
                     @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
                     @Override public void onProgress(double pct, int done, int total, double fps, double etaSec, long elapsedSec, String stage) {
                         runOnUiThread(() -> {
-                            srStageTv.setText(stage); srProgress.setProgress((int) (pct * 10));
+                            srStageTv.setText(stage); srProgress.setProgress((int) (pct * 10), true);
                             srPctTv.setText(Math.round(pct) + "%");
                             srStatsTv.setText(String.format(Locale.US, "已处理 %d/%d 帧 · %.1f 帧/秒 · 剩余 %.0f 秒", done, total, fps, etaSec));
                         });
@@ -962,7 +1002,7 @@ public class MainActivity extends Activity {
         try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
         intVideoUri = uri; intDirectFile = null;
         prefs.edit().putString("interp_uri", uri.toString()).apply();
-        intName = queryName(uri);
+        intNameTv.setText("正在读取素材…");
         readInterpMeta(uri);
     }
 
@@ -975,6 +1015,7 @@ public class MainActivity extends Activity {
 
     private void readInterpMeta(final Uri u) {
         new Thread(() -> {
+            final String resolved = queryFileName(u);
             int w = 0, h = 0; double fps = 30, dur = 0;
             Bitmap t = null;
             try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
@@ -993,6 +1034,7 @@ public class MainActivity extends Activity {
             final double ffps = fps;
             runOnUiThread(() -> {
                 if (intVideoUri != u) return;
+                if (!resolved.isEmpty()) intName = resolved;
                 intBaseName = intName.contains(".") ? intName.substring(0, intName.lastIndexOf('.')) : intName;
                 intInfoTv.setText(info); intNameTv.setText(intName);
                 intSourceFps = ffps; updateIntFpsLabel();
@@ -1037,7 +1079,7 @@ public class MainActivity extends Activity {
                     @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
                     @Override public void onProgress(double pct, int done, int total, double fps, double eta, long el, String stg) {
                         runOnUiThread(() -> {
-                            intStageTv.setText(stg); intProgress.setProgress((int) (pct * 10)); intPctTv.setText(Math.round(pct) + "%");
+                            intStageTv.setText(stg); intProgress.setProgress((int) (pct * 10), true); intPctTv.setText(Math.round(pct) + "%");
                             intStatsTv.setText(String.format(Locale.US, "已输出 %d/%d 帧 · %.1f 帧/秒", done, total, fps));
                         });
                     }
@@ -1171,24 +1213,87 @@ public class MainActivity extends Activity {
 
     private void pickImage(boolean fileMode) {
         Intent i;
-        if (fileMode) { i = new Intent(Intent.ACTION_GET_CONTENT); i.setType("image/*"); i.addCategory(Intent.CATEGORY_OPENABLE); }
-        else { i = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI); }
+        if (fileMode) {
+            i = new Intent(Intent.ACTION_GET_CONTENT); i.setType("image/*"); i.addCategory(Intent.CATEGORY_OPENABLE);
+        } else if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // Android 13+ 官方 Photo Picker，打开更快、云相册体验更好
+            i = new Intent(MediaStore.ACTION_PICK_IMAGES); i.setType("image/*");
+        } else {
+            i = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+        }
         try { startActivityForResult(i, fileMode ? REQ_IMG_FILE : REQ_IMG_ALBUM); } catch (Exception e) { toast("未找到图片选择器"); }
     }
 
-    private void adoptImageUri(Uri uri) {
+    /**
+     * 后台线程一次性把所选图片落到沙盒私有目录，再从本地文件解码一次；
+     * 彻底避免：1) 主线程解码大图卡死；2) 临时 Uri 权限失效后重进恢复失败；3) 推理时二次读取云相册。
+     */
+    private void adoptImageUri(final Uri uri) {
         try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
-        try {
-            Bitmap b = ImageUpscaleProcessor.loadImageOnly(this, uri);
-            imgUri = uri; imgOrigP = b; imgSrP = null; imgOutputMediaUri = null;
-            prefs.edit().putString("img_uri", uri.toString()).apply();
-            showImgPreview(b);
-            imgStageTv.setText("已就绪"); imgResultTv.setText(""); imgDoneRow.setVisibility(View.GONE);
-        } catch (Throwable e) {
-            new AlertDialog.Builder(MainActivity.this).setTitle("无法处理该文件")
-                    .setMessage(e.getMessage() != null ? e.getMessage() : "仅支持图片")
-                    .setPositiveButton("知道了", null).show();
-        }
+        final int seq = ++imgLoadSeq;
+        imgLoading = true;
+        imgStageTv.setText("正在读取图片…");
+        imgResultTv.setText("正在后台导入并解码，请稍候");
+        styleMainBtn(imgStartBtn, false, false);
+
+        new Thread(() -> {
+            File tmpFile = null;
+            try {
+                File dir = new File(getFilesDir(), "img_input");
+                if (!dir.exists()) dir.mkdirs();
+                String srcName = queryFileName(uri).toLowerCase();
+                String ext = srcName.contains(".") ? srcName.substring(srcName.lastIndexOf('.') + 1) : "jpg";
+                if (ext.length() > 5 || !ext.matches("[a-z0-9]+")) ext = "jpg";
+                File dstFile = new File(dir, "last_image." + ext);
+                tmpFile = new File(dir, ".import_" + System.currentTimeMillis() + ".tmp");
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new Exception("无法打开所选文件");
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmpFile)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                }
+                if (dstFile.exists() && !dstFile.delete()) throw new Exception("替换旧素材失败");
+                if (!tmpFile.renameTo(dstFile)) {
+                    try (InputStream in = new java.io.FileInputStream(tmpFile);
+                         java.io.FileOutputStream out = new java.io.FileOutputStream(dstFile)) {
+                        byte[] buf = new byte[64 * 1024]; int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                }
+                tmpFile.delete();
+                tmpFile = null;
+                Uri localUri = Uri.fromFile(dstFile);
+                Bitmap b = ImageUpscaleProcessor.loadImageOnly(this, localUri);
+                final Uri finalUri = localUri;
+                runOnUiThread(() -> {
+                    if (seq != imgLoadSeq || isFinishing() || isDestroyed()) return;
+                    imgLoading = false;
+                    imgUri = finalUri; imgOrigP = b; imgSrP = null; imgOutputMediaUri = null;
+                    prefs.edit().putString("img_uri", finalUri.toString()).apply();
+                    showImgPreview(b);
+                    imgPreviewIv.setAlpha(0.35f);
+                    imgPreviewIv.animate().alpha(1f).setDuration(240).start();
+                    imgStageTv.setText("已就绪");
+                    imgResultTv.setText("");
+                    styleMainBtn(imgStartBtn, true, false);
+                    imgDoneRow.setVisibility(View.GONE);
+                });
+            } catch (Throwable e) {
+                if (tmpFile != null) tmpFile.delete();
+                final String msg = e.getMessage() != null ? e.getMessage() : "仅支持图片";
+                runOnUiThread(() -> {
+                    if (seq != imgLoadSeq || isFinishing() || isDestroyed()) return;
+                    imgLoading = false;
+                    imgStageTv.setText(imgUri != null ? "已就绪" : "待开始");
+                    imgResultTv.setText("");
+                    styleMainBtn(imgStartBtn, imgUri != null && imgOrigP != null, false);
+                    new AlertDialog.Builder(MainActivity.this).setTitle("无法处理该文件")
+                            .setMessage(msg).setPositiveButton("知道了", null).show();
+                });
+            }
+        }, "zhyrs-image-import").start();
     }
 
     private void showImgPreview(Bitmap b) {
@@ -1205,7 +1310,7 @@ public class MainActivity extends Activity {
         imgDoneRow.setVisibility(View.GONE);
         imgStageTv.setText("AI 模型推理放大中…");
         double mult = imgScaleKey.equals("native") ? imgModelScale : Double.parseDouble(imgScaleKey);
-        ImageUpscaleProcessor.run(this, imgUri, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, new ImageUpscaleProcessor.DoneCallback() {
+        ImageUpscaleProcessor.DoneCallback cb = new ImageUpscaleProcessor.DoneCallback() {
             @Override public void onDone(Uri mediaUri, String filePath, Bitmap origP, Bitmap srP, int outW, int outH, double mb) {
                 runOnUiThread(() -> {
                     imgRunning = false; imgSaved = true;
@@ -1225,7 +1330,9 @@ public class MainActivity extends Activity {
                     new AlertDialog.Builder(MainActivity.this).setTitle("放大失败").setMessage(msg).setPositiveButton("知道了", null).show();
                 });
             }
-        });
+        };
+        if (imgOrigP != null) ImageUpscaleProcessor.runWithBitmap(this, imgOrigP, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, cb);
+        else ImageUpscaleProcessor.run(this, imgUri, imgModelId, imgModelScale, mult, VideoProcessor.forceCpu, cb);
     }
 
     // ==================== 第 3 页：设置 ====================
@@ -1377,7 +1484,7 @@ public class MainActivity extends Activity {
         if (iUri != null) {
             try {
                 Uri u = Uri.parse(iUri);
-                intVideoUri = u; intName = queryName(u);
+                intVideoUri = u; intName = "视频素材";
                 readInterpMeta(u);
             } catch (Exception ignored) {}
         }
@@ -1430,13 +1537,21 @@ public class MainActivity extends Activity {
     }
 
     private String queryName(Uri uri) {
+        String s = queryFileName(uri);
+        if (s.isEmpty()) return "video";
+        srDisplayBase = s.replaceAll("\\.[^.]+$", "");
+        return s;
+    }
+
+    /** 纯查询文件名（不修改 srDisplayBase），供后台线程或图片选择器安全调用 */
+    private String queryFileName(Uri uri) {
         try (android.database.Cursor c = getContentResolver().query(uri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 String s = c.getString(0);
-                if (s != null) { srDisplayBase = s.replaceAll("\\.[^.]+$", ""); return s; }
+                if (s != null) return s;
             }
         } catch (Exception ignored) {}
-        return "video";
+        return uri.getLastPathSegment() != null ? uri.getLastPathSegment() : "";
     }
 
     private void toast(String m) {

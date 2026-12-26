@@ -53,9 +53,20 @@ public class ImageUpscaleProcessor {
 
     public static void run(final Context ctx, final Uri imageUri, final String modelBase, final int modelScale,
                            final double outMult, final boolean forceCpu, final DoneCallback cb) {
+        runInternal(ctx, imageUri, null, modelBase, modelScale, outMult, forceCpu, cb);
+    }
+
+    /** 复用已解码在内存中的图片，避免二次解码与主线程/重复 IO；不回收调用方持有的 bitmap */
+    public static void runWithBitmap(final Context ctx, final Bitmap externalSrc, final String modelBase, final int modelScale,
+                                     final double outMult, final boolean forceCpu, final DoneCallback cb) {
+        runInternal(ctx, null, externalSrc, modelBase, modelScale, outMult, forceCpu, cb);
+    }
+
+    private static void runInternal(final Context ctx, final Uri imageUri, final Bitmap externalSrc, final String modelBase, final int modelScale,
+                                    final double outMult, final boolean forceCpu, final DoneCallback cb) {
         new Thread(() -> {
             try {
-                Bitmap src = loadImageOnly(ctx, imageUri);
+                Bitmap src = externalSrc != null ? externalSrc : loadImageOnly(ctx, imageUri);
                 int w = src.getWidth() & ~1, h = src.getHeight() & ~1;
                 if (w < 4 || h < 4) throw new Exception("图片尺寸过小");
 
@@ -118,9 +129,11 @@ public class ImageUpscaleProcessor {
 
                 long sizeBytes = (long) (itemBytes(ctx, item));
                 double sizeMB = sizeBytes / 1048576.0;
-                Bitmap origP = scaleTo(src, 800);
-                Bitmap srP = scaleTo(srBmp, 800);
-                src.recycle();
+                // 始终生成独立副本，避免 src 尺寸 <= 800 时返回原引用后被 recycle 掉
+                Bitmap origP = independentCopy(src, 800);
+                Bitmap srP = independentCopy(srBmp, 800);
+                if (externalSrc == null) src.recycle();
+                srBmp.recycle();
                 Log.i("VideoSRApp", "图片放大完成 " + outW + "x" + outH + " 耗时 " + (System.currentTimeMillis() - t0) + "ms 后端 " + backend);
                 cb.onDone(item, "相册 Pictures/ZHYRS", origP, srP, outW, outH, sizeMB);
             } catch (Throwable e) {
@@ -144,8 +157,8 @@ public class ImageUpscaleProcessor {
         return 0;
     }
 
-    private static Bitmap scaleTo(Bitmap b, int maxW) {
-        if (b.getWidth() <= maxW) return b;
+    private static Bitmap independentCopy(Bitmap b, int maxW) {
+        if (b.getWidth() <= maxW) return b.copy(Bitmap.Config.ARGB_8888, false);
         int w = maxW, h = Math.max(2, Math.round(b.getHeight() * (w / (float) b.getWidth())));
         return Bitmap.createScaledBitmap(b, w, h, true);
     }

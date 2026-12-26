@@ -14,10 +14,10 @@ struct PickedMovie: Transferable {
         FileRepresentation(contentType: .movie) { movie in
             SentTransferredFile(movie.url)
         } importing: { received in
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dst = URL.temporaryDirectory.appendingPathComponent("picked_\(UUID().uuidString).\(ext)")
-            try? FileManager.default.removeItem(at: dst)
-            try FileManager.default.copyItem(at: received.file, to: dst)
+            // 直接移动到 LastInput（同卷 rename 零拷贝），不再先拷到 tmp 再拷一次
+            let dst = try MediaStorage.storeTransferredFile(
+                received.file, folderName: "LastInput", prefix: "picked", defaultExt: "mov"
+            )
             return PickedMovie(url: dst)
         }
     }
@@ -76,12 +76,30 @@ final class VideoSRViewModel: ObservableObject {
 
     var allModels: [SRModelSpec] { SRModelSpec.all + customModels }
 
-    func loadCustomModels() {
+    private var isScanningCustomModels = false
+
+    /// 启动只读取已登记记录（不探测/编译未登记模型，避免拖慢首屏）；管理弹窗打开时再后台扫描未登记文件
+    func loadCustomModels(scanUnlisted: Bool = false) {
+        if scanUnlisted && isScanningCustomModels { return }
+        if scanUnlisted { isScanningCustomModels = true }
         Task.detached(priority: .utility) {
-            let _ = ModelStore.shared.discoverUnlistedFiles()
+            if scanUnlisted { _ = ModelStore.shared.discoverUnlistedFiles() }
             let specs = ModelStore.shared.specs()
-            await MainActor.run { self.customModels = specs }
+            await MainActor.run {
+                self.customModels = specs
+                if scanUnlisted { self.isScanningCustomModels = false }
+            }
         }
+    }
+
+    /// 启动初始化：先异步载入自定义模型索引，再一次性恢复素材与参数
+    func restoreOnLaunch() async {
+        if didRestoreSession { return }
+        let custom = await Task.detached(priority: .utility) { ModelStore.shared.specs() }.value
+        if didRestoreSession { return }
+        customModels = custom
+        restoreLastSession()
+        LiveActivityManager.shared.cleanupOrphanedActivities()
     }
 
     func importModelFiles(_ urls: [URL]) {
@@ -166,6 +184,15 @@ final class VideoSRViewModel: ObservableObject {
     @Published var scaleChoice: String = "auto"
     @Published var forceCPUStable: Bool = UserDefaults.standard.bool(forKey: "vsr_force_cpu_stable")
     @Published var showResumeBanner: Bool = false
+    @Published var isImportingMedia = false
+    @Published var mediaImportStatus = ""
+
+    private var didRestoreSession = false
+    private var metadataTask: Task<Void, Never>?
+    private var mediaImportTask: Task<Void, Never>?
+    private var inputGeneration: Int = 0
+    private var mediaImportGeneration: Int = 0
+    private var runID: UUID?
 
     var effectiveTargetShortEdge: Int {
         switch scaleChoice {
@@ -217,7 +244,6 @@ final class VideoSRViewModel: ObservableObject {
     func clearStaleFlagOnly() {
         if FileManager.default.fileExists(atPath: runFlagURL.path) {
             try? FileManager.default.removeItem(at: runFlagURL)
-            forceCPUStable = true
         }
     }
 
@@ -253,13 +279,6 @@ final class VideoSRViewModel: ObservableObject {
                 }
                 // APFS 本地文件克隆极快，跨沙盒文件也可安全复制
                 try? fm.copyItem(at: URL(fileURLWithPath: srcPath), to: dst)
-                // 清理临时 picked_ 文件释放空间
-                let tmpDir = FileManager.default.temporaryDirectory
-                if let tmps = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
-                    for f in tmps where f.lastPathComponent.hasPrefix("picked_") {
-                        try? fm.removeItem(at: f)
-                    }
-                }
             }
             await MainActor.run {
                 UserDefaults.standard.set(dst.lastPathComponent, forKey: "vsr_last_input_name")
@@ -269,6 +288,8 @@ final class VideoSRViewModel: ObservableObject {
     }
 
     func restoreLastSession() {
+        guard !didRestoreSession else { return }
+        didRestoreSession = true
         // 恢复上次使用的模型、倍率、分辨率
         let lastMid = UserDefaults.standard.string(forKey: "vsr_last_model_id")
         if let mid = lastMid, let m = allModels.first(where: { $0.id == mid }) {
@@ -280,87 +301,198 @@ final class VideoSRViewModel: ObservableObject {
         if let rid = UserDefaults.standard.string(forKey: "vsr_last_res_id"), let r = ResPreset.all.first(where: { $0.id == rid }) {
             selectedRes = r
         }
-        // 恢复上次未完成的素材（优先沙盒永久副本，其次绝对路径）
+
+        let interrupted = FileManager.default.fileExists(atPath: runFlagURL.path)
+        try? FileManager.default.removeItem(at: runFlagURL)
+        let snap = TaskLifecycleCenter.shared.readSnapshot()
+        let restoredPercent: Double? = (snap?.kind == "sr") ? snap?.percent : nil
+
+        // 只恢复素材与显示信息，不启动新任务，也不把 percent/stage 盲目清零
         if inputURL == nil {
             if let fn = UserDefaults.standard.string(forKey: "vsr_last_input_name") {
                 let local = lastInputDir.appendingPathComponent(fn)
                 if FileManager.default.fileExists(atPath: local.path) {
-                    let origName = UserDefaults.standard.string(forKey: "vsr_last_display_name") ?? local.lastPathComponent
-                    UserDefaults.standard.set(origName, forKey: "vsr_pending_display_name")
-                    setInput(local, copyToLocal: false)
-                    appendLog("已自动恢复上次选择的素材：\(local.lastPathComponent)")
+                    let origName = UserDefaults.standard.string(forKey: "vsr_last_display_name")
+                    setInput(local, copyToLocal: false, displayName: origName, restoredPercent: restoredPercent)
+                    appendLog("已恢复上次素材：\(origName ?? local.lastPathComponent)")
                 }
             }
             if inputURL == nil, let absP = UserDefaults.standard.string(forKey: "vsr_last_input_abs"),
                FileManager.default.fileExists(atPath: absP) {
-                setInput(URL(fileURLWithPath: absP), copyToLocal: true)
-                appendLog("已自动恢复上次素材路径")
+                setInput(URL(fileURLWithPath: absP), copyToLocal: false, restoredPercent: restoredPercent)
+                appendLog("已恢复上次素材路径")
             }
         }
-        // 检查上次是否异常中断/闪退退出：自动启用稳定 CPU 并提示一键继续
-        if FileManager.default.fileExists(atPath: runFlagURL.path) {
-            try? FileManager.default.removeItem(at: runFlagURL)
-            forceCPUStable = true
-            UserDefaults.standard.set(true, forKey: "vsr_force_cpu_stable")
+        if interrupted || restoredPercent != nil {
             showResumeBanner = true
-            appendLog("上次超分未正常结束，已自动开启稳定 CPU 模式。素材已恢复，可直接点「开始超分」继续")
+            if let p = restoredPercent {
+                stage = "上次任务未完成"
+                statsLine = String(format: "素材与参数已恢复（上次记录至 %.0f%%），可点击开始", p)
+            }
+            appendLog("上次任务未在当前进程内继续（可能被系统回收）。已恢复素材与参数，不会自动重跑")
         }
     }
 
-    func appendLog(_ msg: String) {
+    private static let logTimeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        logs.append("[\(f.string(from: Date()))] \(msg)")
+        return f
+    }()
+
+    func appendLog(_ msg: String) {
+        logs.append("[\(Self.logTimeFormatter.string(from: Date()))] \(msg)")
         if logs.count > 300 { logs.removeFirst(logs.count - 300) }
     }
 
-    func setInput(_ url: URL, copyToLocal: Bool = true) {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+    func importPickedVideo(_ item: PhotosPickerItem) {
+        guard !isRunning else { return }
+        mediaImportTask?.cancel()
+        mediaImportGeneration &+= 1
+        let genToken = mediaImportGeneration
+        isImportingMedia = true
+        mediaImportStatus = "正在从相册读取视频…"
+        errorMessage = nil
+
+        mediaImportTask = Task { [weak self] in
+            do {
+                guard let mv = try await item.loadTransferable(type: PickedMovie.self) else {
+                    throw VideoSRError.noVideoTrack
+                }
+                guard let self, self.mediaImportGeneration == genToken, !Task.isCancelled else { return }
+                self.isImportingMedia = false
+                self.mediaImportStatus = ""
+                self.setInput(mv.url, copyToLocal: false, displayName: mv.url.lastPathComponent)
+            } catch {
+                guard let self, self.mediaImportGeneration == genToken else { return }
+                self.isImportingMedia = false
+                self.mediaImportStatus = ""
+                let nsErr = error as NSError
+                if !Task.isCancelled && !(nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError) {
+                    self.stage = self.inputURL != nil ? "已选择视频" : "待开始"
+                    self.errorMessage = "读取视频失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func importExternalVideo(_ url: URL) {
+        guard !isRunning else { return }
+        mediaImportTask?.cancel()
+        mediaImportGeneration &+= 1
+        let genToken = mediaImportGeneration
+        isImportingMedia = true
+        mediaImportStatus = "正在导入视频到本机沙盒…"
+        errorMessage = nil
+
+        mediaImportTask = Task { [weak self] in
+            do {
+                let dst = try await MediaStorage.importExternalFile(url, folderName: "LastInput", stableBaseName: "last_input")
+                guard let self, self.mediaImportGeneration == genToken, !Task.isCancelled else { return }
+                self.isImportingMedia = false
+                self.mediaImportStatus = ""
+                self.setInput(dst, copyToLocal: false, displayName: url.lastPathComponent)
+            } catch {
+                guard let self, self.mediaImportGeneration == genToken else { return }
+                self.isImportingMedia = false
+                self.mediaImportStatus = ""
+                self.stage = self.inputURL != nil ? "已选择视频" : "待开始"
+                self.errorMessage = "导入视频失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func cancelMediaImport() {
+        mediaImportGeneration &+= 1
+        mediaImportTask?.cancel()
+        mediaImportTask = nil
+        isImportingMedia = false
+        mediaImportStatus = ""
+        if !isRunning { stage = inputURL != nil ? "已选择视频" : "待开始" }
+    }
+
+    func setInput(_ url: URL, copyToLocal: Bool = false, displayName: String? = nil, restoredPercent: Double? = nil) {
+        guard !isRunning else { return }
+        inputGeneration &+= 1
+        let genToken = inputGeneration
+        metadataTask?.cancel()
+
         inputURL = url
-        persistInput(url, copyToLocal: copyToLocal)
-        if let disp = UserDefaults.standard.string(forKey: "vsr_pending_display_name") {
+        if let name = displayName, !name.isEmpty {
+            inputTitle = name
+        } else if let disp = UserDefaults.standard.string(forKey: "vsr_pending_display_name") {
             inputTitle = disp
             UserDefaults.standard.removeObject(forKey: "vsr_pending_display_name")
         } else {
             inputTitle = url.lastPathComponent
         }
-        inputDetail = "正在读取视频信息…"
+        UserDefaults.standard.set(inputTitle, forKey: "vsr_last_display_name")
+
+        if MediaStorage.isInside(url, folder: lastInputDir) {
+            UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_input_name")
+            UserDefaults.standard.removeObject(forKey: "vsr_last_input_abs")
+        } else if copyToLocal {
+            persistInput(url, copyToLocal: true)
+        } else {
+            UserDefaults.standard.set(url.path, forKey: "vsr_last_input_abs")
+        }
+
         outputURL = nil
         errorMessage = nil
         savedToPhotos = false
-        origImage = nil; srImage = nil; cropOrigImage = nil; cropSrImage = nil
-        percent = 0
-        stage = "已选择视频"
-        statsLine = "准备好后可以开始超分"
+        srImage = nil; cropOrigImage = nil; cropSrImage = nil
         outSizeLine = ""
+        if let rp = restoredPercent {
+            percent = rp
+            stage = "素材已恢复"
+            statsLine = String(format: "上次记录至 %.0f%%，准备好后可开始", rp)
+        } else {
+            percent = 0
+            stage = "已选择视频"
+            statsLine = "正在读取预览…"
+        }
+        inputDetail = "正在读取视频信息…"
 
         let asset = AVURLAsset(url: url)
-        Task {
+        metadataTask = Task { [weak self] in
+            guard let self else { return }
             var detail = "可直接开始超分"
+            var w = self.srcW, h = self.srcH
             if let track = try? await asset.loadTracks(withMediaType: .video).first {
                 let size = (try? await track.load(.naturalSize)) ?? .zero
                 let trans = (try? await track.load(.preferredTransform)) ?? .identity
-                var w = abs(Int(size.width)), h = abs(Int(size.height))
+                w = abs(Int(size.width)); h = abs(Int(size.height))
                 if abs(trans.a) < 0.5 { swap(&w, &h) }
-                self.srcW = max(1, w)
-                self.srcH = max(1, h)
                 let dur = (try? await asset.load(.duration).seconds) ?? 0
-                detail = "\(self.srcW)×\(self.srcH) · \(String(format: "%.1f 秒", dur))"
+                detail = "\(max(1, w))×\(max(1, h)) · \(String(format: "%.1f 秒", dur))"
             }
+            if Task.isCancelled || self.inputGeneration != genToken { return }
+            self.srcW = max(1, w)
+            self.srcH = max(1, h)
             self.inputDetail = detail
+            self.statsLine = "准备好后可以开始超分"
+
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
+            // 首屏海报限 960px + 就近关键帧容差：大幅缩短解码时间并避免 4K 全尺寸位图内存峰值
+            gen.maximumSize = CGSize(width: 960, height: 960)
+            let tol = CMTime(seconds: 1.0, preferredTimescale: 600)
+            gen.requestedTimeToleranceBefore = tol
+            gen.requestedTimeToleranceAfter = tol
             if let result = try? await gen.image(at: CMTime(seconds: 0.05, preferredTimescale: 600)) {
-                let poster = UIImage(cgImage: result.image)
-                await MainActor.run { self.origImage = poster }
+                guard !Task.isCancelled, self.inputGeneration == genToken else { return }
+                self.origImage = UIImage(cgImage: result.image)
             }
         }
-        appendLog("已添加素材：\(url.lastPathComponent)")
+        appendLog("已添加素材：\(inputTitle)")
+        MediaStorage.cleanupOldPickedFiles(folderName: "LastInput", keeping: url)
     }
 
     func start() {
         guard !isRunning else { return }
+        guard !TaskLifecycleCenter.shared.isBusy else {
+            errorMessage = TaskLifecycleError.concurrentTask.localizedDescription
+            return
+        }
         guard let input = inputURL else {
             errorMessage = "请先选择视频"
             return
@@ -379,9 +511,9 @@ final class VideoSRViewModel: ObservableObject {
         outputURL = nil
         errorMessage = nil
         savedToPhotos = false
-        origImage = nil; srImage = nil; cropOrigImage = nil; cropSrImage = nil
+        srImage = nil; cropOrigImage = nil; cropSrImage = nil
         stage = "准备中…"
-        statsLine = "正在启动…"
+        statsLine = "正在启动任务…"
         outSizeLine = ""
         logs.removeAll()
 
@@ -391,17 +523,50 @@ final class VideoSRViewModel: ObservableObject {
         let base = input.deletingPathExtension().lastPathComponent
         let tag = targetSE == 0 ? "原生\(spec.scale)x" : "\(targetSE)P"
         let outURL = outDir.appendingPathComponent("\(base)_AI超分_\(tag).mp4")
+        let runToken = UUID()
+        runID = runToken
 
         appendLog("目标输出分辨率：\(targetSE == 0 ? "模型原生" : "\(targetSE)P")，模型：\(spec.title)")
         LiveActivityManager.shared.onLog = { [weak self] s in self?.appendLog(s) }
-        LiveActivityManager.shared.start(modelTitle: spec.title, resolutionLabel: targetSE == 0 ? "原生\(spec.scale)x" : "\(targetSE)P")
 
         let forceCPU = forceCPUStable
         let engine = VideoEngine()
         self.engine = engine
+        let resLabel = targetSE == 0 ? "原生\(spec.scale)x" : "\(targetSE)P"
 
-        Task.detached(priority: .userInitiated) {
-            do {
+        let started = TaskLifecycleCenter.shared.start(
+            kind: "sr",
+            title: "ZHYRS 超分辨率",
+            subtitle: "准备模型…",
+            modelTitle: "ZHYRS · \(spec.title)",
+            resolutionLabel: resLabel,
+            finishedLabel: "超分完成",
+            onCancel: { [weak engine] in engine?.cancel() },
+            completion: { [weak self] result in
+                guard let self, self.runID == runToken else { return }
+                self.runID = nil
+                self.isRunning = false
+                self.engine = nil
+                try? FileManager.default.removeItem(at: self.runFlagURL)
+                switch result {
+                case .success:
+                    self.percent = 100
+                    self.stage = "完成"
+                    self.outputURL = outURL
+                    self.appendLog("全部完成，成品已生成")
+                case .failure(let error):
+                    if TaskLifecycleCenter.isUserCancellation(error) {
+                        self.stage = "已停止"
+                        self.statsLine = String(format: "已停在 %.0f%%，点击开始可重新运行", self.percent)
+                        self.appendLog("任务已停止")
+                    } else {
+                        self.stage = "已中断"
+                        self.errorMessage = error.localizedDescription
+                        self.appendLog("处理出错：\(error.localizedDescription)")
+                    }
+                }
+            },
+            operation: { progress in
                 try await engine.run(
                     input: input,
                     output: outURL,
@@ -410,60 +575,55 @@ final class VideoSRViewModel: ObservableObject {
                     forceCPU: forceCPU,
                     targetShortEdge: targetSE,
                     onMeta: { meta in
-                        DispatchQueue.main.async {
-                            self.outSizeLine = "目标输出 \(meta.outWidth)×\(meta.outHeight) · 共约 \(meta.totalFrames) 帧 · 每帧 \(meta.tilesPerFrame) 瓦片"
+                        Task { @MainActor in
+                            if self.isRunning {
+                                self.outSizeLine = "目标输出 \(meta.outWidth)×\(meta.outHeight) · 共约 \(meta.totalFrames) 帧 · 每帧 \(meta.tilesPerFrame) 瓦片"
+                            }
                         }
                     },
                     onStage: { st in
-                        DispatchQueue.main.async { self.stage = st }
+                        Task { @MainActor in
+                            if self.isRunning { self.stage = st }
+                            TaskLifecycleCenter.shared.updateStatus(st)
+                        }
                     },
                     onLog: { line in
                         DispatchQueue.main.async { self.appendLog(line) }
                     },
                     onProgress: { p in
-                        DispatchQueue.main.async {
-                            self.percent = p.percent
-                            self.statsLine = String(format: "已处理 %d/%d 帧 · %.1f 帧/秒 · 预计剩余 %.0f 秒", p.frame, p.total, p.fps, p.eta)
-                            LiveActivityManager.shared.update(percent: p.percent, frame: p.frame, total: p.total, fps: p.fps, eta: p.eta, stage: self.stage)
+                        progress(percent: p.percent, frame: p.frame, total: p.total, fps: p.fps, eta: p.eta)
+                        Task { @MainActor in
+                            if self.isRunning {
+                                self.percent = p.percent
+                                self.statsLine = String(format: "已处理 %d/%d 帧 · %.1f 帧/秒 · 预计剩余 %.0f 秒", p.frame, p.total, p.fps, p.eta)
+                            }
                         }
                     },
                     onPreview: { pv in
-                        DispatchQueue.main.async {
-                            self.origImage = pv.origFull
-                            self.srImage = pv.srFull
-                            self.cropOrigImage = pv.cropOrig
-                            self.cropSrImage = pv.cropSr
+                        Task { @MainActor in
+                            if self.isRunning {
+                                self.origImage = pv.origFull
+                                self.srImage = pv.srFull
+                                self.cropOrigImage = pv.cropOrig
+                                self.cropSrImage = pv.cropSr
+                            }
                         }
                     }
                 )
-                DispatchQueue.main.async {
-                    self.isRunning = false
-                    self.percent = 100
-                    self.stage = "完成"
-                    self.outputURL = outURL
-                    try? FileManager.default.removeItem(at: self.runFlagURL)
-                    self.appendLog("全部完成，成品已生成")
-                    LiveActivityManager.shared.finish(percent: 100, frame: 0, total: 0, statusText: "超分完成")
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isRunning = false
-                    try? FileManager.default.removeItem(at: self.runFlagURL)
-                    self.stage = "已停止"
-                    if let e = error as? VideoSRError, case .cancelled = e {
-                        self.appendLog("任务已停止")
-                        LiveActivityManager.shared.finish(percent: self.percent, frame: 0, total: 0, statusText: "已停止")
-                    } else {
-                        self.errorMessage = error.localizedDescription
-                        self.appendLog("处理出错：\(error.localizedDescription)")
-                        LiveActivityManager.shared.finish(percent: self.percent, frame: 0, total: 0, statusText: "已中断")
-                    }
-                }
             }
+        )
+        if !started {
+            isRunning = false
+            runID = nil
+            self.engine = nil
+            try? FileManager.default.removeItem(at: runFlagURL)
         }
     }
 
-    func stop() { engine?.cancel() }
+    func stop() {
+        engine?.cancel()
+        TaskLifecycleCenter.shared.cancelCurrent()
+    }
 
     func saveToPhotos() {
         guard let url = outputURL else { return }
@@ -641,16 +801,19 @@ struct GlassBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("vsr_bg_anim_enabled") private var bgAnimEnabled = true
+    @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
+    @Environment(\.scenePhase) private var scenePhase
     let isRunning: Bool
     @State private var drift = false
 
-    private var animating: Bool { drift && !reduceMotion && bgAnimEnabled && !isRunning }
+    private var animating: Bool { drift && !reduceMotion && bgAnimEnabled && !lowPowerUI && !isRunning && scenePhase == .active }
 
     var body: some View {
         ZStack {
             (scheme == .dark ? Color.black : Color(white: 0.955))
                 .ignoresSafeArea()
 
+            if !lowPowerUI {
             // 左上珍珠高光
             RadialGradient(
                 colors: scheme == .dark
@@ -683,6 +846,7 @@ struct GlassBackdrop: View {
             .frame(width: 500, height: 520)
             .offset(x: animating ? -70 : -30, y: animating ? 320 : 370)
             .scaleEffect(animating ? 1.05 : 0.94)
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -728,7 +892,6 @@ struct ContentView: View {
     @State private var modelToDelete: SRModelSpec?
     @State private var photoItem: PhotosPickerItem?
     @Namespace private var scaleNS
-    @State private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
     private var preferredScheme: ColorScheme? {
         appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil)
@@ -799,30 +962,13 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(preferredScheme)
-        .onChange(of: vm.isRunning) { _, running in
-            UIApplication.shared.isIdleTimerDisabled = running
-            if running {
-                if bgTaskId == .invalid {
-                    bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "ZHYRS_SR") {
-                        UIApplication.shared.endBackgroundTask(bgTaskId)
-                        bgTaskId = .invalid
-                    }
-                }
-            } else {
-                UIApplication.shared.isIdleTimerDisabled = false
-                if bgTaskId != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskId)
-                    bgTaskId = .invalid
-                }
-            }
-        }
         .animation(VSRAnim.morph, value: vm.selectedRes)
         .animation(VSRAnim.morph, value: vm.selectedModel)
         .animation(VSRAnim.morph, value: vm.durationIndex)
         .animation(VSRAnim.morph, value: vm.isRunning)
         .animation(VSRAnim.snappy, value: vm.previewMode)
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first { vm.setInput(url) }
+            if case .success(let urls) = result, let url = urls.first { vm.importExternalVideo(url) }
         }
         .fileImporter(isPresented: $showModelImporter, allowedContentTypes: Self.modelImportTypes, allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { vm.importModelFiles(urls) }
@@ -838,11 +984,8 @@ struct ContentView: View {
         }
         .onChange(of: photoItem) { _, newItem in
             guard let newItem = newItem else { return }
-            Task {
-                if let movie = try? await newItem.loadTransferable(type: PickedMovie.self) {
-                    await MainActor.run { withAnimation(VSRAnim.gentle) { vm.setInput(movie.url) } }
-                }
-            }
+            vm.importPickedVideo(newItem)
+            photoItem = nil
         }
         .alert("提示", isPresented: Binding(get: { vm.errorMessage != nil }, set: { if !$0 { vm.errorMessage = nil } })) {
             Button("知道了", role: .cancel) {}

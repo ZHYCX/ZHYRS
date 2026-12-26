@@ -21,10 +21,12 @@ enum ImageUpscaleError: LocalizedError {
 final class ImageUpscaler {
     static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp", "tif", "tiff", "bmp"]
 
-    /// 严格校验并加载图片（禁止视频；大图先缩到 3200px 内避免解码爆内存）
-    static func loadImage(from url: URL) throws -> (cg: CGImage, origSize: CGSize) {
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "mts", "m2ts"]
+
+    /// 严格校验并加载图片（禁止视频；通过 ImageIO 内容类型识别，兼容相册导出后的临时扩展名）
+    static func loadImage(from url: URL, maxPixel: Int = 3200) throws -> (cg: CGImage, origSize: CGSize) {
         let ext = url.pathExtension.lowercased()
-        if !imageExtensions.contains(ext) {
+        if videoExtensions.contains(ext) {
             throw ImageUpscaleError.notImage
         }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -39,7 +41,8 @@ final class ImageUpscaler {
         let pw = props[kCGImagePropertyPixelWidth] as? Int ?? 0
         let ph = props[kCGImagePropertyPixelHeight] as? Int ?? 0
         let maxDim = max(pw, ph)
-        let thumbMax: Int = maxDim > 3200 ? 3200 : (maxDim > 0 ? maxDim : 3200)
+        let cap = max(128, maxPixel)
+        let thumbMax: Int = maxDim > cap ? cap : (maxDim > 0 ? maxDim : cap)
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: thumbMax,
@@ -59,9 +62,12 @@ final class ImageUpscaler {
         let srPreview: UIImage
     }
 
-    func upscale(imageURL: URL, spec: SRModelSpec, mult: Double, forceCPU: Bool) async throws -> Result {
+    func upscale(imageURL: URL, spec: SRModelSpec, mult: Double, forceCPU: Bool,
+                 cancelToken: CancelToken? = nil, onProgress: ((Double) -> Void)? = nil) async throws -> Result {
         try Task.checkCancellation()
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         let loaded = try Self.loadImage(from: imageURL)
+        onProgress?(0.04)
         let cg = loaded.cg
         let w = cg.width, h = cg.height
 
@@ -97,11 +103,18 @@ final class ImageUpscaler {
                                 preferGPU: spec.preferGPU, forceCPU: forceCPU)
         let srBGRA = bgra.withUnsafeBufferPointer { srcBuf -> [UInt8] in
             guard let base = srcBuf.baseAddress else { return [] }
-            return tiler.upscale(bgra: base, bytesPerRow: w * 4)
+            return tiler.upscale(
+                bgra: base, bytesPerRow: w * 4,
+                isCancelled: { [weak cancelToken] in cancelToken?.isCancelled ?? false }
+            ) { ratio in
+                onProgress?(0.05 + ratio * 0.88)
+            }
         }
+        if cancelToken?.isCancelled == true || Task.isCancelled { throw CancellationError() }
         guard srBGRA.count == outW * outH * 4 else { throw ImageUpscaleError.loadFailed }
 
         // 无损 PNG 直接流式写盘
+        onProgress?(0.95)
         let data = Data(srBGRA)
         guard let provider = CGDataProvider(data: data as CFData) else { throw ImageUpscaleError.encodeFailed }
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
@@ -114,6 +127,8 @@ final class ImageUpscaler {
         }
         CGImageDestinationAddImage(dest, srCG, nil)
         guard CGImageDestinationFinalize(dest) else { throw ImageUpscaleError.encodeFailed }
+        if cancelToken?.isCancelled == true { try? FileManager.default.removeItem(at: outURL); throw CancellationError() }
+        onProgress?(1.0)
 
         // 界面预览缩略图（避免大图常驻 UI 内存）
         let origThumb = Self.downsampleCG(cg, maxW: 900)

@@ -14,6 +14,7 @@ struct ZHYRSActivityWidget: Widget {
         ActivityConfiguration(for: ZHYRSActivityAttributes.self) { context in
             // 锁屏 / 通知横幅视图
             let st = context.state
+            let routeKey = context.attributes.modelTitle.contains("补帧") ? "interp" : (context.attributes.modelTitle.contains("图片") ? "image" : "sr")
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Image(systemName: st.finished ? "checkmark.circle.fill" : "sparkles")
@@ -43,6 +44,7 @@ struct ZHYRSActivityWidget: Widget {
             .padding(14)
             .activityBackgroundTint(Color.black)
             .activitySystemActionForegroundColor(Color.white)
+            .widgetURL(URL(string: "zhyrs://task/\(routeKey)"))
         } dynamicIsland: { context in
             let st = context.state
             return DynamicIsland {

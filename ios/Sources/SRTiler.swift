@@ -303,7 +303,7 @@ final class SRTiler {
         return top * (1 - wy) + bot * wy
     }
 
-    func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int) -> [UInt8] {
+    func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int, isCancelled: (() -> Bool)? = nil, onProgress: ((Double) -> Void)? = nil) -> [UInt8] {
         let w = width, h = height, T = tile, pW = pW, pH = pH
         let planeP = pW * pH
 
@@ -339,7 +339,7 @@ final class SRTiler {
                     wsum.withUnsafeMutableBufferPointer { wsumBuf in
                         let accBase = accBuf.baseAddress!
                         let wsumBase = wsumBuf.baseAddress!
-                        for plan in plans {
+                        for (tileIdx, plan) in plans.enumerated() where isCancelled?() != true {
                             // 拷贝输入瓦片到临时 Float32 平面缓冲
                             for ch in 0..<3 {
                                 let srcPlane = pBase + ch * planeP
@@ -396,11 +396,17 @@ final class SRTiler {
                                     wsumBase[rowIdx + c] += wt
                                 }
                             }
+                            if onProgress != nil, tileIdx % 2 == 0 || tileIdx + 1 == plans.count {
+                                onProgress?(Double(tileIdx + 1) / Double(max(1, plans.count)))
+                            }
                         }
                     }
                 }
             }
         }
+
+        // 若在中途被取消，直接返回（调用方会检查取消标记并抛出 cancelled，不会编码这份数据）
+        if isCancelled?() == true { return outBGRA }
 
         // 输出 BGRA
         acc.withUnsafeBufferPointer { accBuf in

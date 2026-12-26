@@ -10,12 +10,13 @@ struct PickedPhoto: Transferable {
         FileRepresentation(contentType: .image) { img in
             SentTransferredFile(img.url)
         } importing: { received in
-            let ext = received.file.pathExtension.isEmpty ? "png" : received.file.pathExtension.lowercased()
-            guard ImageUpscaler.imageExtensions.contains(ext) else { throw ImageUpscaleError.notImage }
-            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("ImageInput", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let dst = dir.appendingPathComponent("picked_\(UUID().uuidString.prefix(8)).\(ext)")
-            try FileManager.default.copyItem(at: received.file, to: dst)
+            let ext = received.file.pathExtension.lowercased()
+            let videoExts: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp"]
+            if videoExts.contains(ext) { throw ImageUpscaleError.notImage }
+            // 先移动（而非复制）到持久目录；真正的图片内容校验在后台解码预览时做一次
+            let dst = try MediaStorage.storeTransferredFile(
+                received.file, folderName: "ImageInput", prefix: "picked", defaultExt: ext.isEmpty ? "png" : ext
+            )
             return PickedPhoto(url: dst)
         }
     }
@@ -27,6 +28,8 @@ struct MaterialZoomSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1.0
     @State private var baseScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var baseOffset: CGSize = .zero
 
     var body: some View {
         NavigationStack {
@@ -36,10 +39,33 @@ struct MaterialZoomSheet: View {
                     Image(uiImage: image)
                         .resizable().scaledToFit()
                         .scaleEffect(scale)
-                        .gesture(MagnificationGesture()
-                            .onChanged { v in scale = min(8, max(1, baseScale * v)) }
-                            .onEnded { _ in baseScale = scale; if scale <= 1.01 { scale = 1; baseScale = 1 } })
-                        .onTapGesture(count: 2) { withAnimation { scale = scale > 1.05 ? 1 : 2.5; baseScale = scale } }
+                        .offset(offset)
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { v in
+                                    scale = min(8, max(1, baseScale * v))
+                                }
+                                .onEnded { _ in
+                                    withAnimation(VSRAnim.snappy) {
+                                        if scale <= 1.02 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
+                                        else { baseScale = scale }
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { v in
+                                    guard scale > 1.01 else { return }
+                                    offset = CGSize(width: baseOffset.width + v.translation.width, height: baseOffset.height + v.translation.height)
+                                }
+                                .onEnded { _ in baseOffset = offset }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(VSRAnim.snappy) {
+                                if scale > 1.05 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
+                                else { scale = 2.5; baseScale = 2.5 }
+                            }
+                        }
                 } else {
                     Text("暂无预览图").foregroundColor(.gray)
                 }
@@ -56,6 +82,7 @@ struct MaterialZoomSheet: View {
 struct MainTabView: View {
     @StateObject private var sharedVM = VideoSRViewModel()
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: Int = {
         let a = ProcessInfo.processInfo.arguments
         if let i = a.firstIndex(of: "-tab"), i + 1 < a.count, let v = Int(a[i + 1]) { return v }
@@ -77,8 +104,26 @@ struct MainTabView: View {
         }
         .tint(.primary)
         .preferredColorScheme(scheme)
-        .onAppear {
-            if sharedVM.inputURL == nil { sharedVM.restoreLastSession() }
+        .task {
+            // 异步准备自定义模型索引后恢复素材；只执行一次，切页/回前台绝不重新覆盖运行中的状态
+            await sharedVM.restoreOnLaunch()
+            // 自动化测试参数（与 -tab 一致）：显式传入 -autostart 时自动开始超分
+            if ProcessInfo.processInfo.arguments.contains("-autostart"), sharedVM.inputURL != nil, !sharedVM.isRunning {
+                sharedVM.start()
+            }
+        }
+        .onOpenURL { url in
+            guard url.scheme == "zhyrs" else { return }
+            var kind = url.lastPathComponent
+            if url.host == "task" {
+                kind = url.lastPathComponent.isEmpty ? (TaskLifecycleCenter.shared.activeKind ?? "sr") : url.lastPathComponent
+            }
+            let idx = TaskLifecycleCenter.shared.tabIndex(for: kind)
+            withAnimation(VSRAnim.snappy) { selectedTab = idx }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 点灵动岛/切后台再回来只恢复界面，不重置任务、不重设素材、不重开任务
+            if phase == .active { return }
         }
     }
 }
@@ -89,6 +134,7 @@ struct InterpolationTabView: View {
     @Environment(\.colorScheme) private var cs
     @ObservedObject var sharedVM: VideoSRViewModel
     @Binding var selectedTab: Int
+    @ObservedObject private var lifecycle = TaskLifecycleCenter.shared
 
     @State private var inputURL: URL?
     @State private var inputName = ""
@@ -109,11 +155,24 @@ struct InterpolationTabView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var showFullPreview = false
     @State private var interp: FrameInterpolator?
+    @State private var isImportingVideo = false
+    @State private var importStatusText = ""
+    @State private var importTask: Task<Void, Never>?
+    @State private var importToken = 0
+    @State private var interpRunToken: UUID?
+
+    private let factorOptions = [1, 2, 3, 4].map { CleanChipOption(id: String($0), title: "\($0)×") }
+    private let durOptions = [
+        CleanChipOption(id: "0", title: "3秒"), CleanChipOption(id: "1", title: "5秒"),
+        CleanChipOption(id: "2", title: "10秒"), CleanChipOption(id: "3", title: "完整")
+    ]
 
     private var targetFPSLabel: String {
         let t = factor == 1 ? sourceFPS : min(120, sourceFPS * Double(factor))
         return String(format: "%.1f fps", t)
     }
+
+    private var otherTaskRunning: Bool { lifecycle.isBusy && !isRunning }
 
     var body: some View {
         NavigationStack {
@@ -131,24 +190,35 @@ struct InterpolationTabView: View {
                                     Button { showFullPreview = true } label: {
                                         Image(uiImage: thumb).resizable().scaledToFill()
                                             .frame(width: 68, height: 52).clipped().clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }.buttonStyle(.plain)
+                                    }.buttonStyle(CleanPressStyle())
+                                } else if isImportingVideo {
+                                    RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06))
+                                        .frame(width: 68, height: 52).overlay(ProgressView().scaleEffect(0.85))
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(inputURL != nil ? inputName : "未选择视频").font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    Text(inputURL != nil ? infoText : "选择视频后可预览素材").font(.caption).foregroundColor(.secondary)
+                                    Text(inputURL != nil ? inputName : (isImportingVideo ? "正在导入视频…" : "未选择视频")).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                    Text(inputURL != nil ? infoText : (importStatusText.isEmpty ? "选择视频后可预览素材" : importStatusText)).font(.caption).foregroundColor(.secondary).lineLimit(1)
                                 }
                                 Spacer(minLength: 0)
                             }
                             HStack(spacing: 8) {
                                 PhotosPicker(selection: $photoItem, matching: .videos) {
                                     Text("相册").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(.plain).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning)
+                                }.buttonStyle(CleanPressStyle()).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning || isImportingVideo)
                                 Button { showImporter = true } label: {
                                     Text("文件").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(.plain).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning)
+                                }.buttonStyle(CleanPressStyle()).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning || isImportingVideo)
                             }
-                            if let u = sharedVM.inputURL {
-                                Button { adoptVideo(u, copyLocal: true) } label: {
+                            if isImportingVideo {
+                                HStack(spacing: 8) {
+                                    ProgressView().scaleEffect(0.75)
+                                    Text(importStatusText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                    Spacer()
+                                    Button("取消") { cancelImport() }.font(.caption2).buttonStyle(.plain)
+                                }
+                                .transition(.opacity)
+                            } else if let u = sharedVM.inputURL {
+                                Button { adoptVideo(u, copyLocal: false) } label: {
                                     Text("使用超分辨率页的素材").font(.caption2).foregroundColor(.secondary)
                                 }.buttonStyle(.plain).disabled(isRunning)
                             }
@@ -157,45 +227,41 @@ struct InterpolationTabView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                HStack(spacing: 5) {
-                                    ForEach([1, 2, 3, 4], id: \.self) { f in
-                                        CleanChip(title: "\(f)×", selected: factor == f) { factor = f }
-                                    }
-                                }
+                                CleanChipGroup(options: factorOptions, selection: Binding(get: { String(factor) }, set: { factor = Int($0) ?? 2 }))
                             }
                             HStack(spacing: 8) {
                                 Text("范围").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                HStack(spacing: 5) {
-                                    CleanChip(title: "3秒", selected: durIndex == 0) { durIndex = 0 }
-                                    CleanChip(title: "5秒", selected: durIndex == 1) { durIndex = 1 }
-                                    CleanChip(title: "10秒", selected: durIndex == 2) { durIndex = 2 }
-                                    CleanChip(title: "完整", selected: durIndex == 3) { durIndex = 3 }
-                                }
+                                CleanChipGroup(options: durOptions, selection: Binding(get: { String(durIndex) }, set: { durIndex = Int($0) ?? 1 }))
                             }
                             Text("目标帧率 \(targetFPSLabel)").font(.caption2).foregroundColor(.secondary)
                         }.cleanCard()
                         .disabled(isRunning).opacity(isRunning ? 0.75 : 1)
 
-                        Button { if isRunning { interp?.cancel() } else { startInterp() } } label: {
-                            Text(isRunning ? "停止补帧" : "开始补帧")
+                        Button {
+                            if isRunning { interp?.cancel(); lifecycle.cancelCurrent() } else { startInterp() }
+                        } label: {
+                            Text(isRunning ? "停止补帧" : (otherTaskRunning ? "其他任务进行中…" : "开始补帧"))
                                 .font(.subheadline.weight(.bold)).frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
-                                .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : (inputURL == nil ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
+                                .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
+                                .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : ((inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
                         }
-                        .buttonStyle(.plain).disabled(inputURL == nil && !isRunning)
+                        .buttonStyle(CleanPressStyle()).disabled((inputURL == nil || otherTaskRunning) && !isRunning)
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
                                 Spacer()
                                 Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
+                                    .contentTransition(.numericText())
                             }
                             ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
+                                .animation(VSRAnim.gentle, value: percent)
                             Text(statsLine).font(.caption2).foregroundColor(.secondary)
                             if let preview = preview {
                                 Image(uiImage: preview).resizable().scaledToFit()
                                     .frame(maxHeight: 200).clipShape(RoundedRectangle(cornerRadius: 12))
                                     .onTapGesture { showFullPreview = true }
+                                    .transition(.opacity)
                             }
                             if outputURL != nil && !isRunning {
                                 HStack(spacing: 8) {
@@ -203,26 +269,25 @@ struct InterpolationTabView: View {
                                         Text(saved ? "已保存相册" : "保存到相册")
                                             .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
                                             .background(Capsule().fill(Color.primary.opacity(0.09)))
-                                    }.buttonStyle(.plain)
+                                    }.buttonStyle(CleanPressStyle())
                                     if let u = outputURL { ShareLink(item: u) { Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).background(Capsule().fill(Color.primary.opacity(0.09))) } }
                                 }
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
                         }.cleanCard()
+                        .animation(VSRAnim.snappy, value: outputURL != nil)
                     }
-                    .padding(14).padding(.bottom, 72)
+                    .padding(14).padding(.bottom, 96)
             }
-            .background(GlassBackdrop(isRunning: isRunning))
+            .background(GlassBackdrop(isRunning: isRunning || otherTaskRunning))
             .navigationBarTitleDisplayMode(.inline)
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType.movie, UTType.video], allowsMultipleSelection: false) { res in
-                if case .success(let urls) = res, let u = urls.first { adoptVideo(u, copyLocal: true) }
+                if case .success(let urls) = res, let u = urls.first { importExternalVideo(u) }
             }
             .onChange(of: photoItem) { _, item in
                 guard let item = item else { return }
-                Task {
-                    if let mv = try? await item.loadTransferable(type: PickedMovie.self) {
-                        await MainActor.run { adoptVideo(mv.url, copyLocal: true) }
-                    }
-                }
+                photoItem = nil
+                importPickedVideo(item)
             }
             .onAppear { if inputURL == nil { restoreLast() } }
             .sheet(isPresented: $showFullPreview) {
@@ -234,19 +299,75 @@ struct InterpolationTabView: View {
         }
     }
 
+    private func importPickedVideo(_ item: PhotosPickerItem) {
+        importTask?.cancel()
+        importToken &+= 1
+        let token = importToken
+        isImportingVideo = true
+        importStatusText = "正在从相册读取视频…"
+        importTask = Task {
+            do {
+                guard let mv = try await item.loadTransferable(type: PickedMovie.self) else { throw VideoSRError.noVideoTrack }
+                guard token == importToken, !Task.isCancelled else { return }
+                isImportingVideo = false; importStatusText = ""
+                adoptVideo(mv.url, copyLocal: false)
+            } catch {
+                guard token == importToken, !Task.isCancelled else { return }
+                isImportingVideo = false; importStatusText = ""
+                errorMsg = "读取视频失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func importExternalVideo(_ url: URL) {
+        importTask?.cancel()
+        importToken &+= 1
+        let token = importToken
+        isImportingVideo = true
+        importStatusText = "正在导入视频…"
+        importTask = Task {
+            do {
+                let dst = try await MediaStorage.importExternalFile(url, folderName: "LastInput", stableBaseName: nil)
+                guard token == importToken, !Task.isCancelled else { return }
+                isImportingVideo = false; importStatusText = ""
+                adoptVideo(dst, copyLocal: false, displayName: url.lastPathComponent)
+            } catch {
+                guard token == importToken else { return }
+                isImportingVideo = false; importStatusText = ""
+                errorMsg = "导入视频失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cancelImport() {
+        importToken &+= 1
+        importTask?.cancel()
+        importTask = nil
+        isImportingVideo = false
+        importStatusText = ""
+    }
+
     private func persistInterpInput(_ url: URL) {
-        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("LastInput", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dst = dir.appendingPathComponent("interp_last.\(ext)")
+        let dir = MediaStorage.folder("LastInput")
+        if MediaStorage.isInside(url, folder: dir) {
+            UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_interp_last_file")
+            UserDefaults.standard.set(inputName, forKey: "vsr_interp_last_disp")
+            return
+        }
+        let dst = dir.appendingPathComponent("interp_last.\(url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased())")
         let src = url
         Task.detached(priority: .utility) {
             let acc = src.startAccessingSecurityScopedResource()
             defer { if acc { src.stopAccessingSecurityScopedResource() } }
             let fm = FileManager.default
             if src.path != dst.path {
-                try? fm.removeItem(at: dst)
-                try? fm.copyItem(at: src, to: dst)
+                let tmp = dir.appendingPathComponent(".\(UUID().uuidString).partial.mp4")
+                try? fm.removeItem(at: tmp)
+                if (try? fm.copyItem(at: src, to: tmp)) != nil {
+                    try? fm.removeItem(at: dst)
+                    try? fm.moveItem(at: tmp, to: dst)
+                }
+                try? fm.removeItem(at: tmp)
             }
             await MainActor.run {
                 UserDefaults.standard.set(dst.lastPathComponent, forKey: "vsr_interp_last_file")
@@ -257,8 +378,7 @@ struct InterpolationTabView: View {
 
     private func restoreLast() {
         if let fn = UserDefaults.standard.string(forKey: "vsr_interp_last_file") {
-            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("LastInput", isDirectory: true)
-            let local = dir.appendingPathComponent(fn)
+            let local = MediaStorage.folder("LastInput").appendingPathComponent(fn)
             if FileManager.default.fileExists(atPath: local.path) {
                 adoptVideo(local, copyLocal: false, displayName: UserDefaults.standard.string(forKey: "vsr_interp_last_disp") ?? local.lastPathComponent)
             }
@@ -266,11 +386,17 @@ struct InterpolationTabView: View {
     }
 
     private func adoptVideo(_ url: URL, copyLocal: Bool, displayName: String? = nil) {
+        guard !isRunning else { return }
         inputURL = url
         inputName = displayName ?? url.lastPathComponent
         if copyLocal { persistInterpInput(url) }
+        else if MediaStorage.isInside(url, folder: MediaStorage.folder("LastInput")) {
+            UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_interp_last_file")
+            UserDefaults.standard.set(inputName, forKey: "vsr_interp_last_disp")
+        }
         outputURL = nil; saved = false; percent = 0; preview = nil
-        stage = "已就绪，点击开始补帧"
+        stage = "正在读取素材信息…"
+        infoText = "正在读取视频信息…"
         let asset = AVURLAsset(url: url)
         Task {
             var w = 0, h = 0, fps: Double = 30, dur: Double = 0
@@ -283,14 +409,20 @@ struct InterpolationTabView: View {
                 fps = nf >= 1 ? Double(nf) : 30
             }
             dur = (try? await asset.load(.duration).seconds) ?? 0
+            if Task.isCancelled || inputURL != url { return }
+            sourceFPS = fps
+            infoText = "\(w)×\(h) · \(String(format: "%.1f", fps))fps · \(String(format: "%.1f", dur))秒"
+            stage = "已就绪，点击开始补帧"
+
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 720, height: 720)
+            let tol = CMTime(seconds: 1.0, preferredTimescale: 600)
+            gen.requestedTimeToleranceBefore = tol
+            gen.requestedTimeToleranceAfter = tol
             if let r = try? await gen.image(at: CMTime(seconds: 0.05, preferredTimescale: 600)) {
-                await MainActor.run { thumb = UIImage(cgImage: r.image) }
-            }
-            await MainActor.run {
-                sourceFPS = fps
-                infoText = "\(w)×\(h) · \(String(format: "%.1f", fps))fps · \(String(format: "%.1f", dur))秒"
+                guard !Task.isCancelled, inputURL == url else { return }
+                thumb = UIImage(cgImage: r.image)
             }
         }
     }
@@ -309,47 +441,78 @@ struct InterpolationTabView: View {
 
     private func startInterp() {
         guard let input = inputURL, !isRunning else { return }
+        guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         isRunning = true; saved = false; percent = 0; outputURL = nil
         let factor = self.factor
         let maxDur: [Double] = [3, 5, 10, 0]
         let maxDuration = maxDur[min(max(0, durIndex), 3)]
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let outDir = docs.appendingPathComponent("VideoSR", isDirectory: true)
+        let outDir = MediaStorage.documentsDir().appendingPathComponent("VideoSR", isDirectory: true)
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let out = outDir.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_补帧\(factor)x_\(Int(Date().timeIntervalSince1970)).mp4")
         let engine = FrameInterpolator()
         interp = engine
-        LiveActivityManager.shared.start(modelTitle: "补帧 \(factor)×", resolutionLabel: targetFPSLabel)
-        Task.detached(priority: .userInitiated) {
-            do {
+        let runToken = UUID()
+        interpRunToken = runToken
+        let fpsLabel = targetFPSLabel
+
+        let started = lifecycle.start(
+            kind: "interp",
+            title: "ZHYRS 补帧",
+            subtitle: "准备补帧模型…",
+            modelTitle: "ZHYRS · 补帧 \(factor)×",
+            resolutionLabel: fpsLabel,
+            finishedLabel: "补帧完成",
+            onCancel: { [weak engine] in engine?.cancel() },
+            completion: { result in
+                guard interpRunToken == runToken else { return }
+                interpRunToken = nil
+                isRunning = false
+                interp = nil
+                switch result {
+                case .success:
+                    percent = 100; stage = "补帧完成"; outputURL = out
+                    statsLine = "补帧完成，可保存到相册或分享"
+                case .failure(let error):
+                    if TaskLifecycleCenter.isUserCancellation(error) || error.localizedDescription != "已取消补帧" && error.localizedDescription == "已取消" {
+                        stage = "已停止"
+                    } else if error.localizedDescription == "已取消补帧" {
+                        stage = "已停止"
+                    } else {
+                        stage = "已中断"
+                        errorMsg = error.localizedDescription
+                    }
+                }
+            },
+            operation: { progress in
                 try await engine.run(
                     input: input, output: out, factor: factor, maxDuration: maxDuration,
                     onMeta: { m in
-                        DispatchQueue.main.async { self.statsLine = "原 \(String(format: "%.1f", m.sourceFPS)) → 目标 \(String(format: "%.1f", m.targetFPS)) fps · 约 \(m.estFrames) 帧" }
-                    },
-                    onStage: { s in DispatchQueue.main.async { self.stage = s } },
-                    onLog: { _ in },
-                    onProgress: { done, total, fps, _ in
-                        DispatchQueue.main.async {
-                            if total > 0 { self.percent = min(99.5, Double(done) * 100 / Double(total)) }
-                            self.statsLine = "已输出 \(done)\(total > 0 ? "/\(total)" : "") 帧 · \(String(format: "%.2f", fps)) 帧/秒"
-                            LiveActivityManager.shared.update(percent: self.percent, frame: done, total: total, fps: fps, eta: 0, stage: self.stage)
+                        Task { @MainActor in
+                            if isRunning { statsLine = "原 \(String(format: "%.1f", m.sourceFPS)) → 目标 \(String(format: "%.1f", m.targetFPS)) fps · 约 \(m.estFrames) 帧" }
                         }
                     },
-                    onPreview: { img in DispatchQueue.main.async { self.preview = img } }
+                    onStage: { s in
+                        Task { @MainActor in
+                            if isRunning { stage = s }
+                            lifecycle.updateStatus(s)
+                        }
+                    },
+                    onLog: { _ in },
+                    onProgress: { done, total, fps, _ in
+                        let p = total > 0 ? min(99.5, Double(done) * 100 / Double(total)) : 0
+                        progress(percent: p, frame: done, total: total, fps: fps, eta: 0)
+                        Task { @MainActor in
+                            if isRunning {
+                                percent = p
+                                statsLine = "已输出 \(done)\(total > 0 ? "/\(total)" : "") 帧 · \(String(format: "%.2f", fps)) 帧/秒"
+                            }
+                        }
+                    },
+                    onPreview: { img in Task { @MainActor in if isRunning { preview = img } } }
                 )
-                DispatchQueue.main.async {
-                    self.isRunning = false; self.percent = 100; self.stage = "补帧完成"; self.outputURL = out
-                    LiveActivityManager.shared.finish(percent: 100, frame: 0, total: 0, statusText: "补帧完成")
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isRunning = false; self.stage = "已停止"
-                    if error.localizedDescription != "已取消补帧" { self.errorMsg = error.localizedDescription }
-                    LiveActivityManager.shared.finish(percent: self.percent, frame: 0, total: 0, statusText: "已停止")
-                }
             }
-        }
+        )
+        if !started { isRunning = false; interpRunToken = nil; interp = nil }
     }
 }
 
@@ -358,6 +521,7 @@ struct InterpolationTabView: View {
 struct ImageUpscaleTabView: View {
     @Environment(\.colorScheme) private var cs
     @ObservedObject var sharedVM: VideoSRViewModel
+    @ObservedObject private var lifecycle = TaskLifecycleCenter.shared
 
     @State private var inputURL: URL?
     @State private var origPreview: UIImage?
@@ -367,14 +531,26 @@ struct ImageUpscaleTabView: View {
     @State private var scaleKey: String = "4"
     @State private var modelId: String = SRModelSpec.all[0].id
     @State private var isRunning = false
+    @State private var percent: Double = 0
     @State private var stage = "待开始"
     @State private var saved = false
     @State private var errorMsg: String?
     @State private var showFileImporter = false
     @State private var photoItem: PhotosPickerItem?
     @State private var showFull = false
+    @State private var isImportingImage = false
+    @State private var importStatusText = ""
+    @State private var importTask: Task<Void, Never>?
+    @State private var importToken = 0
+    @State private var didRestoreImage = false
+    @State private var cancelToken: CancelToken?
+    @State private var imageRunToken: UUID?
 
+    private let scaleOptions = [
+        CleanChipOption(id: "2", title: "2×"), CleanChipOption(id: "4", title: "4×"), CleanChipOption(id: "native", title: "原生")
+    ]
     private var models: [SRModelSpec] { sharedVM.allModels }
+    private var otherTaskRunning: Bool { lifecycle.isBusy && !isRunning }
 
     var body: some View {
         NavigationStack {
@@ -387,35 +563,57 @@ struct ImageUpscaleTabView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            if let op = origPreview {
-                                Button { showFull = true } label: {
-                                    Image(uiImage: op).resizable().scaledToFit()
-                                        .frame(maxWidth: .infinity).frame(maxHeight: 170)
-                                        .background(Color.black.opacity(0.05)).clipShape(RoundedRectangle(cornerRadius: 12))
-                                }.buttonStyle(.plain)
-                                if let u = inputURL { Text(u.lastPathComponent).font(.caption).foregroundColor(.secondary).lineLimit(1) }
-                            } else {
-                                RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.06)).frame(height: 90)
-                                    .overlay(Text("放入图片（不支持视频）").font(.caption).foregroundColor(.secondary))
+                            ZStack {
+                                if let op = origPreview {
+                                    Button { showFull = true } label: {
+                                        Image(uiImage: op).resizable().scaledToFit()
+                                            .frame(maxWidth: .infinity).frame(maxHeight: 170)
+                                            .background(Color.black.opacity(0.05)).clipShape(RoundedRectangle(cornerRadius: 12))
+                                    }.buttonStyle(CleanPressStyle())
+                                    .transition(.opacity)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.06)).frame(height: 90)
+                                        .overlay(
+                                            Group {
+                                                if isImportingImage { ProgressView(importStatusText.isEmpty ? "正在读取…" : "正在读取…") }
+                                                else { Text("放入图片（不支持视频）").font(.caption).foregroundColor(.secondary) }
+                                            }
+                                        )
+                                }
+                                if isImportingImage && origPreview != nil {
+                                    RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.28))
+                                        .frame(height: 90).overlay(ProgressView().tint(.white))
+                                }
+                            }
+                            .animation(VSRAnim.snappy, value: origPreview != nil)
+                            .animation(VSRAnim.snappy, value: isImportingImage)
+
+                            if let u = inputURL, !isImportingImage {
+                                Text(u.lastPathComponent).font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             HStack(spacing: 8) {
                                 PhotosPicker(selection: $photoItem, matching: .images) {
-                                    Text("相册选图").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(.plain).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning)
+                                    Text(isImportingImage ? "读取中…" : "相册选图").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
+                                }.buttonStyle(CleanPressStyle()).cleanLiquidButton().disabled(isRunning || isImportingImage)
                                 Button { showFileImporter = true } label: {
                                     Text("文件选图").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(.plain).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning)
+                                }.buttonStyle(CleanPressStyle()).cleanLiquidButton().disabled(isRunning || isImportingImage)
+                            }
+                            if isImportingImage {
+                                HStack(spacing: 8) {
+                                    ProgressView().scaleEffect(0.75)
+                                    Text(importStatusText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                    Spacer()
+                                    Button("取消") { cancelImageImport() }.font(.caption2).buttonStyle(.plain)
+                                }
+                                .transition(.opacity.combined(with: .move(edge: .top)))
                             }
                         }.cleanCard()
 
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                HStack(spacing: 5) {
-                                    CleanChip(title: "2×", selected: scaleKey == "2") { scaleKey = "2" }
-                                    CleanChip(title: "4×", selected: scaleKey == "4") { scaleKey = "4" }
-                                    CleanChip(title: "原生", selected: scaleKey == "native") { scaleKey = "native" }
-                                }
+                                CleanChipGroup(options: scaleOptions, selection: $scaleKey)
                             }
                             HStack(spacing: 8) {
                                 Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -426,24 +624,33 @@ struct ImageUpscaleTabView: View {
                                         Text(models.first(where: { $0.id == modelId })?.title ?? "选择模型").font(.caption.weight(.semibold)).lineLimit(1)
                                         Spacer()
                                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
-                                    }.padding(.horizontal, 10).padding(.vertical, 7).background(Capsule().fill(Color.primary.opacity(0.07)))
+                                    }.padding(.horizontal, 10).padding(.vertical, 7).cleanLiquidButton()
                                 }
                             }
                         }.cleanCard()
                         .disabled(isRunning)
 
-                        Button { if !isRunning { startImageUpscale() } } label: {
-                            Text(isRunning ? "正在放大…" : "开始无损放大")
+                        Button { if isRunning { cancelToken?.cancel(); lifecycle.cancelCurrent() } else { startImageUpscale() } } label: {
+                            Text(isRunning ? "停止放大" : (otherTaskRunning ? "其他任务进行中…" : "开始无损放大"))
                                 .font(.subheadline.weight(.bold)).frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
-                                .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : (inputURL == nil ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
+                                .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
+                                .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : ((inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
                         }
-                        .buttonStyle(.plain).disabled(inputURL == nil || isRunning)
+                        .buttonStyle(CleanPressStyle())
+                        .disabled((inputURL == nil || isImportingImage || otherTaskRunning) && !isRunning)
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                if isRunning { ProgressView().scaleEffect(0.8) }
+                                Spacer()
+                                if isRunning {
+                                    Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
+                                        .contentTransition(.numericText())
+                                }
+                            }
+                            if isRunning || percent > 0 {
+                                ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
+                                    .animation(VSRAnim.gentle, value: percent)
                             }
                             if !resultInfo.isEmpty { Text(resultInfo).font(.caption2).foregroundColor(.secondary) }
                             BeforeAfterCompareView(orig: origPreview, sr: srPreview, leftTitle: "原图", rightTitle: "放大后", height: 205)
@@ -452,34 +659,34 @@ struct ImageUpscaleTabView: View {
                                     Button { saveImageToPhotos() } label: {
                                         Text(saved ? "已存相册" : "存无损 PNG 到相册")
                                             .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                            .background(Capsule().fill(Color.primary.opacity(0.09)))
-                                    }.buttonStyle(.plain)
-                                    if let u = outputURL { ShareLink(item: u) { Text("导出").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).background(Capsule().fill(Color.primary.opacity(0.09))) } }
+                                    }.buttonStyle(CleanPressStyle()).cleanLiquidButton()
+                                    if let u = outputURL { ShareLink(item: u) { Text("导出").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).cleanLiquidButton() } }
                                 }
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
                             }
                         }.cleanCard()
+                        .animation(VSRAnim.snappy, value: outputURL != nil)
                     }
-                    .padding(14).padding(.bottom, 72)
+                    .padding(14).padding(.bottom, 96)
             }
-            .background(GlassBackdrop(isRunning: isRunning))
+            .background(GlassBackdrop(isRunning: isRunning || otherTaskRunning))
             .navigationBarTitleDisplayMode(.inline)
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [UTType.image], allowsMultipleSelection: false) { res in
-                if case .success(let urls) = res, let u = urls.first { adoptImage(u) }
+                if case .success(let urls) = res, let u = urls.first { adoptImageAsync(u, copyLocal: true, displayName: u.lastPathComponent) }
             }
             .onChange(of: photoItem) { _, item in
                 guard let item = item else { return }
-                Task {
-                    if let ph = try? await item.loadTransferable(type: PickedPhoto.self) {
-                        await MainActor.run { adoptImage(ph.url) }
-                    } else {
-                        await MainActor.run { errorMsg = ImageUpscaleError.notImage.localizedDescription }
-                    }
-                }
+                // 立即清空，确保重选同一张图片依然触发；同时立刻进入可见的读取状态
+                photoItem = nil
+                importPickedImage(item)
             }
             .onAppear {
                 if !models.contains(where: { $0.id == modelId }) { modelId = models.first?.id ?? SRModelSpec.all[0].id }
-                if inputURL == nil, let p = UserDefaults.standard.string(forKey: "vsr_img_last_path"), FileManager.default.fileExists(atPath: p) {
-                    adoptImage(URL(fileURLWithPath: p), copyLocal: false)
+                if !didRestoreImage {
+                    didRestoreImage = true
+                    if inputURL == nil, let p = UserDefaults.standard.string(forKey: "vsr_img_last_path"), FileManager.default.fileExists(atPath: p) {
+                        adoptImageAsync(URL(fileURLWithPath: p), copyLocal: false)
+                    }
                 }
             }
             .sheet(isPresented: $showFull) { MaterialZoomSheet(image: srPreview ?? origPreview, title: "图片放大预览") }
@@ -489,49 +696,136 @@ struct ImageUpscaleTabView: View {
         }
     }
 
-    private func adoptImage(_ url: URL, copyLocal: Bool = true) {
-        do { _ = try ImageUpscaler.loadImage(from: url) } catch {
-            errorMsg = (error as? ImageUpscaleError)?.localizedDescription ?? error.localizedDescription
-            return
+    private func importPickedImage(_ item: PhotosPickerItem) {
+        importTask?.cancel()
+        importToken &+= 1
+        let token = importToken
+        isImportingImage = true
+        importStatusText = "正在从相册下载原图（如为 iCloud 照片需稍候）…"
+        stage = "正在读取图片…"
+        imageImportTaskStore(task: Task {
+            do {
+                guard let ph = try await item.loadTransferable(type: PickedPhoto.self) else { throw ImageUpscaleError.loadFailed }
+                guard token == importToken, !Task.isCancelled else { return }
+                adoptImageAsync(ph.url, copyLocal: false)
+            } catch {
+                guard token == importToken else { return }
+                isImportingImage = false
+                importStatusText = ""
+                stage = inputURL != nil ? "已就绪" : "待开始"
+                let nsErr = error as NSError
+                if !Task.isCancelled && !(nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError) {
+                    errorMsg = "读取照片失败：\(error.localizedDescription)"
+                }
+            }
+        })
+    }
+
+    private func imageImportTaskStore(task: Task<Void, Never>) {
+        importTask = task
+    }
+
+    private func cancelImageImport() {
+        importToken &+= 1
+        importTask?.cancel()
+        importTask = nil
+        isImportingImage = false
+        importStatusText = ""
+        stage = inputURL != nil ? "已就绪" : "待开始"
+    }
+
+    /// 全流程异步：后台线程 ImageIO 缩略解码（只做一次），不在主线程反复 loadImage / 同步 copy
+    private func adoptImageAsync(_ url: URL, copyLocal: Bool, displayName: String? = nil) {
+        importTask?.cancel()
+        importToken &+= 1
+        let token = importToken
+        isImportingImage = true
+        importStatusText = "正在解码图片预览…"
+        if inputURL == nil { stage = "正在读取图片…" }
+
+        importTask = Task {
+            do {
+                let decoded = try await Task.detached(priority: .userInitiated) {
+                    try ImageUpscaler.loadImage(from: url, maxPixel: 1200)
+                }.value
+                var destURL = url
+                if copyLocal {
+                    destURL = try await MediaStorage.importExternalFile(url, folderName: "ImageInput", stableBaseName: nil)
+                }
+                guard token == importToken, !Task.isCancelled else { return }
+                inputURL = destURL
+                origPreview = UIImage(cgImage: decoded.cg)
+                srPreview = nil; outputURL = nil; saved = false; resultInfo = ""; percent = 0
+                stage = "已就绪"
+                UserDefaults.standard.set(destURL.path, forKey: "vsr_img_last_path")
+                isImportingImage = false
+                importStatusText = ""
+            } catch {
+                guard token == importToken, !Task.isCancelled else { return }
+                isImportingImage = false
+                importStatusText = ""
+                stage = inputURL != nil ? "已就绪" : "待开始"
+                errorMsg = (error as? ImageUpscaleError)?.localizedDescription ?? "无法读取图片：\(error.localizedDescription)"
+            }
         }
-        srPreview = nil; outputURL = nil; saved = false; resultInfo = ""
-        stage = "已就绪"
-        var destURL = url
-        if copyLocal {
-            let ext = url.pathExtension.lowercased()
-            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("ImageInput", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            destURL = dir.appendingPathComponent("last_image.\(ext)")
-            try? FileManager.default.removeItem(at: destURL)
-            if (try? FileManager.default.copyItem(at: url, to: destURL)) == nil { destURL = url }
-        }
-        UserDefaults.standard.set(destURL.path, forKey: "vsr_img_last_path")
-        inputURL = destURL
-        if let l = try? ImageUpscaler.loadImage(from: destURL) { origPreview = UIImage(cgImage: l.cg) }
     }
 
     private func startImageUpscale() {
-        guard let input = inputURL, !isRunning else { return }
+        guard let input = inputURL, !isRunning, !isImportingImage else { return }
+        guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         guard let spec = models.first(where: { $0.id == modelId }) ?? models.first else { return }
         let mult: Double = scaleKey == "native" ? Double(spec.scale) : Double(scaleKey) ?? 4
-        isRunning = true; saved = false; stage = "AI 推理放大中…"
-        LiveActivityManager.shared.start(modelTitle: "图片无损放大", resolutionLabel: scaleKey == "native" ? "原生" : "\(Int(mult))×")
-        Task.detached(priority: .userInitiated) {
-            do {
-                let r = try await ImageUpscaler().upscale(imageURL: input, spec: spec, mult: mult, forceCPU: sharedVM.forceCPUStable)
-                let mb = Double(((try? FileManager.default.attributesOfItem(atPath: r.outputURL.path)[.size] as? Int64) ?? 0)) / 1048576.0
-                DispatchQueue.main.async {
-                    self.isRunning = false; self.srPreview = r.srPreview; self.outputURL = r.outputURL; self.stage = "无损放大完成"
-                    self.resultInfo = "\(r.outW)×\(r.outH) · \(String(format: "%.2f", mb)) MB（无损 PNG）"
-                    LiveActivityManager.shared.finish(percent: 100, frame: 0, total: 0, statusText: "图片放大完成")
+        let token = CancelToken()
+        cancelToken = token
+        isRunning = true; saved = false; percent = 0; stage = "准备 AI 模型…"; resultInfo = ""
+        let runUUID = UUID()
+        imageRunToken = runUUID
+        let scaleLabel = scaleKey == "native" ? "原生" : "\(Int(mult))×"
+
+        let started = lifecycle.start(
+            kind: "image",
+            title: "ZHYRS 图片放大",
+            subtitle: "准备模型…",
+            modelTitle: "ZHYRS · 图片无损放大",
+            resolutionLabel: scaleLabel,
+            finishedLabel: "图片放大完成",
+            onCancel: { token.cancel() },
+            completion: { result in
+                guard imageRunToken == runUUID else { return }
+                imageRunToken = nil
+                isRunning = false
+                cancelToken = nil
+                switch result {
+                case .success(let r):
+                    let mb = Double(((try? FileManager.default.attributesOfItem(atPath: r.outputURL.path)[.size] as? Int64) ?? 0)) / 1048576.0
+                    percent = 100
+                    origPreview = r.origPreview
+                    srPreview = r.srPreview
+                    outputURL = r.outputURL
+                    stage = "无损放大完成"
+                    resultInfo = "\(r.outW)×\(r.outH) · \(String(format: "%.2f", mb)) MB（无损 PNG）"
+                case .failure(let error):
+                    if TaskLifecycleCenter.isUserCancellation(error) {
+                        stage = "已停止"
+                        resultInfo = "已手动停止，可重新点击开始"
+                    } else {
+                        stage = "放大失败"
+                        errorMsg = error.localizedDescription
+                    }
                 }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isRunning = false; self.stage = "已停止"; self.errorMsg = error.localizedDescription
-                    LiveActivityManager.shared.finish(percent: 0, frame: 0, total: 0, statusText: "已停止")
-                }
+            },
+            operation: { progress in
+                try await ImageUpscaler().upscale(
+                    imageURL: input, spec: spec, mult: mult, forceCPU: sharedVM.forceCPUStable,
+                    cancelToken: token,
+                    onProgress: { ratio in
+                        progress(percent: ratio * 100, stage: ratio < 0.94 ? "AI 推理放大中" : "正在写入无损 PNG")
+                        Task { @MainActor in if isRunning { percent = min(99.5, ratio * 100) } }
+                    }
+                )
             }
-        }
+        )
+        if !started { isRunning = false; imageRunToken = nil; cancelToken = nil }
     }
 
     private func saveImageToPhotos() {
@@ -614,7 +908,7 @@ struct SettingsTabView: View {
                             }
                         }.cleanCard()
                     }
-                    .padding(14).padding(.bottom, 72)
+                    .padding(14).padding(.bottom, 96)
             }
             .background(GlassBackdrop(isRunning: sharedVM.isRunning))
             .navigationBarTitleDisplayMode(.inline)
