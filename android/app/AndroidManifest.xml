@@ -9,7 +9,7 @@
 
     <application
         android:allowBackup="true"
-        android:label="VideoSR超分"
+        android:label="ZHY"
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/AppTheme">
         <activity

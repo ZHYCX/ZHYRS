@@ -607,7 +607,7 @@ struct ContentView: View {
                 ToolbarItem(placement: .principal) {
                     HStack(spacing: 6) {
                         Image(systemName: "drop.fill").font(.caption)
-                        Text("VideoSR").font(.headline)
+                        Text("ZHY").font(.headline)
                     }
                     .accessibilityElement(children: .combine)
                 }
@@ -649,7 +649,7 @@ struct ContentView: View {
         }
         .onAppear {
             vm.loadCustomModels()
-            vm.appendLog("VideoSR iOS 已启动 · Liquid Glass · 支持最大 2GB 外部模型导入")
+            vm.appendLog("ZHY 已启动 · Liquid Glass · 支持最大 2GB 外部模型导入")
             let args = ProcessInfo.processInfo.arguments
             if let ii = args.firstIndex(of: "-importModel"), ii + 1 < args.count {
                 let importPath = args[ii + 1]
@@ -686,7 +686,7 @@ struct ContentView: View {
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center) {
-                Text("VideoSR")
+                Text("ZHY")
                     .font(.system(size: 27, weight: .bold, design: .rounded))
                 Spacer()
                 appearanceButton

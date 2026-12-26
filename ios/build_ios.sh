@@ -52,11 +52,11 @@ cat > "$APP/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-    <key>CFBundleDisplayName</key><string>VideoSR</string>
+    <key>CFBundleDisplayName</key><string>ZHY</string>
     <key>CFBundleExecutable</key><string>VideoSRiOS</string>
     <key>CFBundleIdentifier</key><string>com.videosr.ios</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>VideoSR</string>
+    <key>CFBundleName</key><string>ZHY</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
