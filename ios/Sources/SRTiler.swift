@@ -56,7 +56,7 @@ enum VideoSRError: LocalizedError {
         case .noVideoTrack:
             return "这个文件里没有找到视频轨道"
         case .outputTooLarge(let w, let h):
-            return "输出分辨率 \(w)×\(h) 过大（超过 1200 万像素），请改用 2 倍模型或先裁剪视频"
+            return "输出分辨率 \(w)×\(h) 过大（超过 3600 万像素），请改用 2 倍模型或先裁剪视频"
         case .writerFailed(let msg):
             return "视频编码失败：\(msg)"
         case .cancelled:
@@ -133,7 +133,7 @@ final class SRTiler {
         self.pW = max(width, tile)
         self.pH = max(height, tile)
 
-        if targetW * targetH > 16_000_000 {
+        if targetW * targetH > 36_000_000 {
             throw VideoSRError.outputTooLarge(targetW, targetH)
         }
 
