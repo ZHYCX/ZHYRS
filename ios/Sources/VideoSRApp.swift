@@ -252,6 +252,8 @@ final class VideoSRViewModel: ObservableObject {
         let outURL = outDir.appendingPathComponent("\(base)_AI超分_\(tag).mp4")
 
         appendLog("目标输出分辨率：\(targetSE == 0 ? "模型原生" : "\(targetSE)P")，模型：\(spec.title)")
+        LiveActivityManager.shared.onLog = { [weak self] s in self?.appendLog(s) }
+        LiveActivityManager.shared.start(modelTitle: spec.title, resolutionLabel: targetSE == 0 ? "原生\(spec.scale)x" : "\(targetSE)P")
 
         let engine = VideoEngine()
         self.engine = engine
@@ -279,6 +281,7 @@ final class VideoSRViewModel: ObservableObject {
                         DispatchQueue.main.async {
                             self.percent = p.percent
                             self.statsLine = String(format: "已处理 %d/%d 帧 · %.1f 帧/秒 · 预计剩余 %.0f 秒", p.frame, p.total, p.fps, p.eta)
+                            LiveActivityManager.shared.update(percent: p.percent, frame: p.frame, total: p.total, fps: p.fps, eta: p.eta, stage: self.stage)
                         }
                     },
                     onPreview: { pv in
@@ -296,6 +299,7 @@ final class VideoSRViewModel: ObservableObject {
                     self.stage = "完成"
                     self.outputURL = outURL
                     self.appendLog("全部完成，成品已生成")
+                    LiveActivityManager.shared.finish(percent: 100, frame: 0, total: 0, statusText: "超分完成")
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -303,9 +307,11 @@ final class VideoSRViewModel: ObservableObject {
                     self.stage = "已停止"
                     if let e = error as? VideoSRError, case .cancelled = e {
                         self.appendLog("任务已停止")
+                        LiveActivityManager.shared.finish(percent: self.percent, frame: 0, total: 0, statusText: "已停止")
                     } else {
                         self.errorMessage = error.localizedDescription
                         self.appendLog("处理出错：\(error.localizedDescription)")
+                        LiveActivityManager.shared.finish(percent: self.percent, frame: 0, total: 0, statusText: "已中断")
                     }
                 }
             }
@@ -545,6 +551,7 @@ struct ContentView: View {
     @State private var modelURLText = ""
     @State private var modelToDelete: SRModelSpec?
     @State private var photoItem: PhotosPickerItem?
+    @State private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
     private var preferredScheme: ColorScheme? {
         appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil)
@@ -614,6 +621,23 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(preferredScheme)
+        .onChange(of: vm.isRunning) { _, running in
+            UIApplication.shared.isIdleTimerDisabled = running
+            if running {
+                if bgTaskId == .invalid {
+                    bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "ZHYRS_SR") {
+                        UIApplication.shared.endBackgroundTask(bgTaskId)
+                        bgTaskId = .invalid
+                    }
+                }
+            } else {
+                UIApplication.shared.isIdleTimerDisabled = false
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
+            }
+        }
         .animation(VSRAnim.morph, value: vm.selectedRes)
         .animation(VSRAnim.morph, value: vm.selectedModel)
         .animation(VSRAnim.morph, value: vm.durationIndex)

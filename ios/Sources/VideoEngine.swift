@@ -131,46 +131,63 @@ final class VideoEngine {
         videoOutput.alwaysCopiesSampleData = false
         reader.add(videoOutput)
 
-        // 编码器
-        let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
+        // 编码器：超过 4K / 60fps 优先硬件 HEVC，H.264 启动失败自动回退 HEVC
         let bitrate = max(8_000_000, min(60_000_000, Int(Double(sw * sh) * Double(fps) * 0.16)))
-        let vSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: sw,
-            AVVideoHeightKey: sh,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: bitrate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-            ],
-        ]
-        let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
-        vInput.expectsMediaDataInRealTime = false
-        vInput.transform = transform
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: vInput,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: sw,
-                kCVPixelBufferHeightKey as String: sh,
-            ]
-        )
-        writer.add(vInput)
-
-        // 音频透传（不重新编码，直接复用原音轨）
-        var aInput: AVAssetWriterInput? = nil
+        var audioHint: CMFormatDescription? = nil
         if let aTrack = audioTracks.first {
-            let fmts = try await aTrack.load(.formatDescriptions)
-            let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: fmts.first)
-            aIn.expectsMediaDataInRealTime = false
-            if writer.canAdd(aIn) {
-                writer.add(aIn)
-                aInput = aIn
+            audioHint = try? (await aTrack.load(.formatDescriptions)).first
+        }
+        var preferHEVC = (sw > 3840 || sh > 3840 || Double(sw * sh) > 8_800_000 || fps > 60.0)
+        var audioFormatHint = audioHint
+
+        func setupWriter(hevc: Bool) -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
+            if FileManager.default.fileExists(atPath: output.path) { try? FileManager.default.removeItem(at: output) }
+            let w = try! AVAssetWriter(outputURL: output, fileType: .mp4)
+            let codec = hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264
+            var comp: [String: Any] = [AVVideoAverageBitRateKey: bitrate]
+            if !hevc { comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
+            let settings: [String: Any] = [
+                AVVideoCodecKey: codec,
+                AVVideoWidthKey: sw,
+                AVVideoHeightKey: sh,
+                AVVideoCompressionPropertiesKey: comp,
+            ]
+            let vi = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+            vi.expectsMediaDataInRealTime = false
+            vi.transform = transform
+            let ad = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: vi,
+                sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: sw,
+                    kCVPixelBufferHeightKey as String: sh,
+                ]
+            )
+            if w.canAdd(vi) { w.add(vi) }
+            var ai: AVAssetWriterInput? = nil
+            if let fmt = audioFormatHint {
+                let a = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: fmt)
+                a.expectsMediaDataInRealTime = false
+                if w.canAdd(a) { w.add(a); ai = a }
+            }
+            return (w, vi, ad, ai)
+        }
+
+        var (writer, vInput, adaptor, aInput) = setupWriter(hevc: preferHEVC)
+        onLog("[编码] 尝试使用 \(preferHEVC ? "HEVC (H.265)" : "H.264") 编码，目标分辨率 \(sw)×\(sh) @ \(Int(fps))fps")
+        if !writer.startWriting() {
+            let firstErr = writer.error?.localizedDescription ?? "未知原因"
+            writer.cancelWriting()
+            if !preferHEVC {
+                preferHEVC = true
+                onLog("[编码] H.264 启动失败（\(firstErr)），自动改用 HEVC 重试")
+                (writer, vInput, adaptor, aInput) = setupWriter(hevc: true)
+            }
+            guard writer.startWriting() else {
+                throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? firstErr)
             }
         }
-
-        guard writer.startWriting() else {
-            throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "无法开始写入")
-        }
+        audioFormatHint = nil
         writer.startSession(atSourceTime: .zero)
         guard reader.startReading() else {
             writer.cancelWriting()
@@ -182,78 +199,86 @@ final class VideoEngine {
 
         var idx = 0
         var lastPreview = -100
-        let previewInterval = 6
+        let previewInterval = 8
 
+        // 每帧在独立 autoreleasepool 中处理：解码器 CMSampleBuffer / CVPixelBuffer 即时释放，绝不跨帧堆积
         while !isCancelled && reader.status == .reading {
-            guard let sample = videoOutput.copyNextSampleBuffer() else { break }
-            guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-            let tFrame = Date()
+            let shouldStop: Bool = try autoreleasepool {
+                guard let sample = videoOutput.copyNextSampleBuffer() else { return true }
+                guard let pb = CMSampleBufferGetImageBuffer(sample) else { return false }
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                let tFrame = Date()
 
-            CVPixelBufferLockBaseAddress(pb, .readOnly)
-            guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else {
-                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-                continue
-            }
-            let bpr = CVPixelBufferGetBytesPerRow(pb)
-            let srBytes = tiler.upscale(bgra: base, bytesPerRow: bpr)
-            idx += 1
-
-            // 预览图（每 6 帧或首帧生成一次）
-            if idx == 1 || idx - lastPreview >= previewInterval {
-                lastPreview = idx
-                if let preview = Self.makePreviews(
-                    origBase: base, origW: w, origH: h, origBpr: bpr,
-                    srBytes: srBytes, srW: sw, srH: sh
-                ) {
-                    onPreview(preview)
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else {
+                    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                    return false
                 }
-            }
-            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                let bpr = CVPixelBufferGetBytesPerRow(pb)
+                let srBytes = tiler.upscale(bgra: base, bytesPerRow: bpr)
+                idx += 1
 
-            // 写入编码器
-            while !vInput.isReadyForMoreMediaData && writer.status == .writing {
-                usleep(2000)
-            }
-            guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
-                throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器异常退出")
-            }
-            var outPB: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
-            guard let opb = outPB else {
-                throw VideoSRError.writerFailed("无法分配输出像素缓冲")
-            }
-            CVPixelBufferLockBaseAddress(opb, [])
-            if let dst = CVPixelBufferGetBaseAddress(opb)?.assumingMemoryBound(to: UInt8.self) {
-                let dstBpr = CVPixelBufferGetBytesPerRow(opb)
-                srBytes.withUnsafeBufferPointer { src in
-                    guard let sb = src.baseAddress else { return }
-                    let rowBytes = sw * 4
-                    for r in 0..<sh {
-                        memcpy(dst + r * dstBpr, sb + r * rowBytes, rowBytes)
+                // 预览图（首帧 + 每 8 帧，直接采样小图生成，避免复制全尺寸大图）
+                if idx == 1 || idx - lastPreview >= previewInterval {
+                    lastPreview = idx
+                    if let preview = Self.makePreviews(
+                        origBase: base, origW: w, origH: h, origBpr: bpr,
+                        srBytes: srBytes, srW: sw, srH: sh
+                    ) {
+                        onPreview(preview)
                     }
                 }
-            }
-            CVPixelBufferUnlockBaseAddress(opb, [])
-            adaptor.append(opb, withPresentationTime: pts)
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
 
-            let elapsed = Date().timeIntervalSince(tStart)
-            let avgFps = elapsed > 0 ? Double(idx) / elapsed : 0
-            let eta = (totalFrames > idx && avgFps > 0) ? Double(totalFrames - idx) / avgFps : 0
-            let frameMs = Date().timeIntervalSince(tFrame) * 1000
-            if idx == 1 || idx % 2 == 0 {
-                onProgress(SRProgress(
-                    frame: idx, total: totalFrames,
-                    fps: avgFps, frameMs: frameMs,
-                    percent: min(99.9, Double(idx) * 100.0 / Double(totalFrames)),
-                    eta: eta, elapsed: elapsed
-                ))
+                // 写入编码器
+                while !vInput.isReadyForMoreMediaData && writer.status == .writing {
+                    usleep(2000)
+                }
+                guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
+                    throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器异常退出")
+                }
+                var outPB: CVPixelBuffer?
+                let poolRet = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB)
+                guard poolRet == kCVReturnSuccess, let opb = outPB else {
+                    throw VideoSRError.writerFailed("无法分配输出像素缓冲（状态码 \(poolRet)）")
+                }
+                CVPixelBufferLockBaseAddress(opb, [])
+                if let dst = CVPixelBufferGetBaseAddress(opb)?.assumingMemoryBound(to: UInt8.self) {
+                    let dstBpr = CVPixelBufferGetBytesPerRow(opb)
+                    srBytes.withUnsafeBufferPointer { src in
+                        guard let sb = src.baseAddress else { return }
+                        let rowBytes = min(sw * 4, dstBpr)
+                        for r in 0..<sh {
+                            memcpy(dst + r * dstBpr, sb + r * rowBytes, rowBytes)
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(opb, [])
+                adaptor.append(opb, withPresentationTime: pts)
+
+                let elapsed = Date().timeIntervalSince(tStart)
+                let avgFps = elapsed > 0 ? Double(idx) / elapsed : 0
+                let eta = (totalFrames > idx && avgFps > 0) ? Double(totalFrames - idx) / avgFps : 0
+                let frameMs = Date().timeIntervalSince(tFrame) * 1000
+                if idx == 1 || idx % 2 == 0 {
+                    onProgress(SRProgress(
+                        frame: idx, total: totalFrames,
+                        fps: avgFps, frameMs: frameMs,
+                        percent: min(99.9, Double(idx) * 100.0 / Double(totalFrames)),
+                        eta: eta, elapsed: elapsed
+                    ))
+                }
+                if idx == 1 || idx % 15 == 0 {
+                    let freeGB = Double(os_proc_available_memory()) / 1_000_000_000.0
+                    onLog(String(format: "[AI 推理] 第 %d/%@ 帧完成 | 本帧 %.0fms（%d 瓦片）| 平均 %.2f 帧/秒 | 剩余可用内存额度约 %.2fGB",
+                                 idx, totalFrames > 0 ? "\(totalFrames)" : "?", frameMs, tiler.tileCount, avgFps, freeGB))
+                }
+                return false
             }
-            if idx == 1 || idx % 15 == 0 {
-                onLog(String(format: "[AI 推理] 第 %d/%@ 帧完成 | 本帧 %.0fms（%d 瓦片）| 平均 %.2f 帧/秒 | 预计剩余 %.0f 秒",
-                             idx, totalFrames > 0 ? "\(totalFrames)" : "?", frameMs, tiler.tileCount, avgFps, eta))
-            }
+            if shouldStop { break }
         }
+        let remainGB = Double(os_proc_available_memory()) / 1_000_000_000.0
+        onLog(String(format: "[内存] 推理结束时进程剩余可用额度约 %.2f GB", remainGB))
 
         if isCancelled {
             reader.cancelReading()
@@ -296,82 +321,88 @@ final class VideoEngine {
         onLog("[完成] 已处理 \(idx) 帧，输出文件：\(output.lastPathComponent)（\(String(format: "%.1f", Date().timeIntervalSince(tStart))) 秒）")
     }
 
-    // MARK: - 预览图生成
+    // MARK: - 预览图生成（直接从像素采样缩略图，零全尺寸大图副本）
 
-    private static func bgraImage(base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int) -> CGImage? {
-        let data = Data(bytes: base, count: bytesPerRow * height)
+    private static func makeSampledImage(
+        base: UnsafePointer<UInt8>, bpr: Int, sx: Int, sy: Int, sw: Int, sh: Int, outW: Int, outH: Int
+    ) -> CGImage? {
+        guard outW > 0, outH > 0, sw > 0, sh > 0 else { return nil }
+        var pixels = [UInt8](repeating: 255, count: outW * outH * 4)
+        let stepX = Double(sw) / Double(outW)
+        let stepY = Double(sh) / Double(outH)
+        pixels.withUnsafeMutableBufferPointer { buf in
+            let dst = buf.baseAddress!
+            for y in 0..<outH {
+                let fy = Double(sy) + (Double(y) + 0.5) * stepY - 0.5
+                let y0 = max(0, min(sy + sh - 1, Int(floor(fy))))
+                let y1 = min(sy + sh - 1, y0 + 1)
+                let wy = max(0, min(1, fy - Double(y0)))
+                let r0 = base + y0 * bpr, r1 = base + y1 * bpr
+                for x in 0..<outW {
+                    let fx = Double(sx) + (Double(x) + 0.5) * stepX - 0.5
+                    let x0 = max(0, min(sx + sw - 1, Int(floor(fx))))
+                    let x1 = min(sx + sw - 1, x0 + 1)
+                    let wx = max(0, min(1, fx - Double(x0)))
+                    let p00 = r0 + x0 * 4, p01 = r0 + x1 * 4
+                    let p10 = r1 + x0 * 4, p11 = r1 + x1 * 4
+                    let di = (y * outW + x) * 4
+                    for c in 0..<3 {
+                        let top = Double(p00[c]) * (1 - wx) + Double(p01[c]) * wx
+                        let bot = Double(p10[c]) * (1 - wx) + Double(p11[c]) * wx
+                        let v = top * (1 - wy) + bot * wy
+                        dst[di + c] = UInt8(max(0, min(255, v + 0.5)))
+                    }
+                    dst[di + 3] = 255
+                }
+            }
+        }
+        let data = Data(pixels)
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         return CGImage(
-            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+            width: outW, height: outH, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: outW * 4, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: info, provider: provider, decode: nil,
             shouldInterpolate: true, intent: .defaultIntent
         )
-    }
-
-    private static func bgraImage(bytes: [UInt8], width: Int, height: Int) -> CGImage? {
-        return bytes.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return nil }
-            return bgraImage(base: base, width: width, height: height, bytesPerRow: width * 4)
-        }
-    }
-
-    private static func resized(_ img: CGImage, to w: Int, to h: Int, nearest: Bool = false) -> CGImage? {
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-        ctx.interpolationQuality = nearest ? .none : .high
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return ctx.makeImage()
-    }
-
-    private static func cropped(_ img: CGImage, rect: CGRect) -> CGImage? {
-        img.cropping(to: rect)
     }
 
     private static func makePreviews(
         origBase: UnsafePointer<UInt8>, origW: Int, origH: Int, origBpr: Int,
         srBytes: [UInt8], srW: Int, srH: Int
     ) -> PreviewImages? {
-        guard let origImg = bgraImage(base: origBase, width: origW, height: origH, bytesPerRow: origBpr),
-              let srImg = bgraImage(bytes: srBytes, width: srW, height: srH) else { return nil }
+        autoreleasepool {
+            let thumbW = 560
+            let thumbH = max(2, Int(Double(origH) * Double(thumbW) / Double(origW)))
+            guard let origThumb = makeSampledImage(base: origBase, bpr: origBpr, sx: 0, sy: 0, sw: origW, sh: origH, outW: thumbW, outH: thumbH) else { return nil }
 
-        // 整帧缩略图（宽 720 展示）
-        let thumbW = 720
-        let thumbH = max(2, Int(Double(origH) * Double(thumbW) / Double(origW)))
-        let origThumb = resized(origImg, to: thumbW, to: thumbH) ?? origImg
-        let srThumb = resized(srImg, to: thumbW, to: thumbH) ?? srImg
+            return srBytes.withUnsafeBufferPointer { sbuf -> PreviewImages? in
+                guard let sb = sbuf.baseAddress else { return nil }
+                guard let srThumb = makeSampledImage(base: sb, bpr: srW * 4, sx: 0, sy: 0, sw: srW, sh: srH, outW: thumbW, outH: thumbH) else { return nil }
 
-        // 局部细节对比：取中心区域，原图最近邻放大到与 SR 同尺寸
-        let cw = max(32, min(240, origW / 2))
-        let ch = max(32, min(180, origH / 2))
-        let cx = (origW - cw) / 2
-        let cy = max(0, (origH - ch) / 2 - origH / 10)
-        let rw = Double(srW) / Double(origW), rh = Double(srH) / Double(origH)
-        let dW = max(16, Int(Double(cw) * rw))
-        let dH = max(16, Int(Double(ch) * rh))
-        var cropOrigImg: CGImage? = nil
-        var cropSrImg: CGImage? = nil
-        if let oc = origImg.cropping(to: CGRect(x: cx, y: cy, width: cw, height: ch)) {
-            cropOrigImg = resized(oc, to: dW, to: dH, nearest: true)
+                // 1:1 细节裁切：左右两张生成完全相同的尺寸，滑块对比严丝合缝
+                let cw = max(32, min(200, origW / 2))
+                let ch = max(32, min(160, origH / 2))
+                let cx = (origW - cw) / 2
+                let cy = max(0, (origH - ch) / 2 - origH / 10)
+                let rw = Double(srW) / Double(origW), rh = Double(srH) / Double(origH)
+                let outCW = max(64, min(360, cw))
+                let outCH = max(64, min(270, ch))
+                let sCropW = max(16, min(srW, Int(Double(cw) * rw)))
+                let sCropH = max(16, min(srH, Int(Double(ch) * rh)))
+                let sx = max(0, min(srW - sCropW, Int(Double(cx) * rw)))
+                let sy = max(0, min(srH - sCropH, Int(Double(cy) * rh)))
+
+                let co = makeSampledImage(base: origBase, bpr: origBpr, sx: cx, sy: cy, sw: cw, sh: ch, outW: outCW, outH: outCH)
+                let cs = makeSampledImage(base: sb, bpr: srW * 4, sx: sx, sy: sy, sw: sCropW, sh: sCropH, outW: outCW, outH: outCH)
+
+                return PreviewImages(
+                    origFull: UIImage(cgImage: origThumb),
+                    srFull: UIImage(cgImage: srThumb),
+                    cropOrig: co.map(UIImage.init) ?? UIImage(cgImage: origThumb),
+                    cropSr: cs.map(UIImage.init) ?? UIImage(cgImage: srThumb)
+                )
+            }
         }
-        let sx = Int(Double(cx) * rw)
-        let sy = Int(Double(cy) * rh)
-        let sCropW = max(16, min(dW, srW - sx))
-        let sCropH = max(16, min(dH, srH - sy))
-        if let sc = srImg.cropping(to: CGRect(x: sx, y: sy, width: sCropW, height: sCropH)) {
-            cropSrImg = resized(sc, to: min(480, sCropW), to: min(480, sCropH)) ?? sc
-        }
-        let cropOrigFinal = cropOrigImg.flatMap { resized($0, to: min(480, dW), to: min(480, dH), nearest: true) }
-
-        return PreviewImages(
-            origFull: UIImage(cgImage: origThumb),
-            srFull: UIImage(cgImage: srThumb),
-            cropOrig: UIImage(cgImage: cropOrigFinal ?? origThumb),
-            cropSr: UIImage(cgImage: cropSrImg ?? srThumb)
-        )
     }
 }
