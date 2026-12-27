@@ -654,6 +654,13 @@ struct MacSettingsView: View {
 
     @State private var showProSheet = false
 
+    private var versionDisplayText: String {
+        let name = proUnlocked ? "ZHYRsPro" : "ZHYRS"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.3"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "10"
+        return name + " " + ver + " (" + build + ")"
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -700,7 +707,7 @@ struct MacSettingsView: View {
                 }.macGlassPanel()
 
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack { Text("版本").foregroundColor(.secondary); Spacer(); Text("ZHYRsPro 1.3.0 (7)").monospacedDigit() }
+                    HStack { Text("版本").foregroundColor(.secondary); Spacer(); Text(versionDisplayText).monospacedDigit() }
                     HStack { Text("推理引擎").foregroundColor(.secondary); Spacer(); Text("CoreML + Apple Neural Engine（完全本地离线）") }
                     HStack { Text("媒体封装").foregroundColor(.secondary); Spacer(); Text("内置便携 ffmpeg").lineLimit(1) }
                     HStack { Text("输出位置").foregroundColor(.secondary); Spacer(); Text("完成后自动复制到桌面") }
@@ -816,6 +823,7 @@ struct MacComboSRView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         Button("选择视频…") { showFileImporter = true }
+                            .buttonStyle(.plain)
                             .macGlassBtn(prominent: false)
                         Text(runner.inputURL?.lastPathComponent ?? "拖拽或选择视频文件（支持 mp4 / mov / mkv 等）")
                             .font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
@@ -830,7 +838,7 @@ struct MacComboSRView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [6, 4]))
-                            .foregroundColor(dropTargeted ? Color.accentColor : Color.primary.opacity(0.12))
+                            .foregroundColor(dropTargeted ? Color.primary : Color.primary.opacity(0.12))
                     )
                     .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
                         guard let p = providers.first else { return false }

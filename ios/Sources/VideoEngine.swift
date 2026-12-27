@@ -67,7 +67,7 @@ final class VideoEngine {
     static func resolveSizing(sourceW: Int, sourceH: Int, scale: Int, targetShortEdge: Int) -> (inW: Int, inH: Int, outW: Int, outH: Int) {
         let w = max(2, sourceW), h = max(2, sourceH), scale = max(1, scale)
         if targetShortEdge > 0 {
-            var inSE = max(8, Int((Double(targetShortEdge) / Double(scale)).rounded()))
+            let inSE = max(8, Int((Double(targetShortEdge) / Double(scale)).rounded()))
             func computeDims(_ se: Int) -> (inW: Int, inH: Int, outW: Int, outH: Int) {
                 let idealInW: Int, idealInH: Int
                 if w >= h {
@@ -92,32 +92,19 @@ final class VideoEngine {
                 }
                 return (iw, ih, ow & ~1, oh & ~1)
             }
-            var d = computeDims(inSE)
-            var guardN = 0
-            while d.outW * d.outH > 16_000_000 && guardN < 60 {
-                inSE = max(8, Int(Double(inSE) * 0.95))
-                d = computeDims(inSE)
-                guardN += 1
+            let d = computeDims(inSE)
+            // 铁律：像素超限只提示，绝不缩小用户设定的目标尺寸
+            if d.outW * d.outH > 16_000_000 {
+                print("[ZHYRS 提示] 输出尺寸 \(d.outW)×\(d.outH) 较大，按用户设定继续执行")
             }
             return (d.inW, d.inH, max(2, d.outW & ~1), max(2, d.outH & ~1))
         } else {
-            var se = min(min(w, h), 720)
-            func nativeDims(_ s: Int) -> (Int, Int) {
-                if w >= h { return (max(8, Int((Double(w) * Double(s) / Double(h)).rounded())), s) }
-                return (s, max(8, Int((Double(h) * Double(s) / Double(w)).rounded())))
+            // 原生倍率：完整源尺寸直接推理，模型原生放大，不压输入或输出尺寸
+            let ow = (w * scale) & ~1, oh = (h * scale) & ~1
+            if ow * oh > 16_000_000 {
+                print("[ZHYRS 提示] 原生倍率输出约 \(Double(ow * oh) / 1e6)MP，按原设定继续执行")
             }
-            var dd = nativeDims(se)
-            while dd.0 * dd.1 > 1_000_000 || (dd.0 * scale) * (dd.1 * scale) > 16_000_000 {
-                se = max(16, Int(Double(se) * 0.92))
-                dd = nativeDims(se)
-            }
-            var iw = min(w, dd.0), ih = min(h, dd.1)
-            var ow = (iw * scale) & ~1, oh = (ih * scale) & ~1
-            while ow * oh > 16_000_000 {
-                iw = max(8, Int(Double(iw) * 0.92)); ih = max(8, Int(Double(ih) * 0.92))
-                ow = (iw * scale) & ~1; oh = (ih * scale) & ~1
-            }
-            return (iw, ih, max(2, ow), max(2, oh))
+            return (w, h, max(2, ow), max(2, oh))
         }
     }
 

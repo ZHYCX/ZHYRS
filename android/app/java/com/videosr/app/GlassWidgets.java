@@ -40,44 +40,19 @@ public class GlassWidgets {
         public GlassLensDrawable(boolean night) { this.night = night; }
         @Override public void draw(Canvas c) {
             Rect b = getBounds();
-            float w = b.width(), h = b.height();
-            if (w < 4 || h < 4) return;
-            float r = h * 0.5f;
-            float densityScale = h / 40f;
-            // 分层柔和投影（纯几何半透明圆角矩形，兼容硬件加速，不依赖软件层模糊）
-            float[] dys = {5f, 3.5f, 2f};
-            int[] sAlphas = {10, 14, 18};
-            for (int i = 0; i < 3; i++) {
-                rf.set(b.left - i * 1.2f * densityScale, b.top + dys[i] * densityScale,
-                        b.right + i * 1.2f * densityScale, b.bottom + dys[i] * densityScale);
-                p.setShader(null);
-                p.setStyle(Paint.Style.FILL);
-                p.setColor(Color.argb(sAlphas[i], 0, 0, 0));
-                c.drawRoundRect(rf, r, r, p);
-            }
-            // 玻璃主体渐变
-            rf.set(b.left, b.top, b.right, b.bottom);
-            Shader grad = night
-                    ? new LinearGradient(0, b.top, 0, b.bottom, new int[]{0xF23A3C49, 0xEB242530, 0xF01A1B23}, null, Shader.TileMode.CLAMP)
-                    : new LinearGradient(0, b.top, 0, b.bottom, new int[]{0xFEFFFFFF, 0xF6F9FCFF, 0xF0F2F6FC}, null, Shader.TileMode.CLAMP);
-            p.setShader(grad);
+            if (b.width() < 4 || b.height() < 4) return;
+            float r = b.height() * 0.5f;
+            float ds = b.height() / 44f;
+            rf.set(b.left, b.top + 2.2f * ds, b.right, b.bottom + 2.2f * ds);
+            p.setShader(null); p.setStyle(Paint.Style.FILL); p.setColor(night ? 0x33000000 : 0x18000000);
             c.drawRoundRect(rf, r, r, p);
-            p.setShader(null);
-            // 顶部液态内侧高光弧（带透明渐变的描边）
-            float inset = Math.max(1.5f, 1.2f * densityScale);
-            rf.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1.4f, 1.4f * densityScale));
-            p.setShader(new LinearGradient(0, b.top, 0, b.bottom,
-                    night ? new int[]{0x9AFFFFFF, 0x30FFFFFF, 0x12FFFFFF} : new int[]{0xFFFFFFFF, 0x90FFFFFF, 0x45BFC9D8},
-                    null, Shader.TileMode.CLAMP));
-            c.drawRoundRect(rf, r, r, p);
-            p.setShader(null);
-            // 外侧细轮廓
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, 0.8f * densityScale));
-            p.setColor(night ? 0x38FFFFFF : 0x26000000);
             rf.set(b.left, b.top, b.right, b.bottom);
+            p.setColor(night ? 0xFF2E2E32 : 0xFFFFFFFF);
+            c.drawRoundRect(rf, r, r, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, 0.8f * ds));
+            p.setColor(night ? 0x26FFFFFF : 0x0D000000);
+            rf.set(b.left + 0.6f, b.top + 0.6f, b.right - 0.6f, b.bottom - 0.6f);
             c.drawRoundRect(rf, r, r, p);
             p.setStyle(Paint.Style.FILL);
         }
@@ -94,29 +69,16 @@ public class GlassWidgets {
         public GlassTrackBgDrawable(boolean night) { this.night = night; }
         @Override public void draw(Canvas c) {
             Rect b = getBounds();
-            float w = b.width(), h = b.height();
-            if (w < 4 || h < 4) return;
-            float r = h * 0.5f;
+            if (b.width() < 4 || b.height() < 4) return;
+            float r = b.height() * 0.5f;
             rf.set(b.left, b.top, b.right, b.bottom);
             p.setStyle(Paint.Style.FILL);
-            p.setShader(new LinearGradient(0, b.top, 0, b.bottom,
-                    night ? new int[]{0x22FFFFFF, 0x14FFFFFF} : new int[]{0x14FFFFFF, 0x14000000},
-                    null, Shader.TileMode.CLAMP));
+            p.setColor(night ? 0xFF1A1A1E : 0xFFF2F2F7);
             c.drawRoundRect(rf, r, r, p);
-            p.setShader(null);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, h * 0.025f));
-            p.setShader(new LinearGradient(0, b.top, 0, b.bottom,
-                    night ? new int[]{0x42FFFFFF, 0x18FFFFFF} : new int[]{0xCCFFFFFF, 0x30FFFFFF},
-                    null, Shader.TileMode.CLAMP));
-            rf.set(b.left + 1, b.top + 1, b.right - 1, b.bottom - 1);
-            c.drawRoundRect(rf, r, r, p);
-            p.setShader(null);
-            p.setStyle(Paint.Style.FILL);
         }
         @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
         @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
-        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.OPAQUE; }
     }
 
     /** 玻璃胶囊轨道背景（用于 LayerDrawable）。 */
@@ -137,31 +99,29 @@ public class GlassWidgets {
         @Override public int getIntrinsicHeight() { return Math.round(28 * d); }
         @Override public void draw(Canvas c) {
             Rect b = getBounds();
-            float cx = b.centerX(), cy = b.centerY(), rad = 10.5f * d;
-            // 柔影
+            float cx = b.centerX(), cy = b.centerY(), rad = 10.8f * d;
+            // 玻璃球悬浮柔影
             p.setShader(null);
-            p.setColor(0x1C000000); c.drawCircle(cx, cy + 2.4f * d, rad + 1.0f * d, p);
-            p.setColor(0x22000000); c.drawCircle(cx, cy + 1.2f * d, rad, p);
-            // 球体主渐变
-            p.setShader(new RadialGradient(cx - 3.5f * d, cy - 4.5f * d, rad * 1.65f,
-                    new int[]{0xFFFFFFFF, 0xFCF5F8FF, 0xEBD2DBEC}, null, Shader.TileMode.CLAMP));
+            p.setColor(0x14001E44); c.drawCircle(cx, cy + 2.2f * d, rad + 0.8f * d, p);
+            // 清透玻璃球体（折射高光 + 冷蓝环境反射）
+            p.setShader(new RadialGradient(cx - 3.5f * d, cy - 4.5f * d, rad * 1.7f,
+                    new int[]{0xFFFFFFFF, night ? 0xFFE8E8EC : 0xFFFFFFFF, night ? 0xFFCFCFD6 : 0xFFECECEF}, null, Shader.TileMode.CLAMP));
             c.drawCircle(cx, cy, rad, p);
             p.setShader(null);
             // 高光斑
             p.setColor(0xFFFFFFFF);
-            c.drawOval(new RectF(cx - 6.8f * d, cy - 7.6f * d, cx - 1.2f * d, cy - 3.6f * d), p);
-            // 底部反光弧
+            c.drawOval(new RectF(cx - 6.5f * d, cy - 7.4f * d, cx - 1.0f * d, cy - 3.8f * d), p);
+            // 底部亮弧与折光外圈
             p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(1.6f * d);
-            p.setColor(0xB8FFFFFF);
-            c.drawArc(new RectF(cx - rad + 3f*d, cy - rad + 3f*d, cx + rad - 3f*d, cy + rad - 3f*d), 25f, 130f, false, p);
-            // 外圈折射亮边与细轮廓
             p.setStrokeWidth(1.5f * d);
-            p.setColor(0xF2FFFFFF);
+            p.setColor(0xD8FFFFFF);
+            c.drawArc(new RectF(cx - rad + 3f*d, cy - rad + 3f*d, cx + rad - 3f*d, cy + rad - 3f*d), 22f, 136f, false, p);
+            p.setStrokeWidth(1.2f * d);
+            p.setColor(0xF0FFFFFF);
             c.drawCircle(cx, cy, rad - 0.7f * d, p);
-            p.setStrokeWidth(0.9f * d);
-            p.setColor(night ? 0x55000000 : 0x42000000);
-            c.drawCircle(cx, cy, rad + 0.3f * d, p);
+            p.setStrokeWidth(0.7f * d);
+            p.setColor(night ? 0x55FFFFFF : 0x2E1A4B7A);
+            c.drawCircle(cx, cy, rad + 0.2f * d, p);
             p.setStyle(Paint.Style.FILL);
         }
         @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
@@ -179,18 +139,18 @@ public class GlassWidgets {
         sb.setBackgroundTintList(null);
         sb.setSplitTrack(false);
         sb.setThumb(new GlassThumb(night, d));
-        int ins = Math.round(5 * d);
+        int ins = Math.round(6 * d);
         android.graphics.drawable.Drawable bgLayer = new android.graphics.drawable.InsetDrawable(
-                pillBg(night ? 0x3AFFFFFF : 0x21000000, night ? 0x26FFFFFF : 0x16000000, 99f), 0, ins, 0, ins);
+                pillBg(night ? 0x30FFFFFF : 0x26000000, night ? 0x22FFFFFF : 0x1C000000, 99f), 0, ins, 0, ins);
         android.graphics.drawable.ClipDrawable progLayer = new android.graphics.drawable.ClipDrawable(
                 new android.graphics.drawable.InsetDrawable(
-                        pillBg(night ? 0xFF9AA2C8 : 0xFF3D4058, night ? 0xFF6C7394 : 0xFF20222C, 99f), 0, ins, 0, ins),
+                        pillBg(night ? 0xFFEDEDF0 : 0xFF1A1A1C, night ? 0xFFFFFFFF : 0xFF000000, 99f), 0, ins, 0, ins),
                 android.view.Gravity.LEFT, android.graphics.drawable.ClipDrawable.HORIZONTAL);
         android.graphics.drawable.LayerDrawable ld = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{bgLayer, progLayer});
         ld.setId(0, android.R.id.background);
         ld.setId(1, android.R.id.progress);
         sb.setProgressDrawable(ld);
-        sb.post(() -> { int p = sb.getProgress(); sb.setProgress(p > 0 ? p : p, false); ld.findDrawableByLayerId(android.R.id.progress).setLevel(sb.getMax() > 0 ? Math.round(sb.getProgress() * 10000f / sb.getMax()) : 0); sb.invalidate(); });
+        sb.post(() -> { int p = sb.getProgress(); ld.findDrawableByLayerId(android.R.id.progress).setLevel(sb.getMax() > 0 ? Math.round(p * 10000f / sb.getMax()) : 0); sb.invalidate(); });
         sb.setMinimumHeight(Math.round(34 * d));
         sb.setPadding(0, 0, 0, 0);
         sb.invalidate();
@@ -216,6 +176,7 @@ public class GlassWidgets {
         ViewGroup g = (ViewGroup) rootView;
         if (!(rootView instanceof GlassSegBar) && isChipRow(rootView) && g.getChildCount() > 0) {
             android.view.ViewParent vp = rootView.getParent();
+            if (vp instanceof GlassSegBar) return;
             if (vp instanceof ViewGroup) {
                 ViewGroup parent = (ViewGroup) vp;
                 int idx = parent.indexOfChild(rootView);

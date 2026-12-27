@@ -5,7 +5,7 @@ struct ZhyrsBrandText: View {
     @AppStorage("pro_unlocked") private var proUnlocked = false
     var body: some View {
         Text(proUnlocked ? "ZHYRsPro" : "ZHYRS")
-            .font(.system(size: 25, weight: .bold, design: .rounded))
+            .font(.system(size: 30, weight: .bold))
     }
 }
 

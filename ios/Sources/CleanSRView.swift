@@ -7,11 +7,11 @@ struct CleanPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         // 轻量缩放+透明度变换（不使用 .interactive() 玻璃形变，不会双重形变）
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1)
-            .opacity(configuration.isPressed ? 0.9 : 1)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.92 : 1)
             .animation(configuration.isPressed
-                ? Animation.spring(response: 0.18, dampingFraction: 0.85)
-                : Animation.spring(response: 0.32, dampingFraction: 0.52), value: configuration.isPressed)
+                ? Animation.spring(response: 0.16, dampingFraction: 0.88)
+                : Animation.spring(response: 0.38, dampingFraction: 0.62), value: configuration.isPressed)
     }
 }
 
@@ -26,13 +26,13 @@ struct CleanChip: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundColor(selected ? (cs == .dark ? Color.black : Color.white) : .primary)
+                .foregroundColor(selected ? Color(uiColor: .systemBackground) : .primary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
                 .contentShape(Capsule())
         }
         .buttonStyle(CleanPressStyle())
-        .background(Capsule().fill(selected ? (cs == .dark ? Color.white : Color.black) : Color.primary.opacity(0.06)))
+        .background(Capsule().fill(selected ? Color.primary : Color.primary.opacity(0.07)))
         .animation(VSRAnim.snappy, value: selected)
     }
 }
@@ -48,11 +48,11 @@ private struct CleanLiquidButtonMod: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *), !lowPowerUI {
-            content.glassEffect(.regular.tint(Color.primary.opacity(0.06)), in: Capsule())
+            content.glassEffect(.regular, in: Capsule())
         } else {
             content
-                .background(Capsule().fill(Color.primary.opacity(0.08)))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6))
+                .background(Capsule().fill(.ultraThinMaterial))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.7))
         }
     }
 }
@@ -89,7 +89,6 @@ struct UploadMediaButtons: View {
                     if isImporting {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(cs == .dark ? Color.black : Color.white)
                     } else {
                         Image(systemName: primaryIcon)
                             .font(.system(size: 14, weight: .semibold))
@@ -99,13 +98,10 @@ struct UploadMediaButtons: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
-                .foregroundColor(cs == .dark ? Color.black : Color.white)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(Capsule().fill(cs == .dark ? Color.white : Color.black))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: Color.black.opacity(cs == .dark ? 0.25 : 0.12), radius: 6, x: 0, y: 2)
+                .frame(height: 48)
                 .contentShape(Capsule())
+                .vsrApplePrimaryGlass(enabled: !isDisabled)
             }
             .buttonStyle(CleanPressStyle())
             .disabled(isDisabled)
@@ -117,8 +113,8 @@ struct UploadMediaButtons: View {
                     Image(systemName: "folder").font(.system(size: 13, weight: .medium))
                     Text("文件").font(.subheadline.weight(.semibold))
                 }
-                .frame(width: 94)
-                .padding(.vertical, 13)
+                .frame(width: 96)
+                .frame(height: 48)
                 .contentShape(Capsule())
             }
             .buttonStyle(CleanPressStyle())
@@ -131,14 +127,9 @@ struct UploadMediaButtons: View {
 
 /// 分段选项：单一选中胶囊通过 matchedGeometryEffect 连续滑动，文字色统一避免滑移途中黑白跳变
 private struct CleanChipGlassMod: ViewModifier {
+    @Environment(\.colorScheme) private var cs
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(Color.primary.opacity(0.04)), in: Capsule())
-        } else {
-            content
-                .background(Capsule().fill(Color.primary.opacity(0.045)))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5))
-        }
+        content.background(Capsule().fill(Color.primary.opacity(cs == .dark ? 0.13 : 0.065)))
     }
 }
 
@@ -146,129 +137,100 @@ struct CleanChipGroup: View {
     let options: [CleanChipOption]
     @Binding var selection: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
-    @State private var groupWidth: CGFloat = 0
-    @Namespace private var pillNS
+    @Environment(\.colorScheme) private var cs
+    @State private var dragCenterX: CGFloat = 0
+    @State private var draggingLens = false
+    @State private var lensStretch: CGFloat = 0
 
     private var lensSpring: Animation {
-        reduceMotion ? Animation.easeOut(duration: 0.15) : Animation.interpolatingSpring(mass: 0.85, stiffness: 260, damping: 22, initialVelocity: 0)
+        reduceMotion ? .easeOut(duration: 0.15) : .interpolatingSpring(mass: 0.86, stiffness: 330, damping: 23, initialVelocity: 0)
     }
 
-    private var liquidSpring: Animation {
-        reduceMotion ? Animation.easeOut(duration: 0.15) : Animation.spring(response: 0.44, dampingFraction: 0.68)
+    private func pulseLensStretch() {
+        guard !reduceMotion else { return }
+        withAnimation(.easeOut(duration: 0.12)) { lensStretch = 0.16 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+            withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { lensStretch = 0 }
+        }
     }
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, *), !lowPowerUI {
-                liquidGroupContent
-            } else {
-                groupContent
-            }
-        }
-    }
+        GeometryReader { geo in
+            let n = max(1, options.count)
+            let pad: CGFloat = 3
+            let spacing: CGFloat = 2
+            let innerW = max(1, geo.size.width - pad * 2)
+            let slotW = max(12, (innerW - CGFloat(n - 1) * spacing) / CGFloat(n))
+            let strideW = slotW + spacing
+            let selIdxOpt = options.firstIndex(where: { $0.id == selection })
+            let selIdx = max(0, selIdxOpt ?? 0)
+            let slotCenter = pad + slotW * 0.5 + CGFloat(selIdx) * strideW
+            let lensW = max(12, slotW)
+            let centerX = draggingLens ? dragCenterX : slotCenter
 
-    @available(iOS 26.0, *)
-    private var liquidGroupContent: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 4) {
-                ForEach(options) { opt in
-                    let isSelected = selection == opt.id
-                    Button {
-                        withAnimation(liquidSpring) { selection = opt.id }
-                    } label: {
-                        Text(opt.title)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(isSelected ? Color.primary : Color.primary.opacity(0.78))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .padding(.horizontal, 4)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(CleanPressStyle())
-                    .modifier(IOSLiquidLensMod(selected: isSelected, ns: pillNS, lensID: "chipLiquidLens"))
-                }
-            }
-            .contentShape(Capsule())
-            .background(GeometryReader { g in Color.clear.onAppear { groupWidth = g.size.width }.onChange(of: g.size.width) { _, w in groupWidth = w } })
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { g in
-                        guard abs(g.translation.width) > abs(g.translation.height) * 1.2, !options.isEmpty, groupWidth > 20 else { return }
-                        let unitW = (groupWidth + 8) / CGFloat(options.count)
-                        let idx = min(options.count - 1, max(0, Int(floor(g.location.x / max(20, unitW)))))
-                        if options[idx].id != selection {
-                            withAnimation(liquidSpring) { selection = options[idx].id }
+            ZStack(alignment: .topLeading) {
+                GlassLensView()
+                    .modifier(LiquidStretchLens(x: centerX, y: 20, w: lensW, h: 32, stretchCap: 0.26, stretch: lensStretch))
+                    .allowsHitTesting(false)
+                    .opacity(options.isEmpty || selIdxOpt == nil ? 0 : 1)
+                    .animation(draggingLens ? nil : lensSpring, value: centerX)
+
+                HStack(spacing: spacing) {
+                    ForEach(options) { opt in
+                        let isSelected = selection == opt.id
+                        Button {
+                            withAnimation(lensSpring) { selection = opt.id }
+                        } label: {
+                            Text(opt.title)
+                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? Color.primary : Color.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .contentShape(Capsule())
                         }
+                        .buttonStyle(CleanPressStyle())
+                    }
+                }
+                .padding(.horizontal, pad)
+                .frame(width: geo.size.width, height: 40)
+            }
+            .frame(width: geo.size.width, height: 40)
+            .contentShape(Capsule())
+            .onChange(of: selection) { _, _ in pulseLensStretch() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+                    .onChanged { g in
+                        guard abs(g.translation.width) >= abs(g.translation.height) else { return }
+                        let minX = pad + lensW * 0.5
+                        let maxX = max(minX, geo.size.width - pad - lensW * 0.5)
+                        draggingLens = true
+                        dragCenterX = min(maxX, max(minX, g.location.x))
+                        let rawIdx = Int(((g.location.x - pad - lensW * 0.5) / max(1, strideW)).rounded())
+                        let idx = min(n - 1, max(0, rawIdx))
+                        if idx < options.count && options[idx].id != selection {
+                            selection = options[idx].id
+                        }
+                    }
+                    .onEnded { _ in
+                        withAnimation(lensSpring) { draggingLens = false }
                     }
             )
         }
-        .padding(4)
-        .modifier(CleanChipGlassMod())
-    }
-
-    private var groupContent: some View {
-        HStack(spacing: 4) {
-            ForEach(options) { opt in
-                let isSelected = selection == opt.id
-                Button {
-                    withAnimation(lensSpring) {
-                        selection = opt.id
-                    }
-                } label: {
-                    Text(opt.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(isSelected ? .primary : .primary.opacity(0.72))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .contentShape(Capsule())
-                        .background {
-                            if isSelected {
-                                GlassLensView()
-                                    .matchedGeometryEffect(id: "activeChipPill", in: pillNS)
-                            }
-                        }
-                }
-                .buttonStyle(CleanPressStyle())
-            }
-        }
-        .padding(4)
-        .background(GeometryReader { g in Color.clear.onAppear { groupWidth = g.size.width }.onChange(of: g.size.width) { _, w in groupWidth = w } })
-        .modifier(CleanChipGlassMod())
-        .contentShape(Capsule())
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12)
-                .onChanged { g in
-                    guard abs(g.translation.width) > abs(g.translation.height) * 1.2, !options.isEmpty, groupWidth > 12 else { return }
-                    let innerW = groupWidth - 8 - CGFloat(options.count - 1) * 4
-                    let slotW = innerW / CGFloat(options.count)
-                    let idx = Int(min(CGFloat(options.count - 1), max(0, ((g.location.x - 4 - CGFloat(0)).rounded(.down)) / max(1, slotW))))
-                    if idx >= 0 && idx < options.count && options[idx].id != selection {
-                        withAnimation(lensSpring) { selection = options[idx].id }
-                    }
-                }
-        )
+        .frame(height: 40)
+        .background(Capsule().fill(Color.primary.opacity(cs == .dark ? 0.13 : 0.065)))
     }
 }
 
 /// 主参数卡片样式（省电模式用实色卡片，避免流光背景穿透多层毛玻璃采样）
 private struct CleanCardMod: ViewModifier {
-    @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
     @Environment(\.colorScheme) private var cs
-
     func body(content: Content) -> some View {
         content
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(lowPowerUI ? (cs == .dark ? Color(white: 0.11) : Color.white) : Color.clear)
-            )
-            .background {
-                if !lowPowerUI {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous).fill(.ultraThinMaterial)
-                }
-            }
-            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7))
+            .padding(16)
+            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(cs == .dark ? Color.black : Color.white))
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.primary.opacity(cs == .dark ? 0.14 : 0.09), lineWidth: 1))
     }
 }
 extension View { func cleanCard() -> some View { self.modifier(CleanCardMod()) } }
@@ -351,7 +313,6 @@ struct CleanSRView: View {
                     HStack {
                         ZhyrsBrandText()
                         Spacer()
-                        Text("超分辨率").font(.subheadline).foregroundColor(.secondary)
                     }
 
                     // 1. 素材卡片
@@ -466,7 +427,7 @@ struct CleanSRView: View {
                                     }
                                 } label: {
                                     HStack {
-                                        Text(vm.selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1)
+                                        Text(vm.selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
                                         Spacer()
                                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
                                     }
@@ -501,11 +462,12 @@ struct CleanSRView: View {
                     Button {
                         if vm.isRunning { vm.stop() } else { vm.start() }
                     } label: {
+                        let canStart = vm.inputURL != nil && !otherTaskRunning
                         Text(vm.isRunning ? "停止超分" : (otherTaskRunning ? "其他任务进行中…" : "开始超分"))
-                            .font(.subheadline.weight(.bold))
-                            .frame(maxWidth: .infinity).padding(.vertical, 13)
-                            .foregroundColor(vm.inputURL == nil && !vm.isRunning ? .secondary : (vm.isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
-                            .background(Capsule().fill(vm.isRunning ? Color.primary.opacity(0.12) : ((vm.inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity).frame(height: 48)
+                            .contentShape(Capsule())
+                            .vsrApplePrimaryGlass(enabled: canStart)
                     }
                     .buttonStyle(CleanPressStyle())
                     .disabled((vm.inputURL == nil || otherTaskRunning) && !vm.isRunning)
@@ -521,7 +483,7 @@ struct CleanSRView: View {
                                 .font(.subheadline.weight(.semibold)).monospacedDigit()
                         }
                         ProgressView(value: min(100, max(0, vm.percent)), total: 100)
-                            .tint(.primary)
+                            .tint(LiquidGlassTheme.accent)
                             .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: vm.percent)
                         Text(vm.statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(1)
 
@@ -602,11 +564,11 @@ struct CleanSRView: View {
                     .cleanCard()
                     .animation(.easeOut(duration: 0.2), value: vm.outputURL != nil)
                 }
-                .padding(14)
-                .padding(.bottom, 96)
+                .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 96)
             }
             .background(GlassBackdrop(isRunning: vm.isRunning || otherTaskRunning))
-            .navigationBarTitleDisplayMode(.inline)
+            .vsrBottomSoftEdge()
+            .navigationBarHidden(true)
             .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [UTType.movie, UTType.video], allowsMultipleSelection: false) { res in
                 if case .success(let urls) = res, let u = urls.first { vm.importExternalVideo(u) }
             }

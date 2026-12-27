@@ -196,6 +196,12 @@ public class CompareView extends View {
         canvas.clipRect(0, 0, w * divider, h);
         drawLayer(canvas, orig, w, h, true);
         canvas.restore();
+        if (orig == null && sr == null) {
+            textPaint.setColor(0xFF999999);
+            textPaint.setTextSize(dp(12));
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText("超分画面实时预览", w / 2f, h / 2f + dp(4), textPaint);
+        }
 
         // 细对比线（带柔和暗边，浅色画面下同样清晰，无圆钮不挡视野）
         float x = w * divider;
@@ -223,8 +229,10 @@ public class CompareView extends View {
             textPaint.setColor(0xFF999999);
             textPaint.setTextSize(dp(11));
             textPaint.setTextAlign(Paint.Align.CENTER);
-            String msg = isLeft ? "原图待载入" : "超分画面实时预览";
-            canvas.drawText(msg, w / 2f, h / 2f + dp(4), textPaint);
+            if (isLeft) {
+                String msg = "超分画面实时预览";
+                canvas.drawText(msg, w / 2f, h / 2f + dp(4), textPaint);
+            }
         }
     }
 

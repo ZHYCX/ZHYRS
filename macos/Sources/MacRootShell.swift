@@ -94,170 +94,86 @@ struct ContentView: View {
         let active = selectedTab == tag
         content()
             .opacity(active ? 1 : 0)
-            .scaleEffect(active ? 1 : 0.985)
-            .offset(y: active ? 0 : 8)
             .allowsHitTesting(active)
             .accessibilityHidden(!active)
-            .zIndex(active ? 1 : 0)
-            .animation(.spring(response: 0.32, dampingFraction: 0.84), value: selectedTab)
+            .animation(.easeOut(duration: 0.18), value: selectedTab)
     }
+
+    @State private var lensDraggingNow = false
+    @State private var lensDragX: CGFloat = 0
+    @State private var tabLensStretch: CGFloat = 0
+    @Environment(\.colorScheme) private var shellCS
+    private var macTabSpring: Animation { .interpolatingSpring(mass: 0.86, stiffness: 330, damping: 23, initialVelocity: 0) }
 
     private var bottomBarBody: some View {
         GeometryReader { geo in
-            let innerW = max(1, geo.size.width - 10)
-            let stepW = (innerW - 24) / 5
-            HStack(spacing: 6) {
-                ForEach(0..<5, id: \.self) { idx in
-                    let sel = selectedTab == idx
-                    Button {
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.72)) { selectedTab = idx }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: tabItems[idx].icon)
-                                .font(.system(size: 15, weight: .semibold))
-                                .symbolRenderingMode(.hierarchical)
-                            Text(tabItems[idx].title)
-                                .font(.system(size: 10.5, weight: sel ? .semibold : .medium))
+            let innerW = max(1, geo.size.width - 8)
+            let slotW = innerW / 5
+            let lensW = max(40, slotW - 4)
+            let selCenter = 4 + slotW * (CGFloat(selectedTab) + 0.5)
+            let cx = lensDraggingNow ? lensDragX : selCenter
+            ZStack(alignment: .topLeading) {
+                MacLensCapsule()
+                    .modifier(MacLiquidStretchLens(x: cx, y: 28, w: lensW, h: 44, stretch: tabLensStretch))
+                    .allowsHitTesting(false)
+                    .animation(lensDraggingNow ? nil : macTabSpring, value: cx)
+
+                HStack(spacing: 0) {
+                    ForEach(0..<5, id: \.self) { idx in
+                        let sel = selectedTab == idx
+                        Button {
+                            withAnimation(macTabSpring) { selectedTab = idx }
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: tabItems[idx].icon)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .symbolRenderingMode(.hierarchical)
+                                Text(tabItems[idx].title)
+                                    .font(.system(size: 10.5, weight: sel ? .semibold : .medium))
+                            }
+                            .foregroundColor(sel ? Color.primary : Color.secondary)
+                            .frame(width: slotW, height: 48)
+                            .contentShape(Capsule())
                         }
-                        .foregroundColor(sel ? Color.primary : Color.primary.opacity(0.65))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .padding(.vertical, 4)
-                        .contentShape(Capsule())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 4)
             }
-            .padding(5)
-            .overlay(alignment: .topLeading) {
-                if barDragCenterX != nil {
-                    bottomFloatingLens(stepW: stepW, stride: stepW + 6)
-                } else {
-                    MacLensCapsule()
-                        .frame(width: max(40, stepW), height: 44)
-                        .offset(x: 5 + CGFloat(selectedTab) * (stepW + 6), y: 6)
-                        .allowsHitTesting(false)
-                        .animation(.spring(response: 0.36, dampingFraction: 0.74), value: selectedTab)
-                }
+            .frame(width: innerW, height: 52)
+            .contentShape(Capsule())
+            .onChange(of: selectedTab) { _, _ in
+                withAnimation(.easeOut(duration: 0.12)) { tabLensStretch = 0.14 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { tabLensStretch = 0 } }
             }
-            .simultaneousGesture(bottomLongPressDragGesture(stepW: stepW, stride: stepW + 6))
-            .highPriorityGesture(bottomDirectSlideGesture(stepW: stepW, stride: stepW + 6))
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+                    .onChanged { g in
+                        let minX = 4 + lensW * 0.5
+                        let maxX = max(minX, geo.size.width - 4 - lensW * 0.5)
+                        lensDraggingNow = true
+                        lensDragX = min(maxX, max(minX, g.location.x))
+                        let idx = max(0, min(4, Int(((g.location.x - 4) / max(1, slotW)).rounded(.down))))
+                        if idx != selectedTab { selectedTab = idx }
+                    }
+                    .onEnded { _ in withAnimation(macTabSpring) { lensDraggingNow = false } }
+            )
         }
-        .padding(5)
+        .padding(4)
         .background(
             Capsule()
-                .fill(.ultraThinMaterial)
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.8))
+                .fill(shellCS == .dark ? Color(white: 0.11) : Color(white: 0.955))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8))
         )
-        .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 4)
-        .contentShape(Capsule())
-        .frame(height: 58)
+        .shadow(color: Color.black.opacity(shellCS == .dark ? 0.4 : 0.09), radius: 16, x: 0, y: 5)
+        .frame(height: 60)
         .frame(maxWidth: 580)
-    }
-
-    @available(macOS 26.0, *)
-    private var liquidBottomHStack: some View {
-        GeometryReader { geo in
-            let w = max(1, geo.size.width)
-            let stepW = (w - 20) / 5
-            HStack(spacing: 5) {
-                ForEach(0..<5, id: \.self) { idx in
-                    let sel = selectedTab == idx
-                    Button {
-                        withAnimation(.spring(response: 0.44, dampingFraction: 0.68)) { selectedTab = idx }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: tabItems[idx].icon)
-                                .font(.system(size: 15, weight: .semibold))
-                                .symbolRenderingMode(.hierarchical)
-                            Text(tabItems[idx].title)
-                                .font(.system(size: 10.5, weight: sel ? .semibold : .medium))
-                        }
-                        .foregroundColor(sel ? Color.primary : Color.primary.opacity(0.78))
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, 6)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .modifier(MacLiquidLensMod(selected: sel && barDragCenterX == nil, ns: bottomNS, lensID: "macBottomLiquid"))
-                }
-            }
-            .overlay(alignment: .topLeading) {
-                if barDragCenterX != nil {
-                    bottomFloatingLens(stepW: stepW, stride: (w - 10) / 5)
-                }
-            }
-            .simultaneousGesture(bottomLongPressDragGesture(stepW: stepW, stride: (w - 10) / 5))
-            .highPriorityGesture(bottomDirectSlideGesture(stepW: stepW, stride: (w - 10) / 5))
-        }
-    }
-
-    // 长按液态玻璃跟手透镜：水滴捏起拉伸、连续滑动实时切页、松手弹性吸附归位
-    private func bottomFloatingLens(stepW: CGFloat, stride: CGFloat) -> some View {
-        let cx = barDragCenterX ?? (5 + CGFloat(selectedTab) * stride + stepW / 2)
-        let lw = max(40, stepW)
-        return MacLensCapsule()
-            .frame(width: lw, height: 44)
-            .shadow(color: Color.black.opacity(0.15), radius: 8, x: 0, y: 3)
-            .scaleEffect(x: lensStretchX, y: barDragCenterX != nil ? 1.09 : 1.0)
-            .offset(x: cx - lw / 2, y: 6)
-            .allowsHitTesting(false)
-    }
-
-    private func updateDragLens(atX x: CGFloat, stepW: CGFloat, stride: CGFloat) {
-        let cx0 = 5 + stepW / 2
-        let clamped = max(cx0, min(cx0 + 4 * stride, x))
-        barDragCenterX = clamped
-        lensStretchX = 1.12
-        let idx = max(0, min(4, Int(((x - 5) / max(1, stride)).rounded(.down))))
-        if idx != selectedTab {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) { selectedTab = idx }
-            NSSound(named: "Tink")?.play()
-        }
-    }
-
-    private func finishDragLens(stepW: CGFloat, stride: CGFloat) {
-        guard barDragCenterX != nil else { return }
-        let target = 5 + CGFloat(selectedTab) * stride + stepW / 2
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.72)) {
-            barDragCenterX = target
-            lensStretchX = 1.0
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
-            withAnimation(.easeOut(duration: 0.16)) { barDragCenterX = nil }
-        }
-    }
-
-    private func bottomLongPressDragGesture(stepW: CGFloat, stride: CGFloat) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.2).sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
-            .onChanged { value in
-                if case .second(true, let dragOpt) = value, let d = dragOpt {
-                    updateDragLens(atX: d.location.x, stepW: stepW, stride: stride)
-                }
-            }
-            .onEnded { _ in finishDragLens(stepW: stepW, stride: stride) }
-    }
-
-    private func bottomDirectSlideGesture(stepW: CGFloat, stride: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .onChanged { g in
-                if abs(g.translation.width) > 8 { updateDragLens(atX: g.location.x, stepW: stepW, stride: stride) }
-            }
-            .onEnded { _ in finishDragLens(stepW: stepW, stride: stride) }
     }
 
     private var bottomBar: some View {
         HStack {
             Spacer(minLength: 0)
-            Group {
-                if #available(macOS 26.0, *), !lowPowerUI {
-                    GlassEffectContainer(spacing: 10) { liquidBottomHStack }
-                        .padding(.horizontal, 14)
-                        .frame(maxWidth: 580, minHeight: 58, maxHeight: 58)
-                } else {
-                    bottomBarBody
-                }
-            }
+            bottomBarBody
             Spacer(minLength: 0)
         }
     }

@@ -850,11 +850,11 @@ private struct PrimaryButtonStyle: ButtonStyle {
     var isEnabled: Bool = true
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundColor(Color(NSColor.windowBackgroundColor))
-            .padding(.horizontal, 22)
-            .padding(.vertical, 11)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.35)))
+            .font(.system(size: 13.5, weight: .semibold))
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .modifier(MacGlassBtnMod(prominent: isEnabled))
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.spring(response: 0.24, dampingFraction: 0.8), value: configuration.isPressed)
     }
 }
 
@@ -862,11 +862,9 @@ private struct OutlineButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 13, weight: .medium))
-            .foregroundColor(.primary)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.clear).overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.35), lineWidth: 1)))
-            .opacity(configuration.isPressed ? 0.6 : 1)
+            .modifier(MacGlassBtnMod(prominent: false))
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.75), value: configuration.isPressed)
     }
 }
 
@@ -875,35 +873,14 @@ private struct OutlineButtonStyle: ButtonStyle {
 
 private extension View {
     @ViewBuilder
-    func macGlassCard(cornerRadius: CGFloat = 16) -> some View {
-        if #available(macOS 26.0, *) {
-            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        } else {
-            self.background(RoundedRectangle(cornerRadius: cornerRadius).fill(Color(NSColor.textBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
-        }
+    func macGlassCard(cornerRadius: CGFloat = 20) -> some View {
+        modifier(MacGlassCardMod(cornerRadius: cornerRadius))
     }
 }
 
 private struct MacGlassBackdrop: View {
-    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        ZStack {
-            Color(NSColor.windowBackgroundColor)
-            RadialGradient(
-                colors: scheme == .dark
-                    ? [Color(white: 0.30, opacity: 0.30), Color.clear]
-                    : [Color.white, Color.clear],
-                center: .topLeading, startRadius: 0, endRadius: 620
-            )
-            RadialGradient(
-                colors: scheme == .dark
-                    ? [Color(white: 0.26, opacity: 0.22), Color.clear]
-                    : [Color(white: 0.80, opacity: 0.35), Color.clear],
-                center: .bottomTrailing, startRadius: 0, endRadius: 680
-            )
-        }
-        .ignoresSafeArea()
+        MacPageBackground()
     }
 }
 
@@ -911,47 +888,27 @@ private struct ResChipGlassModifier: ViewModifier {
     let selected: Bool
     let ns: Namespace.ID
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            if selected {
-                content
-                    .glassEffect(.regular.tint(Color.primary).interactive(), in: Capsule())
-                    .glassEffectID("mac.activeResolution", in: ns)
-            } else {
-                content
-                    .glassEffect(.regular.interactive(), in: Capsule())
-            }
+        if selected {
+            content.background(MacLensCapsule())
         } else {
             content
-                .background(Capsule().fill(selected ? Color.primary : Color.clear))
-                .overlay(Capsule().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
         }
     }
 }
 
 private struct ModelGlassModifier: ViewModifier {
     let selected: Bool
+    @Environment(\.colorScheme) private var cs
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            if selected {
-                content.glassEffect(.regular.tint(Color.primary.opacity(0.14)).interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            } else {
-                content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            }
-        } else {
-            content
-                .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Color(NSColor.textBackgroundColor) : Color.clear))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.primary : Color.secondary.opacity(0.25), lineWidth: 1))
-        }
+        content
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(selected ? Color.primary.opacity(0.055) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(selected ? Color.primary.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: selected ? 1.1 : 0.8))
     }
 }
 
 private struct ImportGlassBtnStyle: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.regular.tint(Color.primary.opacity(0.12)).interactive(), in: Capsule())
-        } else {
-            content.background(Capsule().stroke(Color.secondary.opacity(0.4), lineWidth: 1))
-        }
+        content.background(Capsule().fill(Color.primary.opacity(0.07)))
     }
 }
 
@@ -969,7 +926,7 @@ struct MacVideoSRView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 16) {
                 // 标题（紧凑 + 外观切换）
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1027,6 +984,7 @@ struct MacVideoSRView: View {
                         }
                     }
                 }
+                .macGlassPanel()
 
                 // 3. 模型与时长（并排两列，简洁）
                 HStack(alignment: .top, spacing: 20) {
@@ -1089,8 +1047,9 @@ struct MacVideoSRView: View {
                         Text("支持 .mlmodelc / .mlpackage / .zip，自动识别倍率与瓦片尺寸").font(.caption2).foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .macGlassPanel()
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text("处理范围").font(.headline)
                         MacGlassSegBar(
                             options: [
@@ -1115,18 +1074,19 @@ struct MacVideoSRView: View {
                         )
                         .disabled(vm.isRunning)
 
-                        Spacer(minLength: 8)
-
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             Button("开始超分") { vm.start() }
                                 .buttonStyle(PrimaryButtonStyle(isEnabled: vm.inputURL != nil && !vm.isRunning))
+                                .frame(maxWidth: .infinity)
                                 .disabled(vm.inputURL == nil || vm.isRunning)
                             if vm.isRunning {
                                 Button("停止") { vm.cancel() }.buttonStyle(OutlineButtonStyle())
                             }
                         }
+                        .padding(.top, 6)
                     }
-                    .frame(width: 240, alignment: .leading)
+                    .frame(width: 276, alignment: .leading)
+                    .macGlassPanel()
                 }
 
                 // 4. 进度与画面
@@ -1136,7 +1096,7 @@ struct MacVideoSRView: View {
                         Spacer()
                         Text(String(format: "%.1f%%", vm.progress)).font(.system(size: 18, weight: .bold)).monospacedDigit()
                     }
-                    ProgressView(value: vm.progress, total: 100).tint(.primary)
+                    ProgressView(value: vm.progress, total: 100).tint(.accentColor)
                     HStack {
                         Text(statsText).font(.caption).foregroundColor(.secondary)
                         Spacer()
@@ -1150,23 +1110,17 @@ struct MacVideoSRView: View {
                             .font(.caption).foregroundColor(vm.bannerIsError ? .red : .primary)
                     }
 
-                    HStack(spacing: 12) {
-                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 0 } } label: {
-                            Text("滑块对比").font(.system(size: 12, weight: vm.previewMode == 0 ? .semibold : .regular))
-                                .foregroundColor(vm.previewMode == 0 ? .primary : .secondary)
-                        }.buttonStyle(.plain)
-                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 1 } } label: {
-                            Text("1:1 滑块").font(.system(size: 12, weight: vm.previewMode == 1 ? .semibold : .regular))
-                                .foregroundColor(vm.previewMode == 1 ? .primary : .secondary)
-                        }.buttonStyle(.plain)
-                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 2 } } label: {
-                            Text("双图并排").font(.system(size: 12, weight: vm.previewMode == 2 ? .semibold : .regular))
-                                .foregroundColor(vm.previewMode == 2 ? .primary : .secondary)
-                        }.buttonStyle(.plain)
-                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 3 } } label: {
-                            Text("视频预览").font(.system(size: 12, weight: vm.previewMode == 3 ? .semibold : .regular))
-                                .foregroundColor(vm.previewMode == 3 ? .primary : .secondary)
-                        }.buttonStyle(.plain)
+                    HStack(spacing: 10) {
+                        MacGlassSegBar(
+                            options: [
+                                MacSegOption(id: "p0", title: "滑块对比", value: 0),
+                                MacSegOption(id: "p1", title: "1:1 滑块", value: 1),
+                                MacSegOption(id: "p2", title: "双图并排", value: 2),
+                                MacSegOption(id: "p3", title: "视频预览", value: 3)
+                            ],
+                            selection: Binding(get: { vm.previewMode }, set: { v in withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) { vm.previewMode = v } })
+                        )
+                        .frame(maxWidth: 440)
                         Spacer()
                         if vm.desktopOutputURL != nil {
                             Button("在访达中显示") { vm.revealInFinder() }.buttonStyle(OutlineButtonStyle())
@@ -1274,23 +1228,26 @@ struct MacVideoSRView: View {
         UTType(filenameExtension: "mlmodel") ?? .data, .zip]
 
     private var resChipsRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 4) {
             ForEach(ResolutionOption.all) { opt in
+                let sel = opt.id == "native" ? vm.shortEdge == 0 : (opt.shortEdge != 0 && vm.shortEdge == opt.shortEdge)
                 Button {
                     if !vm.isRunning {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) { vm.selectedRes = opt }
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.74)) { vm.selectedRes = opt }
                     }
                 } label: {
                     Text(opt.title)
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(minWidth: 74, minHeight: 32)
-                        .foregroundColor(vm.selectedRes == opt ? Color(NSColor.windowBackgroundColor) : .primary)
+                        .font(.system(size: 13, weight: sel ? .semibold : .medium))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .foregroundColor(sel ? Color.primary : Color.secondary)
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .modifier(ResChipGlassModifier(selected: opt.id == "native" ? vm.shortEdge == 0 : (opt.shortEdge != 0 && vm.shortEdge == opt.shortEdge), ns: resNS))
+                .modifier(ResChipGlassModifier(selected: sel, ns: resNS))
             }
         }
+        .padding(4)
+        .background(Capsule().fill(.ultraThinMaterial))
     }
 
     private var shortEdgeLabel: String {
@@ -1415,11 +1372,11 @@ struct DropZoneView: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color(NSColor.textBackgroundColor))
-                .overlay(RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
-                    .foregroundColor(vm.isTargeted ? Color.primary : Color.secondary.opacity(0.4)))
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(style: StrokeStyle(lineWidth: vm.isTargeted ? 1.8 : 1, dash: vm.isTargeted ? [] : [6, 4]))
+                    .foregroundColor(vm.isTargeted ? Color.primary : Color.secondary.opacity(0.28)))
 
             if let url = vm.inputURL {
                 HStack(spacing: 14) {
