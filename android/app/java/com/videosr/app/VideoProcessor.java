@@ -535,8 +535,12 @@ public class VideoProcessor {
 
                 if (decoderEos && frames > 0) {
                     if (!eosSignaled) { encoder.signalEndOfInputStream(); eosSignaled = true; }
-                    // 再循环一轮排空剩余编码帧
+                    // 再循环一轮排空剩余编码帧（30 秒超时兜底，防止编码器 EOS 不来导致永久卡进度）
+                    long eosDrainDeadline = System.currentTimeMillis() + 30000;
                     while (!encoderDone) {
+                        if (System.currentTimeMillis() > eosDrainDeadline) {
+                            throw new Exception("编码器收尾排空超时（30 秒未完成），已中止避免任务卡死");
+                        }
                         int eIdx = encoder.dequeueOutputBuffer(encInfo, 100000);
                         if (eIdx == MediaCodec.INFO_TRY_AGAIN_LATER) continue;
                         if (eIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -561,10 +565,12 @@ public class VideoProcessor {
 
             // 确保最后阶段编码缓冲排空
             if (!encoderDone && muxerStarted) {
+                cb.onProgress(99.4, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在排空编码器缓存…");
                 if (!eosSignaled) { encoder.signalEndOfInputStream(); eosSignaled = true; }
-                long drainEnd = System.currentTimeMillis() + 5000;
+                long drainEnd = System.currentTimeMillis() + 20000;
                 while (!encoderDone && System.currentTimeMillis() < drainEnd) {
                     int eIdx = encoder.dequeueOutputBuffer(encInfo, 50000);
+                    if (eIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
                     if (eIdx < 0) continue;
                     ByteBuffer eBuf = encoder.getOutputBuffer(eIdx);
                     if ((encInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) encInfo.size = 0;
@@ -574,7 +580,7 @@ public class VideoProcessor {
                 }
             }
 
-            cb.onProgress(100, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在写入音轨并封装…");
+            cb.onProgress(99.6, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在写入音轨并封装…");
             cb.onLog("视频流封装完成，开始写入音轨…");
 
             if (muxerStarted && audioTrack >= 0 && audioExtractor != null) {
@@ -582,6 +588,7 @@ public class VideoProcessor {
                 ByteBuffer aBuf = ByteBuffer.allocateDirect(256 * 1024);
                 MediaCodec.BufferInfo aInfo = new MediaCodec.BufferInfo();
                 long maxAudioPts = Long.MAX_VALUE;
+                int aPktCount = 0;
                 while (true) {
                     int n = audioExtractor.readSampleData(aBuf, 0);
                     if (n < 0) break;
@@ -589,6 +596,10 @@ public class VideoProcessor {
                     if (pts > maxTimeUs) break;
                     aInfo.set(0, n, pts, audioExtractor.getSampleFlags());
                     muxer.writeSampleData(audioTrack, aBuf, aInfo);
+                    aPktCount++;
+                    if (aPktCount % 128 == 0) {
+                        cb.onProgress(99.7, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在写入音轨与封装…");
+                    }
                     audioExtractor.advance();
                     maxAudioPts = pts;
                 }

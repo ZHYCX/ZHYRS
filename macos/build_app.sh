@@ -46,9 +46,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.4</string>
+    <string>1.2.5</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -113,6 +113,10 @@ cp -R "$MODELS_HD/realesr-general-x4v3_256.mlpackage" "$RES/engine/models_coreml
 cp -R "$MODELS_HD/RealESRGAN_x2plus_256.mlpackage" "$RES/engine/models_coreml/"
 cp -R "$MODELS_HD/RealESRGAN_x4plus_256.mlpackage" "$RES/engine/models_coreml/"
 cp -R "$MODELS_HD/drct_l_webphoto_128.mlpackage" "$RES/engine/models_coreml/"
+cp -R "$MODELS_HD/swinir_m_rw_256.mlpackage" "$RES/engine/models_coreml/"
+if [ -d "$MODELS_HD/RealESRGAN_x4plus_anime_6B_256.mlpackage" ]; then
+  cp -R "$MODELS_HD/RealESRGAN_x4plus_anime_6B_256.mlpackage" "$RES/engine/models_coreml/"
+fi
 
 cp "$ROOT/Resources/engine/sr_worker.py" "$RES/engine/sr_worker.py"
 

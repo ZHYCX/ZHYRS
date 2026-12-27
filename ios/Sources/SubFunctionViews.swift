@@ -1,4 +1,5 @@
 import SwiftUI
+import Vision
 import PhotosUI
 import Photos
 import AVFoundation
@@ -24,6 +25,13 @@ struct PickedPhoto: Transferable {
 
 struct MaterialZoomSheet: View {
     let image: UIImage?
+    private func clampedSheetOffset(_ off: CGSize, in size: CGSize, imageSize: CGSize, at zoom: CGFloat) -> CGSize {
+        guard size.width > 1, size.height > 1, imageSize.width > 1 else { return .zero }
+        let a = imageSize.width / imageSize.height, ba = size.width / size.height
+        let f: CGSize = a > ba ? CGSize(width: size.width, height: size.width / a) : CGSize(width: size.height * a, height: size.height)
+        let mx = max(0, (f.width * zoom - size.width) / 2), my = max(0, (f.height * zoom - size.height) / 2)
+        return CGSize(width: min(mx, max(-mx, off.width)), height: min(my, max(-my, off.height)))
+    }
     let title: String
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1.0
@@ -36,36 +44,49 @@ struct MaterialZoomSheet: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if let image = image {
-                    Image(uiImage: image)
-                        .resizable().scaledToFit()
-                        .scaleEffect(scale)
-                        .offset(offset)
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .onChanged { v in
-                                    scale = min(8, max(1, baseScale * v))
-                                }
-                                .onEnded { _ in
-                                    withAnimation(VSRAnim.snappy) {
-                                        if scale <= 1.02 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
-                                        else { baseScale = scale }
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            DragGesture()
-                                .onChanged { v in
-                                    guard scale > 1.01 else { return }
-                                    offset = CGSize(width: baseOffset.width + v.translation.width, height: baseOffset.height + v.translation.height)
-                                }
-                                .onEnded { _ in baseOffset = offset }
-                        )
-                        .onTapGesture(count: 2) {
-                            withAnimation(VSRAnim.snappy) {
-                                if scale > 1.05 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
-                                else { scale = 2.5; baseScale = 2.5 }
+                    GeometryReader { geo in
+                        Image(uiImage: image)
+                            .resizable().scaledToFit()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .scaleEffect(scale)
+                            .offset(offset)
+                            .onChange(of: scale) { _, ns in
+                                offset = clampedSheetOffset(offset, in: geo.size, imageSize: image.size, at: ns)
+                                baseOffset = offset
                             }
-                        }
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .onChanged { v in
+                                        let ns = min(8, max(1, baseScale * v))
+                                        scale = ns
+                                    }
+                                    .onEnded { _ in
+                                        withAnimation(VSRAnim.snappy) {
+                                            if scale <= 1.02 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
+                                            else {
+                                                baseScale = scale
+                                                offset = clampedSheetOffset(offset, in: geo.size, imageSize: image.size, at: scale)
+                                                baseOffset = offset
+                                            }
+                                        }
+                                    }
+                            )
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 2)
+                                    .onChanged { v in
+                                        guard scale > 1.01 else { return }
+                                        let raw = CGSize(width: baseOffset.width + v.translation.width, height: baseOffset.height + v.translation.height)
+                                        offset = clampedSheetOffset(raw, in: geo.size, imageSize: image.size, at: scale)
+                                    }
+                                    .onEnded { _ in baseOffset = offset }
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(VSRAnim.snappy) {
+                                    if scale > 1.05 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
+                                    else { scale = 2.5; baseScale = 2.5; offset = .zero; baseOffset = .zero }
+                                }
+                            }
+                    }
                 } else {
                     Text("暂无预览图").foregroundColor(.gray)
                 }
@@ -158,6 +179,7 @@ struct InterpolationTabView: View {
     @State private var sourceFPS: Double = 30
     @State private var thumb: UIImage?
     @State private var factor: Int = 2
+    @AppStorage("vsr_interp_flow_model") private var flowModelId: String = "medium"
     @State private var durIndex: Int = 1
     @State private var isRunning = false
     @State private var percent: Double = 0
@@ -179,6 +201,12 @@ struct InterpolationTabView: View {
     @State private var interpRunToken: UUID?
 
     private let factorOptions = [1, 2, 3, 4].map { CleanChipOption(id: String($0), title: "\($0)×") }
+    private var flowAccuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy {
+        switch flowModelId { case "fast": return .low; case "high": return .high; case "ultra": return .veryHigh; default: return .medium }
+    }
+    private var flowModelTitle: String {
+        switch flowModelId { case "fast": return "极速光流模型（最快）"; case "high": return "高精度光流模型"; case "ultra": return "极致光流模型（最慢）"; default: return "均衡光流模型（补帧专属）" }
+    }
     private let durOptions = [
         CleanChipOption(id: "0", title: "3秒"), CleanChipOption(id: "1", title: "5秒"),
         CleanChipOption(id: "2", title: "10秒"), CleanChipOption(id: "3", title: "完整")
@@ -255,6 +283,21 @@ struct InterpolationTabView: View {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 CleanChipGroup(options: factorOptions, selection: Binding(get: { String(factor) }, set: { factor = Int($0) ?? 2 }))
+                            }
+                            HStack(spacing: 8) {
+                                Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                Menu {
+                                    Button("极速光流模型（最快）") { flowModelId = "fast" }
+                                    Button("均衡光流模型（补帧专属）") { flowModelId = "medium" }
+                                    Button("高精度光流模型") { flowModelId = "high" }
+                                    Button("极致光流模型（最慢）") { flowModelId = "ultra" }
+                                } label: {
+                                    HStack {
+                                        Text(flowModelTitle).font(.caption.weight(.semibold)).lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
+                                    }.padding(.horizontal, 10).padding(.vertical, 7).cleanLiquidButton()
+                                }
                             }
                             HStack(spacing: 8) {
                                 Text("范围").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -522,7 +565,7 @@ struct InterpolationTabView: View {
             },
             operation: { progress in
                 try await engine.run(
-                    input: input, output: out, factor: factor, maxDuration: maxDuration,
+                    input: input, output: out, factor: factor, maxDuration: maxDuration, flowAccuracy: flowAccuracy,
                     onMeta: { m in
                         Task { @MainActor in
                             if isRunning { statsLine = "原 \(String(format: "%.1f", m.sourceFPS)) → 目标 \(String(format: "%.1f", m.targetFPS)) fps · 约 \(m.estFrames) 帧" }
@@ -530,7 +573,10 @@ struct InterpolationTabView: View {
                     },
                     onStage: { s in
                         Task { @MainActor in
-                            if isRunning { stage = s }
+                            if isRunning {
+                                stage = s
+                                if s.contains("封装") { percent = max(percent, 99.6) }
+                            }
                             lifecycle.updateStatus(s)
                         }
                     },
@@ -568,7 +614,7 @@ struct ImageUpscaleTabView: View {
     @State private var resultInfo = ""
     @State private var scaleKey: String = "4"
     @AppStorage("vsr_sharpness_style") private var sharpnessRaw: String = "balanced"
-    @State private var modelId: String = SRModelSpec.defaultModel.id
+    @AppStorage("vsr_img_model_id") private var modelId: String = "swinir-m-4x"
     @State private var isRunning = false
     @State private var percent: Double = 0
     @State private var stage = "待开始"

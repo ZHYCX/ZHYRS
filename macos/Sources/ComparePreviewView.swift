@@ -17,6 +17,8 @@ struct BeforeAfterCompareView: View {
     @State private var dragStartOffset: CGSize? = nil
     @State private var dragStartDivider: CGFloat? = nil
     @State private var pinchStartScale: CGFloat? = nil
+    @State private var handleStartDivider: CGFloat? = nil
+    @State private var viewSize: CGSize = .zero
 
     init(orig: NSImage?, sr: NSImage?, leftTitle: String = "原图", rightTitle: String = "AI 超分",
          height: CGFloat = 250, initialDivider: CGFloat = 0.5, initialZoom: CGFloat = 1.0) {
@@ -30,10 +32,27 @@ struct BeforeAfterCompareView: View {
 
     private var springAnim: Animation { .spring(response: 0.28, dampingFraction: 0.86) }
 
+    private func fittedImageSize(in size: CGSize) -> CGSize {
+        guard let img = (orig ?? sr), img.size.width > 1, img.size.height > 1, size.width > 1, size.height > 1 else { return size }
+        let aspect = img.size.width / img.size.height, ba = size.width / size.height
+        return aspect > ba ? CGSize(width: size.width, height: size.width / aspect) : CGSize(width: size.height * aspect, height: size.height)
+    }
+
     private func clampedOffset(_ off: CGSize, in size: CGSize, at zoom: CGFloat) -> CGSize {
-        let maxX = max(0, (size.width * (zoom - 1)) / 2)
-        let maxY = max(0, (size.height * (zoom - 1)) / 2)
+        let f = fittedImageSize(in: size)
+        let maxX = max(0, (f.width * zoom - size.width) / 2)
+        let maxY = max(0, (f.height * zoom - size.height) / 2)
         return CGSize(width: min(maxX, max(-maxX, off.width)), height: min(maxY, max(-maxY, off.height)))
+    }
+
+    private func handleDragGesture(in size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { val in
+                if handleStartDivider == nil { handleStartDivider = divider }
+                let base = handleStartDivider ?? 0.5
+                divider = min(0.97, max(0.03, base + val.translation.width / max(1, size.width)))
+            }
+            .onEnded { _ in handleStartDivider = nil }
     }
 
     var body: some View {
@@ -45,18 +64,17 @@ struct BeforeAfterCompareView: View {
                     layerView(image: orig, placeholder: nil, in: CGSize(width: w, height: h))
                         .mask(alignment: .leading) { Rectangle().frame(width: max(0, w * divider)) }
 
-                    HStack(spacing: 0) {
-                        Spacer().frame(width: max(0, min(w, w * divider - 14)))
-                        ZStack {
-                            Rectangle().fill(Color.white.opacity(0.95)).frame(width: 2.5, height: h)
-                                .shadow(color: .black.opacity(0.4), radius: 3)
-                            handleCircle
-                        }
-                        .frame(width: 28, height: h)
-                        Spacer(minLength: 0)
+                    ZStack {
+                        Rectangle().fill(Color.white.opacity(0.95)).frame(width: 2.5, height: h)
+                            .shadow(color: .black.opacity(0.4), radius: 3)
+                            .allowsHitTesting(false)
+                        handleCircle
                     }
-                    .frame(width: w, height: h)
-                    .allowsHitTesting(false)
+                    .frame(width: 44, height: h)
+                    .contentShape(Rectangle())
+                    .gesture(handleDragGesture(in: CGSize(width: w, height: h)))
+                    .position(x: min(max(22, w * divider), max(22, w - 22)), y: h / 2)
+                    .zIndex(5)
 
                     VStack {
                         HStack {
@@ -78,7 +96,7 @@ struct BeforeAfterCompareView: View {
                 .frame(width: w, height: h)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .contentShape(Rectangle())
-                .gesture(dragGesture(in: CGSize(width: w, height: h)))
+                .simultaneousGesture(dragGesture(in: CGSize(width: w, height: h)))
                 .simultaneousGesture(magnifyGesture(in: CGSize(width: w, height: h)))
                 .onTapGesture(count: 2) {
                     withAnimation(springAnim) {
@@ -86,6 +104,9 @@ struct BeforeAfterCompareView: View {
                         else { scale = 2.5; offset = .zero }
                     }
                 }
+                .onAppear { viewSize = CGSize(width: w, height: h) }
+                .onChange(of: geo.size) { _, ns in viewSize = ns; offset = clampedOffset(offset, in: ns, at: scale) }
+                .onChange(of: scale) { _, ns in offset = clampedOffset(offset, in: viewSize, at: ns) }
                 .background(MouseWheelZoomView { delta in
                     stepZoom(delta > 0 ? 0.2 : -0.2)
                 })
@@ -143,7 +164,7 @@ struct BeforeAfterCompareView: View {
         withAnimation(springAnim) {
             let next = min(8.0, max(1.0, scale + delta))
             scale = next
-            if next <= 1.01 { offset = .zero }
+            offset = clampedOffset(next <= 1.01 ? .zero : offset, in: viewSize, at: next)
         }
     }
 
@@ -170,6 +191,7 @@ struct BeforeAfterCompareView: View {
     private func magnifyGesture(in size: CGSize) -> some Gesture {
         MagnificationGesture()
             .onChanged { val in
+                dragStartOffset = nil
                 if pinchStartScale == nil { pinchStartScale = scale }
                 let next = min(8.0, max(1.0, (pinchStartScale ?? scale) * val))
                 scale = next

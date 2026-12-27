@@ -30,11 +30,12 @@ public class FrameInterpProcessor {
     public static void cancel() { cancelFlag = true; }
 
     public static void run(final Context ctx, final File inputFile, final String displayBaseName,
-                           final int factor, final double maxDurationSec,
+                           final int factor, final double maxDurationSec, final int modelProfile,
                            final VideoProcessor.Callback cb) {
         cancelFlag = false;
         final int f = Math.max(1, Math.min(4, factor));
-        new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, cb)).start();
+        final int mp = Math.max(0, Math.min(2, modelProfile));
+        new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, mp, cb)).start();
     }
 
     /** 封装器状态管理（单实例维护 started / track / 结束标记，绝不错乱） */
@@ -49,7 +50,11 @@ public class FrameInterpProcessor {
         EncPump(MediaCodec enc, MediaMuxer m) { encoder = enc; muxer = m; }
 
         void pump(boolean block) throws Exception {
+            long pumpStart = System.currentTimeMillis();
             while (!finished) {
+                if (block && System.currentTimeMillis() - pumpStart > 20000) {
+                    throw new Exception("补帧编码器缓冲等待超时");
+                }
                 int idx = encoder.dequeueOutputBuffer(info, block ? 20000 : 0);
                 if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!block) break;
@@ -81,8 +86,10 @@ public class FrameInterpProcessor {
         }
     }
 
-    private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, VideoProcessor.Callback cb) {
+    private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, int modelProfile, VideoProcessor.Callback cb) {
         long tStart = System.currentTimeMillis();
+        final int mvBlock = modelProfile == 0 ? 24 : (modelProfile == 2 ? 12 : 16);
+        final int mvSearch = modelProfile == 0 ? 10 : (modelProfile == 2 ? 18 : 12);
         MediaCodec decoder = null, encoder = null;
         ImageReader reader = null;
         GlEncoderSurface gl = null;
@@ -151,8 +158,15 @@ public class FrameInterpProcessor {
             long firstPtsUs = -1, prevPtsUs = -1, lastPtsUs = -1;
             byte[] prevRgb = null;
             int outFrames = 0, lastPrevCb = -100;
+            long eosSentAtMs = 0;
 
             while (!pump.finished) {
+                if (eosSent) {
+                    if (eosSentAtMs == 0) eosSentAtMs = System.currentTimeMillis();
+                    else if (System.currentTimeMillis() - eosSentAtMs > 45000) {
+                        throw new Exception("补帧编码器收尾超时（45 秒未收到结束标记），已自动中止");
+                    }
+                }
                 if (cancelFlag) { cb.onError("已取消补帧"); return; }
 
                 if (!inputDone) {
@@ -191,7 +205,7 @@ public class FrameInterpProcessor {
                                 double dtSec = (ptsUs > prevPtsUs) ? (ptsUs - prevPtsUs) / 1_000_000.0 : 1.0 / srcFps;
                                 if (dtSec <= 0 || dtSec > 1.0) dtSec = 1.0 / srcFps;
                                 long baseNs = (long) ((prevPtsUs - firstPtsUs) * 1000L);
-                                int[] mvs = factor > 1 ? estimateMotion(prevRgb, outW, outH, 16, 12) : null;
+                                int[] mvs = factor > 1 ? estimateMotion(prevRgb, outW, outH, mvBlock, mvSearch) : null;
 
                                 for (int k = 0; k < factor; k++) {
                                     if (cancelFlag) { cb.onError("已取消补帧"); return; }
@@ -199,7 +213,7 @@ public class FrameInterpProcessor {
                                     if (k == 0) {
                                         outFrame = prevRgb;
                                     } else {
-                                        outFrame = blendMotion(prevRgb, rgb, outW, outH, (double) k / factor, mvs, 16);
+                                        outFrame = blendMotion(prevRgb, rgb, outW, outH, (double) k / factor, mvs, mvBlock);
                                     }
                                     gl.drawFrame(outFrame, baseNs + (long) (k * dtSec / factor * 1_000_000_000L));
                                     outFrames++;
@@ -237,9 +251,14 @@ public class FrameInterpProcessor {
                     }
                     encoder.signalEndOfInputStream();
                     eosSent = true;
+                    cb.onProgress(99.3, outFrames, estTotal, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在封装补帧成片…");
+                }
+                if (decoderEos) {
+                    try { Thread.sleep(2); } catch (InterruptedException ignored) {}
                 }
                 pump.pump(false);
             }
+            cb.onProgress(99.7, outFrames, estTotal, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "视频流封装完成，正在生成文件…");
 
             pump.stopMuxer();
             pump = null;

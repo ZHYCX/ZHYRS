@@ -210,6 +210,21 @@ final class VideoSRViewModel: ObservableObject {
     private var mediaImportGeneration: Int = 0
     private var runID: UUID?
     private var lastProgressUIUpdate = Date.distantPast
+    private var pendingProgressUI: SRProgress? = nil
+    private var progressFlushScheduled = false
+
+    @MainActor
+    private func applyProgressUI(_ p: SRProgress) {
+        lastProgressUIUpdate = Date()
+        percent = p.percent
+        if p.percent >= 99.5 && p.fps == 0 {
+            statsLine = "画面处理完成（\(p.frame) 帧）· 正在封装音轨与 MP4（\(String(format: "%.1f%%", p.percent))）"
+        } else if p.fps > 0 {
+            statsLine = String(format: "已处理 %d/%d 帧 · %.2f 帧/秒 · 预计剩余 %.0f 秒", p.frame, max(p.frame, p.total), p.fps, p.eta)
+        } else {
+            statsLine = String(format: "AI 超分中 · %d/%d 帧（%.1f%%）", p.frame, max(p.frame, p.total), p.percent)
+        }
+    }
     private var lastPreviewUIUpdate = Date.distantPast
 
     var effectiveTargetShortEdge: Int {
@@ -749,13 +764,23 @@ final class VideoSRViewModel: ObservableObject {
                         Task { @MainActor in
                             let now = Date()
                             guard self.isRunning else { return }
-                            guard now.timeIntervalSince(self.lastProgressUIUpdate) >= 0.2 || p.percent >= 99.9 else { return }
-                            self.lastProgressUIUpdate = now
-                            self.percent = p.percent
-                            if p.fps > 0 {
-                                self.statsLine = String(format: "已处理 %d/%d 帧 · %.2f 帧/秒 · 预计剩余 %.0f 秒", p.frame, max(p.frame, p.total), p.fps, p.eta)
+                            if now.timeIntervalSince(self.lastProgressUIUpdate) >= 0.2 || p.percent >= 99.5 {
+                                self.pendingProgressUI = nil
+                                self.applyProgressUI(p)
                             } else {
-                                self.statsLine = String(format: "AI 超分中 · %d/%d 帧（%.1f%%）", p.frame, max(p.frame, p.total), p.percent)
+                                self.pendingProgressUI = p
+                                if !self.progressFlushScheduled {
+                                    self.progressFlushScheduled = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                        Task { @MainActor in
+                                            self.progressFlushScheduled = false
+                                            if let pend = self.pendingProgressUI, self.isRunning {
+                                                self.pendingProgressUI = nil
+                                                self.applyProgressUI(pend)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     },

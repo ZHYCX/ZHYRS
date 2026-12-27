@@ -34,7 +34,9 @@ struct SRModelSpec: Identifiable, Hashable {
     static var defaultModel: SRModelSpec { all.first(where: { $0.id == defaultModelID }) ?? all[0] }
 
     static let all: [SRModelSpec] = [
-        SRModelSpec(id: "general-4x", title: "轻量通用小模型", badge: "默认·最稳", detail: "默认模型，体积最小、内存占用最低、后台运行最稳定，适合日常视频与照片", scale: 4, resource: "realesr-general-x4v3_256", weightMB: "4.9 MB"),
+        SRModelSpec(id: "general-4x", title: "轻量通用小模型", badge: "视频专属·默认", detail: "视频超分专属推荐：体积最小、内存占用最低、后台运行最稳定", scale: 4, resource: "realesr-general-x4v3_256", weightMB: "4.9 MB"),
+        SRModelSpec(id: "swinir-m-4x", title: "SwinIR-M 照片纹理专属", badge: "图片专属", detail: "图片放大专属推荐：Transformer 局部纹理重建，照片质感与边缘细节自然", scale: 4, resource: "swinir_m_rw_256", weightMB: "32 MB"),
+        SRModelSpec(id: "x4plus-anime-4x", title: "动漫线条专属 6B", badge: "动漫专属", detail: "二次元动画与插画专属：RealESRGAN anime 6B 残差网络，色块干净、线条锐利", scale: 4, resource: "RealESRGAN_x4plus_anime_6B_256", weightMB: "8.7 MB"),
         SRModelSpec(id: "x2plus-2x", title: "高画质均衡", badge: "均衡", detail: "完整 23 层残差网络，细节自然，适合中长视频", scale: 2, resource: "RealESRGAN_x2plus_256", weightMB: "67 MB"),
         SRModelSpec(id: "x4plus-4x", title: "极致精修", badge: "最慢", detail: "官方最高画质模型，细节最强但速度慢，适合短片精修", scale: 4, resource: "RealESRGAN_x4plus_256", weightMB: "67 MB", preferGPU: true),
         SRModelSpec(id: "drct-webphoto-4x", title: "DRCT-L 写实精修（大模型）", badge: "大模型", detail: "2700 万参数 DRCT-L 网络，擅长真实照片纹理，GPU 推理内存更稳", scale: 4, resource: "drct_l_webphoto_128", weightMB: "87 MB", tileSize: 128, preferGPU: true),

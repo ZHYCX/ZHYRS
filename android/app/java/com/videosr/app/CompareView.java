@@ -22,7 +22,7 @@ public class CompareView extends View {
     private float panX = 0, panY = 0;
 
     private float lastX = 0, lastY = 0, downX = 0, downY = 0;
-    private boolean dragging = false, pinching = false;
+    private boolean dragging = false, pinching = false, dragDividerMode = true;
     private long lastTapTime = 0;
 
     private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -70,8 +70,11 @@ public class CompareView extends View {
 
     private void clampPan() {
         float w = getWidth(), h = getHeight();
-        float mx = Math.max(0, w * (scale - 1f) / 2f);
-        float my = Math.max(0, h * (scale - 1f) / 2f);
+        Bitmap ref = orig != null ? orig : sr;
+        if (w <= 0 || h <= 0 || ref == null || ref.getWidth() <= 0 || ref.getHeight() <= 0) { panX = 0; panY = 0; return; }
+        float fit = Math.min(w / (float) ref.getWidth(), h / (float) ref.getHeight());
+        float mx = Math.max(0, (ref.getWidth() * fit * scale - w) / 2f);
+        float my = Math.max(0, (ref.getHeight() * fit * scale - h) / 2f);
         panX = clamp(panX, -mx, mx);
         panY = clamp(panY, -my, my);
     }
@@ -92,6 +95,7 @@ public class CompareView extends View {
             case MotionEvent.ACTION_DOWN:
                 downX = lastX = ev.getX(idx);
                 downY = lastY = ev.getY(idx);
+                dragDividerMode = (scale <= 1.01f || Math.abs(lastX - getWidth() * divider) <= dp(22));
                 dragging = true;
                 getParent().requestDisallowInterceptTouchEvent(true);
                 break;
@@ -103,7 +107,7 @@ public class CompareView extends View {
                 if (!pinching && dragging && ev.getPointerCount() == 1) {
                     float x = ev.getX(0), y = ev.getY(0);
                     float dx = x - lastX, dy = y - lastY;
-                    if (scale > 1.01f) {
+                    if (!dragDividerMode && scale > 1.01f) {
                         panX += dx; panY += dy;
                         clampPan();
                     } else {
@@ -115,9 +119,11 @@ public class CompareView extends View {
                 break;
             case MotionEvent.ACTION_POINTER_UP:
                 if (ev.getPointerCount() <= 2) {
-                    // 剩余一根手指时重置其跟踪坐标避免跳动
+                    // 双指松开一根后剩余手指立即可继续平移/拖线，不用重新抬手触摸
                     int rem = ev.getActionIndex() == 0 ? 1 : 0;
-                    lastX = ev.getX(rem); lastY = ev.getY(rem);
+                    lastX = downX = ev.getX(rem); lastY = downY = ev.getY(rem);
+                    dragging = true;
+                    if (dragDividerMode) dragDividerMode = (scale <= 1.01f);
                 }
                 break;
             case MotionEvent.ACTION_UP:
@@ -226,8 +232,8 @@ public class CompareView extends View {
             float fit = Math.min(w / bw, h / bh);
             mBase.reset();
             mBase.setScale(fit * scale, fit * scale);
-            float dx = (w - bw * fit) / 2f + panX * fit;
-            float dy = (h - bh * fit) / 2f + panY * fit;
+            float dx = (w - bw * fit) / 2f + panX;
+            float dy = (h - bh * fit) / 2f + panY;
             mBase.postTranslate(dx, dy);
             canvas.drawBitmap(bmp, mBase, bmpPaint);
         } else {

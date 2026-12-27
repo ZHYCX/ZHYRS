@@ -48,6 +48,16 @@ MODELS = {
         "scale": 4, "tile": 128, "stride": 112, "gpu": True,
         "label": "DRCT-L 写实大模型 (4x · 27.6M 参数 · GPU 加速)",
     },
+    "swinir-m-4x": {
+        "file": "swinir_m_rw_256.mlpackage",
+        "scale": 4, "tile": 256, "stride": 224,
+        "label": "SwinIR-M 照片纹理专属模型 (4x · Transformer 精修)",
+    },
+    "x4plus-anime-4x": {
+        "file": "RealESRGAN_x4plus_anime_6B_256.mlpackage",
+        "scale": 4, "tile": 256, "stride": 224,
+        "label": "动漫线条专属 RealESRGAN anime 6B (4x)",
+    },
 }
 
 FFMPEG = os.environ.get("VIDEOSR_FFMPEG", "/Users/zhy/.local/bin/ffmpeg")
@@ -444,7 +454,17 @@ def main():
         except Exception:
             pass
 
-    enc_ret = enc.wait(timeout=120)
+    emit({"type": "stage", "stage": "正在封装音视频与 MP4 索引…"})
+    emit({"type": "progress", "frame": idx, "total": max(idx, total_frames), "fps": 0, "frameMs": 0,
+          "percent": 99.6, "eta": 0, "elapsed": round(time.time() - t_start, 1), "stage": "正在封装音视频与 MP4"})
+    try:
+        enc_ret = enc.wait(timeout=600)
+    except Exception as _wait_exc:
+        try:
+            enc.kill()
+        except Exception:
+            pass
+        raise RuntimeError(f"ffmpeg 收尾封装超时或异常：{_wait_exc}")
     err_bytes = enc.stderr.read() if enc.stderr else b""
     if enc_ret != 0:
         raise RuntimeError(f"ffmpeg 编码失败 (code={enc_ret}): {err_bytes.decode('utf-8', errors='ignore')[-1500:]}")

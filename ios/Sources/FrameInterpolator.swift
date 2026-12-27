@@ -6,6 +6,12 @@ import CoreGraphics
 import Vision
 import UIKit
 
+private final class InterpFinishOnceBox {
+    let lock = NSLock()
+    var resumed = false
+    var timeoutItem: DispatchWorkItem? = nil
+}
+
 enum FrameInterpError: LocalizedError {
     case noVideoTrack
     case writerFailed(String)
@@ -37,6 +43,7 @@ final class FrameInterpolator {
              output: URL,
              factor: Int,
              maxDuration: Double,
+             flowAccuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy = .medium,
              onMeta: (Meta) -> Void,
              onStage: (String) -> Void,
              onLog: (String) -> Void,
@@ -202,7 +209,7 @@ final class FrameInterpolator {
                         flowArr = try autoreleasepool { () -> [Float]? in
                             let req = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: pb, options: [:])
                             req.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
-                            req.computationAccuracy = .low
+                            req.computationAccuracy = flowAccuracy
                             let handler = VNImageRequestHandler(cvPixelBuffer: p, options: [:])
                             try handler.perform([req])
                             guard let fp = req.results?.first?.pixelBuffer else { return nil }
@@ -289,12 +296,16 @@ final class FrameInterpolator {
             throw FrameInterpError.cancelled
         }
 
+        onStage("正在封装补帧成片与音轨…")
+        onProgress(estFrames, max(1, estFrames), 0, 0)
         vInput.markAsFinished()
         if let aIn = aInput, let aTrack = audioTracks.first {
             onLog("[音频] 正在无损封装原音轨")
             let aReader = try AVAssetReader(asset: asset)
-            if maxDuration > 0 {
-                aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxDuration, preferredTimescale: 600))
+            let vTrackDurSec = vTrack.timeRange.duration.seconds
+            let aEndSec = maxDuration > 0 ? maxDuration : (vTrackDurSec.isFinite && vTrackDurSec > 0 ? vTrackDurSec : 0)
+            if aEndSec > 0 {
+                aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: aEndSec, preferredTimescale: 600))
             }
             let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
             aReader.add(aOut)
@@ -304,10 +315,14 @@ final class FrameInterpolator {
                     let shouldBreak: Bool = autoreleasepool {
                         guard let s = aOut.copyNextSampleBuffer() else { return true }
                         if sessionStarted && CMSampleBufferGetPresentationTimeStamp(s) < sessionStartPTS { return false }
+                        var awUs = 0
                         while !aIn.isReadyForMoreMediaData && writer.status == .writing && !cancelled {
                             usleep(2000)
+                            awUs += 2000
+                            if awUs > 15_000_000 { break }
                         }
                         if writer.status != .writing || cancelled { return true }
+                        if !aIn.isReadyForMoreMediaData { return true }
                         var aOK = false
                         let aErr = ZHYRSRunGuarded("补帧音轨写入") { aOK = aIn.append(s) }
                         if aErr != nil || !aOK {
@@ -323,7 +338,32 @@ final class FrameInterpolator {
         }
         aInput?.markAsFinished()
 
-        await writer.finishWriting()
+        onLog("[收尾] 音轨封装结束，正在生成最终 MP4…")
+        let finBox = InterpFinishOnceBox()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let tw = DispatchWorkItem {
+                finBox.lock.lock()
+                let once = !finBox.resumed
+                finBox.resumed = true
+                finBox.lock.unlock()
+                guard once else { return }
+                if writer.status == .writing { writer.cancelWriting() }
+                cont.resume(throwing: FrameInterpError.writerFailed("补帧收尾封装超过 90 秒未完成，已自动中止"))
+            }
+            finBox.lock.lock()
+            finBox.timeoutItem = tw
+            finBox.lock.unlock()
+            writer.finishWriting {
+                finBox.lock.lock()
+                let once = !finBox.resumed
+                finBox.resumed = true
+                finBox.lock.unlock()
+                guard once else { return }
+                finBox.timeoutItem?.cancel()
+                cont.resume(returning: ())
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: tw)
+        }
         guard writer.status == .completed else {
             throw FrameInterpError.writerFailed(writer.error?.localizedDescription ?? "编码未正常完成")
         }

@@ -55,10 +55,11 @@ public class MainActivity extends Activity {
 
     // 模型数据
     private static final String[][] BUILTIN_MODELS = {
-            {"realesr-general-x4v3", "4", "通用高清（推荐）", "细节清晰"},
-            {"realesr-animevideov3-x2", "2", "极速模式", "速度最快"},
-            {"realesrgan-x4plus-anime", "4", "动漫模式", "适合动画线条"},
-            {"realesrgan-x4plus", "4", "极致精修", "官方完整大模型"},
+            {"realesr-general-x4v3", "4", "通用高清（视频超分专属）", "视频超分默认专属模型，速度画质均衡"},
+            {"realesr-animevideov3-x4", "4", "动漫极速专属（4x）", "动画视频专属小模型，线条干净速度最快"},
+            {"realesr-animevideov3-x2", "2", "极速模式（2x）", "速度最快"},
+            {"realesrgan-x4plus-anime", "4", "动漫精修专属（6B）", "适合二次元动画线条精细放大"},
+            {"realesrgan-x4plus", "4", "照片极致精修（图片专属）", "照片细节放大专属模型"},
     };
     private final List<String[]> modelItems = new ArrayList<>();
 
@@ -105,10 +106,11 @@ public class MainActivity extends Activity {
     private Uri intVideoUri = null;
     private File intDirectFile = null;
     private String intName = "", intInfo = "", intBaseName = "video";
-    private int intFactor = 2, intDurIdx = 1;
+    private int intFactor = 2, intDurIdx = 1, intModelIdx = 1;
+    private static final String[] INT_MODEL_LABELS = {"极速运动模型", "均衡运动模型", "精细运动模型"};
     private double intSourceFps = 30.0;
     private boolean intRunning = false;
-    private LinearLayout intFactorRow, intDurRow, intDoneRow;
+    private LinearLayout intFactorRow, intDurRow, intDoneRow, intModelRow;
     private TextView intNameTv, intInfoTv, intFpsTv, intStageTv, intPctTv, intStatsTv, intShareBtn, intPlayBtn;
     private Button intStartBtn;
     private ProgressBar intProgress;
@@ -118,7 +120,7 @@ public class MainActivity extends Activity {
 
     // 图片放大页状态与控件
     private Uri imgUri = null;
-    private String imgModelId = BUILTIN_MODELS[0][0];
+    private String imgModelId = "realesrgan-x4plus";
     private int imgModelScale = 4;
     private String imgScaleKey = "4"; // "2" "4" "native"
     private boolean imgRunning = false, imgSaved = false, imgLoading = false;
@@ -1102,6 +1104,20 @@ public class MainActivity extends Activity {
             if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
             intFactorRow.addView(c, lp);
         }
+        intModelRow = new LinearLayout(this);
+        intModelRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < INT_MODEL_LABELS.length; i++) {
+            final int mi = i;
+            TextView c = cleanChip(INT_MODEL_LABELS[i], i == intModelIdx, v -> {
+                intModelIdx = mi;
+                prefs.edit().putInt("int_model_profile", intModelIdx).apply();
+                refreshIntChips();
+            });
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) mlp.setMargins(dp(5), 0, 0, 0);
+            intModelRow.addView(c, mlp);
+        }
+        addParamRow(pc, "模型", intModelRow);
         addParamRow(pc, "倍率", intFactorRow);
 
         intDurRow = new LinearLayout(this);
@@ -1179,6 +1195,11 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             styleChip((TextView) intFactorRow.getChildAt(i), intFactor == i + 1);
             styleChip((TextView) intDurRow.getChildAt(i), intDurIdx == i);
+        }
+        if (intModelRow != null) {
+            for (int i = 0; i < intModelRow.getChildCount(); i++) {
+                styleChip((TextView) intModelRow.getChildAt(i), intModelIdx == i);
+            }
         }
     }
 
@@ -1276,11 +1297,12 @@ public class MainActivity extends Activity {
         intStageTv.setText("初始化补帧…"); intProgress.setProgress(0); intPctTv.setText("0%");
         final double maxDur = DUR_VALUES[intDurIdx];
         final int factor = intFactor;
+        final int modelProfile = intModelIdx;
         new Thread(() -> {
             try {
                 final File f = intDirectFile != null ? intDirectFile : new File(VideoProcessor.findVideoPath(this, intVideoUri));
                 final String base = intDirectFile != null ? f.getName().replaceAll("\\.[^.]+$", "") : intBaseName;
-                FrameInterpProcessor.run(this, f, base, factor, maxDur, new VideoProcessor.Callback() {
+                FrameInterpProcessor.run(this, f, base, factor, maxDur, modelProfile, new VideoProcessor.Callback() {
                     @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
                     @Override public void onProgress(double pct, int done, int total, double fps, double eta, long el, String stg) {
                         runOnUiThread(() -> {
@@ -1710,12 +1732,19 @@ public class MainActivity extends Activity {
             if (srShortEdge > 0) srLastSeekSE = srShortEdge;
         }
         syncResSeekBar();
+        if (!prefs.getBoolean("defaults_migrated_125", false)) {
+            String curImg = prefs.getString("img_model_base", null);
+            SharedPreferences.Editor e = prefs.edit().putBoolean("defaults_migrated_125", true).putInt("int_model_profile", 1);
+            if (curImg == null || curImg.equals("realesr-general-x4v3")) e.putString("img_model_base", "realesrgan-x4plus");
+            e.apply();
+        }
+        intModelIdx = Math.max(0, Math.min(2, prefs.getInt("int_model_profile", 1)));
         srSharpIdx = Math.max(0, Math.min(2, prefs.getInt("sr_sharp_idx", 1)));
         imgSharpIdx = Math.max(0, Math.min(2, prefs.getInt("img_sharp_idx", 1)));
         refreshSrChips();
         refreshImgSharpChips();
 
-        imgModelId = prefs.getString("img_model_base", BUILTIN_MODELS[0][0]);
+        imgModelId = prefs.getString("img_model_base", "realesrgan-x4plus");
         for (String[] m : modelItems) if (m[0].equals(imgModelId)) { imgModelScale = Integer.parseInt(m[1]); imgModelTv.setText(m[2]); }
 
         // 恢复超分上次视频

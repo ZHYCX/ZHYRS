@@ -467,7 +467,7 @@ private final class SessionBox<T>: ActiveSessionHandle {
 
     private func pushStatus(percent: Double, fps: Double, force: Bool) {
         let now = Date()
-        guard force || now.timeIntervalSince(lastPushDate) >= 0.8 else { return }
+        guard force || percent >= 99.5 || now.timeIntervalSince(lastPushDate) >= 0.8 else { return }
         lastPushDate = now
 
         if mode == .continued {

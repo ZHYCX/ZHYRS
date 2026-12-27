@@ -37,6 +37,18 @@ struct PreviewImages {
     let cropSr: UIImage
 }
 
+private final class AudioVideoPaceBox {
+    let lock = NSLock()
+    var lastVideoPts: Double = 0
+    var videoDone: Bool = false
+}
+
+private final class FinishOnceBox {
+    let lock = NSLock()
+    var resumed = false
+    var timeoutItem: DispatchWorkItem? = nil
+}
+
 /// 视频超分管线：AVAssetReader 解码 -> CoreML 瓦片超分 -> AVAssetWriter H.264 编码（原音频透传）
 final class VideoEngine {
     private let lock = NSLock()
@@ -144,11 +156,14 @@ final class VideoEngine {
         let sizing = Self.resolveSizing(sourceW: w, sourceH: h, scale: scale, targetShortEdge: targetShortEdge)
         let inW = sizing.inW, inH = sizing.inH, sw = sizing.outW, sh = sizing.outH
 
-        var effDuration = duration
+        let vTrackDurRaw = vTrack.timeRange.duration.seconds
+        let vTrackDur = (vTrackDurRaw.isFinite && vTrackDurRaw > 0) ? vTrackDurRaw : duration
+        var effDuration = vTrackDur > 0 ? vTrackDur : duration
         if maxDuration > 0 && (effDuration <= 0 || maxDuration < effDuration) {
             effDuration = maxDuration
         }
-        let totalFrames = max(1, Int((effDuration * fps).rounded()))
+        let totalFrames = max(1, Int((effDuration * fps).rounded(.up)))
+        let audioEndLimit = effDuration > 0 ? effDuration : duration
 
         // 加载 CoreML 模型（内置或外部导入）
         onStage("加载 CoreML 模型到苹果神经网络引擎")
@@ -271,38 +286,58 @@ final class VideoEngine {
         onStage(stage)
 
         var idx = 0
+        var lastReportedPct: Double = 0
         var lastPreview = -100
         let previewInterval = 12
 
         // 音轨与画面并发交错写入：MP4 复用器要求音视频时间戳交错推进，若等视频全写完再补音轨，
         // 画面超过约 1.5~2 秒就会被编码输入反压卡死（真机与模拟器均会出现 isReadyForMoreMediaData 长时不可用）。
+        let paceBox = AudioVideoPaceBox()
         var audioTask: Task<Void, Never>? = nil
         if let aIn = aInput, let aTrack = audioTracks.first {
             let aReader = try AVAssetReader(asset: asset)
-            if maxDuration > 0 {
-                aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxDuration, preferredTimescale: 600))
+            if audioEndLimit > 0 {
+                aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: audioEndLimit, preferredTimescale: 600))
             }
             let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
             aReader.add(aOut)
             if aReader.startReading() {
                 onLog("[音频] 并发复用原视频音轨（不重新编码，完整保留）")
-                audioTask = Task.detached(priority: .utility) { [weak self] in
+                audioTask = Task.detached(priority: .utility) { [weak self, paceBox] in
+                    var pendingSample: CMSampleBuffer? = nil
+                    var audioFlushDeadline: Date? = nil
                     while aReader.status == .reading && !Task.isCancelled {
                         if let self, self.isCancelled { break }
                         if writer.status != .writing { break }
-                        guard let sBuf = aOut.copyNextSampleBuffer() else { break }
+                        paceBox.lock.lock()
+                        let vDone = paceBox.videoDone
+                        let vPts = paceBox.lastVideoPts
+                        paceBox.lock.unlock()
+                        if vDone {
+                            if audioFlushDeadline == nil { audioFlushDeadline = Date().addingTimeInterval(6) }
+                            if let dl = audioFlushDeadline, Date() > dl { break }
+                        }
+                        if pendingSample == nil { pendingSample = aOut.copyNextSampleBuffer() }
+                        guard let sBuf = pendingSample else { break }
+                        let sPts = CMSampleBufferGetPresentationTimeStamp(sBuf).seconds
+                        if sPts.isFinite && audioEndLimit > 0 && sPts > audioEndLimit + 0.02 { break }
+                        if !vDone && sPts.isFinite && sPts > vPts + 2.0 {
+                            usleep(10000)
+                            continue
+                        }
                         var audioWaitUs = 0
                         while !aIn.isReadyForMoreMediaData && writer.status == .writing && !Task.isCancelled {
                             if let self, self.isCancelled { break }
                             usleep(2000)
                             audioWaitUs += 2000
-                            if audioWaitUs > 60_000_000 { break }
+                            if audioWaitUs > 15_000_000 { break }
                         }
-                        if Task.isCancelled || writer.status != .writing { break }
+                        if Task.isCancelled { break }
                         if let self, self.isCancelled { break }
-                        var aOK = false
-                        let aErr = ZHYRSRunGuarded("音轨写入") { aOK = aIn.append(sBuf) }
-                        if aErr != nil || !aOK { break }
+                        if !aIn.isReadyForMoreMediaData && !vDone { continue }
+                        let aOK = aIn.append(sBuf)
+                        pendingSample = nil
+                        if !aOK { break }
                     }
                     aReader.cancelReading()
                 }
@@ -323,8 +358,10 @@ final class VideoEngine {
                     if now.timeIntervalSince(lastTilePush) >= 0.3 || ratio >= 0.999 {
                         lastTilePush = now
                         let subPct = (Double(curIdx) + ratio) * 100.0 / Double(max(1, totalFrames))
+                        let pctNow = max(lastReportedPct, min(99.2, subPct))
+                        lastReportedPct = pctNow
                         onProgress(SRProgress(frame: curIdx, total: totalFrames, fps: 0, frameMs: 0,
-                                              percent: min(99.5, subPct), eta: 0, elapsed: Date().timeIntervalSince(tStart)))
+                                              percent: pctNow, eta: 0, elapsed: Date().timeIntervalSince(tStart)))
                     }
                 })
             if self.isCancelled { throw VideoSRError.cancelled }
@@ -411,16 +448,20 @@ final class VideoEngine {
                 if !appendOK {
                     throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器写入状态异常")
                 }
+                paceBox.lock.lock()
+                if pts.seconds.isFinite { paceBox.lastVideoPts = pts.seconds }
+                paceBox.lock.unlock()
 
                 let elapsed = Date().timeIntervalSince(tStart)
                 let avgFps = elapsed > 0 ? Double(idx) / elapsed : 0
                 let eta = (totalFrames > idx && avgFps > 0) ? Double(totalFrames - idx) / avgFps : 0
                 let frameMs = Date().timeIntervalSince(tFrame) * 1000
+                lastReportedPct = max(lastReportedPct, min(99.4, Double(idx) * 100.0 / Double(totalFrames)))
                 if idx == 1 || idx % 2 == 0 {
                     onProgress(SRProgress(
                         frame: idx, total: totalFrames,
                         fps: avgFps, frameMs: frameMs,
-                        percent: min(99.9, Double(idx) * 100.0 / Double(totalFrames)),
+                        percent: max(lastReportedPct, min(99.4, Double(idx) * 100.0 / Double(totalFrames))),
                         eta: eta, elapsed: elapsed
                     ))
                 }
@@ -449,6 +490,11 @@ final class VideoEngine {
             throw VideoSRError.cancelled
         }
 
+        paceBox.lock.lock(); paceBox.videoDone = true; paceBox.lock.unlock()
+        onStage("正在封装音视频并收尾…")
+        let finPct = max(99.6, lastReportedPct)
+        onProgress(SRProgress(frame: idx, total: max(idx, totalFrames), fps: 0, frameMs: 0, percent: finPct, eta: 0, elapsed: Date().timeIntervalSince(tStart)))
+        onLog("[收尾] 画面共处理 \(idx) 帧（源片估算 \(totalFrames) 帧），正在封装 MP4 与音轨…")
         vInput.markAsFinished()
 
         if let audioTask {
@@ -456,7 +502,32 @@ final class VideoEngine {
         }
         aInput?.markAsFinished()
 
-        await writer.finishWriting()
+        onLog("[收尾] 音轨写入结束，等待编码器 flush…")
+        let finBox = FinishOnceBox()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let tw = DispatchWorkItem {
+                finBox.lock.lock()
+                let once = !finBox.resumed
+                finBox.resumed = true
+                finBox.lock.unlock()
+                guard once else { return }
+                if writer.status == .writing { writer.cancelWriting() }
+                cont.resume(throwing: VideoSRError.writerFailed("成片收尾封装超过 90 秒未完成，已自动中止（可重试或改用较短时长）"))
+            }
+            finBox.lock.lock()
+            finBox.timeoutItem = tw
+            finBox.lock.unlock()
+            writer.finishWriting {
+                finBox.lock.lock()
+                let once = !finBox.resumed
+                finBox.resumed = true
+                finBox.lock.unlock()
+                guard once else { return }
+                finBox.timeoutItem?.cancel()
+                cont.resume(returning: ())
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: tw)
+        }
         guard writer.status == .completed else {
             throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "写入未完成")
         }

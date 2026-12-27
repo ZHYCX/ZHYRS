@@ -47,7 +47,7 @@ rm -rf "$BUILD"
 mkdir -p "$APP"
 
 echo "==> 编译 CoreML 模型 (.mlpackage -> .mlmodelc)"
-for m in realesr-general-x4v3_256 RealESRGAN_x2plus_256 RealESRGAN_x4plus_256 drct_l_webphoto_128; do
+for m in realesr-general-x4v3_256 RealESRGAN_x2plus_256 RealESRGAN_x4plus_256 drct_l_webphoto_128 swinir_m_rw_256 RealESRGAN_x4plus_anime_6B_256; do
   if [ -d "$MODELS_SRC/$m.mlpackage" ]; then
     xcrun coremlcompiler compile "$MODELS_SRC/$m.mlpackage" "$APP" --platform iOS --deployment-target 17.0 >/dev/null
   else
@@ -72,8 +72,8 @@ cat > "$APP/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRS</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.2.4</string>
-    <key>CFBundleVersion</key><string>7</string>
+    <key>CFBundleShortVersionString</key><string>1.2.5</string>
+    <key>CFBundleVersion</key><string>8</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -159,8 +159,8 @@ cat > "$EXT_DIR/Info.plist" <<EXPLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRSActivityExtension</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleShortVersionString</key><string>1.2.4</string>
-    <key>CFBundleVersion</key><string>7</string>
+    <key>CFBundleShortVersionString</key><string>1.2.5</string>
+    <key>CFBundleVersion</key><string>8</string>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM_NAME</string></array>
     <key>DTPlatformName</key><string>$PLATFORM_DIR</string>
