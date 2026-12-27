@@ -1,10 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// 可交互的原图 / 超分对比拉杆组件：
-/// - 白线手柄独立手势：任意缩放倍率下直接拖白线（或 1x 下拖画面任意处）都可移动对比线
-/// - 双指捏合或 +/- 按钮放大缩小（1x ~ 8x），放大后拖动画面任意处平移，偏移按图片实际显示尺寸严格夹紧
-/// - 双击画面在 1x / 2.5x 间平滑切换
+/// 可交互的原图 / 超分对比组件（无遮挡优化版）：
+/// - 画面内只有细白对比线与角落小标签：去掉中央圆钮与右下角缩放浮层，主体不再被遮挡
+/// - 对比线控制滑杆移到预览框正下方：点按或拖动下方滑杆即可精准移动上方白条；1x 下也可直接拖画面或点画面定位
+/// - 双指捏合或下方 −/+ 按钮放大缩小（1x~8x）：放大时拖动画面平移查看细节，下方滑杆依然独立可控对比线
 struct BeforeAfterCompareView: View {
     let orig: UIImage?
     let sr: UIImage?
@@ -40,7 +40,6 @@ struct BeforeAfterCompareView: View {
 
     private var springAnim: Animation { reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.86) }
 
-    /// 图片 scaledToFit 后的实际绘制尺寸（避免把黑边留白算进可拖动范围）
     private func fittedImageSize(in size: CGSize) -> CGSize {
         guard let img = (orig ?? sr), img.size.width > 1, img.size.height > 1, size.width > 1, size.height > 1 else { return size }
         let aspect = img.size.width / img.size.height
@@ -57,7 +56,8 @@ struct BeforeAfterCompareView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
+        VStack(spacing: 8) {
+            GeometryReader { geo in
                 let w = geo.size.width, h = geo.size.height
                 ZStack {
                     Color.black
@@ -69,19 +69,20 @@ struct BeforeAfterCompareView: View {
                             Rectangle().frame(width: max(0, min(w, w * divider)))
                         }
 
-                    // 分割线视觉层：不拦截触控，整条白线 44pt 宽热区都可拖动
-                    ZStack {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.95))
-                            .frame(width: 2.5, height: h)
-                            .shadow(color: .black.opacity(0.4), radius: 3, x: 0, y: 0)
-                        handleCircle
-                    }
-                    .frame(width: 44, height: h)
-                    .contentShape(Rectangle())
-                    .gesture(handleDragGesture(in: CGSize(width: w, height: h)))
-                    .position(x: min(max(22, w * divider), max(22, w - 22)), y: h / 2)
-                    .zIndex(5)
+                    // 画面内细白对比线（无圆钮）+ 独立热区
+                    Rectangle()
+                        .fill(Color.white.opacity(0.96))
+                        .frame(width: 2, height: h)
+                        .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 0)
+                        .position(x: w * divider, y: h / 2)
+                        .allowsHitTesting(false)
+
+                    Color.clear
+                        .frame(width: 36, height: h)
+                        .contentShape(Rectangle())
+                        .position(x: min(max(18, w * divider), max(18, w - 18)), y: h / 2)
+                        .gesture(handleDragGesture(in: CGSize(width: w, height: h)))
+                        .zIndex(5)
 
                     VStack {
                         HStack {
@@ -91,22 +92,13 @@ struct BeforeAfterCompareView: View {
                         }
                         Spacer()
                     }
-                    .padding(10)
+                    .padding(9)
                     .allowsHitTesting(false)
-
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            zoomControls
-                        }
-                    }
-                    .padding(10)
                     .zIndex(6)
                 }
                 .frame(width: w, height: h)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .simultaneousGesture(dragGesture(in: CGSize(width: w, height: h)))
                 .simultaneousGesture(magnifyGesture(in: CGSize(width: w, height: h)))
                 .onTapGesture(count: 2) {
@@ -116,7 +108,7 @@ struct BeforeAfterCompareView: View {
                             offset = .zero
                         } else {
                             scale = 2.5
-                            offset = clampedOffset(.zero, in: CGSize(width: w, height: h), at: 2.5)
+                            offset = .zero
                         }
                     }
                 }
@@ -130,6 +122,19 @@ struct BeforeAfterCompareView: View {
                 }
             }
             .frame(height: height)
+
+            // 预览框正下方：对比线滑动控制条（不遮挡任何画面）+ 缩放控制
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.left.and.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.secondary)
+                Slider(value: $divider, in: 0.03...0.97)
+                    .tint(.primary)
+                    .controlSize(.small)
+                zoomControls
+            }
+            .padding(.horizontal, 4)
+        }
     }
 
     @ViewBuilder
@@ -161,53 +166,36 @@ struct BeforeAfterCompareView: View {
             .background(Capsule().fill(dark ? Color.black.opacity(0.68) : Color.white.opacity(0.9)))
     }
 
-    private var handleCircle: some View {
-        ZStack {
-            Circle().fill(Color.white.opacity(0.96))
-            HStack(spacing: 1) {
-                Image(systemName: "chevron.left").font(.system(size: 8, weight: .black))
-                Image(systemName: "chevron.right").font(.system(size: 8, weight: .black))
-            }
-            .foregroundColor(.black)
-        }
-        .frame(width: 32, height: 32)
-        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-        .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 2)
-        .frame(width: 44, height: 64)
-        .contentShape(Rectangle())
-    }
-
     private var zoomControls: some View {
         HStack(spacing: 0) {
             Button { stepZoom(-0.5) } label: {
                 Image(systemName: "minus").font(.system(size: 11, weight: .bold))
-                    .frame(width: 28, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundColor(.black)
+                    .frame(width: 26, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain)
 
             Text("\(Int((scale * 100).rounded()))%")
                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                .foregroundColor(.black)
                 .frame(minWidth: 34)
 
             Button { stepZoom(0.5) } label: {
                 Image(systemName: "plus").font(.system(size: 11, weight: .bold))
-                    .frame(width: 28, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundColor(.black)
+                    .frame(width: 26, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain)
 
             Button { resetZoom() } label: {
                 Image(systemName: "arrow.counterclockwise").font(.system(size: 10, weight: .bold))
-                    .frame(width: 26, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundColor(.black)
+                    .frame(width: 26, height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain)
         }
-        .background(Capsule().fill(Color.white.opacity(0.9)))
-        .modifier(LiquidGlassCapsuleOverlay())
+        .foregroundColor(.primary)
+        .background(Capsule().fill(Color.primary.opacity(0.08)))
     }
 
     private func stepZoom(_ delta: CGFloat) {
         withAnimation(springAnim) {
             let next = min(8.0, max(1.0, scale + delta))
             scale = next
-            offset = clampedOffset(offset, in: viewSize, at: next)
+            offset = clampedOffset(next <= 1.01 ? .zero : offset, in: viewSize, at: next)
         }
     }
 
@@ -230,18 +218,19 @@ struct BeforeAfterCompareView: View {
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 2)
+        DragGesture(minimumDistance: 0)
             .onChanged { val in
                 if scale > 1.01 {
+                    if val.translation.width.magnitude < 1.5 && val.translation.height.magnitude < 1.5 { return }
                     if dragStartOffset == nil { dragStartOffset = offset }
                     let base = dragStartOffset ?? .zero
                     let next = CGSize(width: base.width + val.translation.width,
                                       height: base.height + val.translation.height)
                     offset = clampedOffset(next, in: size, at: scale)
                 } else {
-                    if dragStartDivider == nil { dragStartDivider = divider }
-                    let base = dragStartDivider ?? 0.5
-                    divider = min(0.97, max(0.03, base + val.translation.width / max(1, size.width)))
+                    // 1x 下单指触摸位置直接映射对比线，点哪指哪、跟手拖动
+                    let rel = val.location.x / max(1, size.width)
+                    divider = min(0.97, max(0.03, rel))
                 }
             }
             .onEnded { _ in
@@ -253,7 +242,6 @@ struct BeforeAfterCompareView: View {
     private func magnifyGesture(in size: CGSize) -> some Gesture {
         MagnificationGesture()
             .onChanged { val in
-                // 双指捏合时重置单指拖动基准，避免捏合后继续拖动拿旧偏移叠加卡边
                 dragStartOffset = nil
                 if pinchStartScale == nil { pinchStartScale = scale }
                 let base = pinchStartScale ?? scale
@@ -268,15 +256,5 @@ struct BeforeAfterCompareView: View {
                     withAnimation(springAnim) { scale = 1.0; offset = .zero }
                 }
             }
-    }
-}
-
-private struct LiquidGlassCapsuleOverlay: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(Color.white.opacity(0.85)), in: Capsule())
-        } else {
-            content
-        }
     }
 }

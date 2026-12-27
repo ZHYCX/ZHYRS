@@ -42,15 +42,19 @@ public class MainActivity extends Activity {
     private static final int REQ_INT_FILE = 2005;
     private static final int REQ_IMG_ALBUM = 2006;
     private static final int REQ_IMG_FILE = 2007;
+    private static final int REQ_COMBO_ALBUM = 2008;
+    private static final int REQ_COMBO_FILE = 2009;
 
     private boolean isNight;
     private int TEXT, SUB, BG, CARD, CHIP_BG, BORDER, PRIMARY_BG, PRIMARY_TEXT;
     private SharedPreferences prefs;
 
-    // 底部导航与四个页面
+    // 底部导航与五个页面（0超分 / 1补帧 / 2图片超分 / 3补帧超分 / 4设置）
+    private static final int TAB_COUNT = 5;
     private FrameLayout pageContainer;
-    private final View[] pages = new View[4];
-    private final TextView[] tabViews = new TextView[4];
+    private final View[] pages = new View[TAB_COUNT];
+    private final TextView[] tabViews = new TextView[TAB_COUNT];
+    private View srCompareBar;
     private View tabPill, tabBarFrame, tabRow;
     private android.animation.ValueAnimator tabStretchAnim;
     // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
@@ -212,23 +216,21 @@ public class MainActivity extends Activity {
         tabBar.setPadding(dp(6), dp(6), dp(6), dp(6));
         tabRow = tabBar;
         tabFrame.addView(tabBar, new FrameLayout.LayoutParams(-1, -1));
-        String[] tabs = {"超分辨率", "补帧", "图片超分", "设置"};
-        for (int i = 0; i < 4; i++) {
-            final int idx = i;
+        String[] tabs = {"超分辨率", "补帧", "图片超分", "补帧超分", "设置"};
+        for (int i = 0; i < TAB_COUNT; i++) {
             TextView tv = tv(tabs[i], 10, SUB, i == currentTab);
             tv.setGravity(Gravity.CENTER);
             tv.setBackgroundColor(Color.TRANSPARENT);
             tv.setCompoundDrawablePadding(dp(2));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
             tv.setLayoutParams(lp);
-            tv.setOnClickListener(v -> switchTab(idx));
             tabViews[i] = tv;
             tabBar.addView(tv);
             styleTabItem(i, i == currentTab);
         }
         tabFrame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int pillW = tabBar.getWidth() - dp(12);
-            int single = pillW / 4;
+            int single = pillW / TAB_COUNT;
             if (single <= 0) return;
             FrameLayout.LayoutParams plp = (FrameLayout.LayoutParams) tabPill.getLayoutParams();
             if (plp.width != single) {
@@ -237,12 +239,14 @@ public class MainActivity extends Activity {
             }
             tabPill.setTranslationX(currentTab * single);
         });
+        setupBottomNavGlassDrag(tabFrame);
         root.addView(tabFrame);
 
         pages[0] = buildSRPage();
         pages[1] = buildInterpPage();
         pages[2] = buildImagePage();
-        pages[3] = buildSettingsPage();
+        pages[3] = buildComboPage();
+        pages[4] = buildSettingsPage();
         for (View p : pages) { pageContainer.addView(p, new FrameLayout.LayoutParams(-1, -1)); GlassWidgets.wrapAllChipRows(p, isNight); applyGlassSeeks(p); }
 
         setContentView(root);
@@ -425,8 +429,8 @@ public class MainActivity extends Activity {
 
     private void switchTab(int idx) {
         int prev = currentTab;
-        currentTab = Math.max(0, Math.min(3, idx));
-        for (int i = 0; i < 4; i++) {
+        currentTab = Math.max(0, Math.min(TAB_COUNT - 1, idx));
+        for (int i = 0; i < TAB_COUNT; i++) {
             boolean show = i == currentTab;
             pages[i].setVisibility(show ? View.VISIBLE : View.GONE);
             styleTabItem(i, show);
@@ -448,7 +452,7 @@ public class MainActivity extends Activity {
             }
         }
         if (tabRow != null && tabPill != null) {
-            int single = (tabRow.getWidth() - dp(12)) / 4;
+            int single = (tabRow.getWidth() - dp(12)) / TAB_COUNT;
             if (single > 0) {
                 float toX = currentTab * single;
                 tabPill.animate().cancel();
@@ -471,7 +475,7 @@ public class MainActivity extends Activity {
                 va.start();
             }
         }
-        if (currentTab == 3) refreshSettingsMaterialPreview();
+        if (currentTab == 4) refreshSettingsMaterialPreview();
     }
 
     private android.graphics.drawable.Drawable tabIcon(int kind, int color) {
@@ -505,6 +509,17 @@ public class MainActivity extends Activity {
             android.graphics.Path m = new android.graphics.Path();
             m.moveTo(20, 67); m.lineTo(38, 50); m.lineTo(52, 61); m.lineTo(63, 51); m.lineTo(77, 66);
             c.drawPath(m, p);
+        } else if (kind == 3) {
+            // 补帧超分：圆角播放框 + 内部四角星（表示超分增强后的高帧率播放）
+            c.drawRoundRect(new android.graphics.RectF(12, 18, 84, 78), 16, 16, p);
+            android.graphics.Path sp = new android.graphics.Path();
+            sp.moveTo(45, 30); sp.quadTo(45, 46, 61, 46); sp.quadTo(45, 46, 45, 62);
+            sp.quadTo(45, 46, 29, 46); sp.quadTo(45, 46, 45, 30);
+            p.setStyle(android.graphics.Paint.Style.FILL); c.drawPath(sp, p);
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            android.graphics.Path tr = new android.graphics.Path();
+            tr.moveTo(62, 54); tr.lineTo(74, 62); tr.lineTo(62, 70); tr.close();
+            c.drawPath(tr, p);
         } else {
             c.drawCircle(48, 48, 15, p);
             for (int k = 0; k < 8; k++) {
@@ -774,7 +789,12 @@ public class MainActivity extends Activity {
         srVideoView.setVisibility(View.GONE);
         android.widget.FrameLayout.LayoutParams vvLp = new android.widget.FrameLayout.LayoutParams(-1, -1, Gravity.CENTER);
         pvFrame.addView(srVideoView, vvLp);
-        rc.addView(pvFrame, new LinearLayout.LayoutParams(-1, dp(232)));
+        rc.addView(pvFrame, new LinearLayout.LayoutParams(-1, dp(192)));
+        srCompareBar = buildCompareBar(srCompare);
+        LinearLayout.LayoutParams scbLp = new LinearLayout.LayoutParams(-1, -2);
+        scbLp.setMargins(0, dp(6), 0, 0);
+        srCompareBar.setLayoutParams(scbLp);
+        rc.addView(srCompareBar);
 
         srDoneRow = new LinearLayout(this);
         srDoneRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -885,6 +905,7 @@ public class MainActivity extends Activity {
                     : (srVideoUri != null ? srVideoUri : (srDirectFile != null ? Uri.fromFile(srDirectFile) : null));
             if (playUri != null) {
                 srCompare.setVisibility(View.GONE);
+                if (srCompareBar != null) srCompareBar.setVisibility(View.GONE);
                 srVideoView.setVisibility(View.VISIBLE);
                 if (!playUri.equals(srVideoView.getTag())) {
                     srVideoView.setTag(playUri);
@@ -899,6 +920,7 @@ public class MainActivity extends Activity {
         try { if (srVideoView.isPlaying()) srVideoView.stopPlayback(); } catch (Exception ignored) {}
         srVideoView.setVisibility(View.GONE);
         srCompare.setVisibility(View.VISIBLE);
+        if (srCompareBar != null) srCompareBar.setVisibility(View.VISIBLE);
         srCompare.setAlpha(0f);
         srCompare.animate().alpha(1f).setDuration(180).start();
         refreshSrCompare();
@@ -1001,6 +1023,8 @@ public class MainActivity extends Activity {
             adoptInterpUri(uri);
         } else if (req == REQ_IMG_ALBUM || req == REQ_IMG_FILE) {
             adoptImageUri(uri);
+        } else if (req == REQ_COMBO_ALBUM || req == REQ_COMBO_FILE) {
+            adoptComboUri(uri);
         }
     }
 
@@ -1760,7 +1784,10 @@ public class MainActivity extends Activity {
         imgCompare.setLabels("原图", "超分后");
         imgCompare.setBackground(bg(Color.BLACK, 14, 0));
         imgCompare.setClipToOutline(true);
-        rc.addView(imgCompare, new LinearLayout.LayoutParams(-1, dp(200)));
+        rc.addView(imgCompare, new LinearLayout.LayoutParams(-1, dp(172)));
+        LinearLayout.LayoutParams icbLp = new LinearLayout.LayoutParams(-1, -2);
+        icbLp.setMargins(0, dp(6), 0, 0);
+        rc.addView(buildCompareBar(imgCompare), icbLp);
 
         imgDoneRow = new LinearLayout(this);
         imgDoneRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2253,6 +2280,22 @@ public class MainActivity extends Activity {
 
     private void handleIntentExtras(Intent intent) {
         if (intent == null) return;
+        String comboPath = intent.getStringExtra("testComboPath");
+        if (comboPath != null) {
+            if (intent.hasExtra("comboShortEdge")) comboShortEdge = intent.getIntExtra("comboShortEdge", 720);
+            if (intent.hasExtra("comboTargetFps")) { comboTargetFps = intent.getIntExtra("comboTargetFps", 60); comboFpsMode = "fps"; }
+            if (intent.hasExtra("comboFactor")) { comboFactor = intent.getIntExtra("comboFactor", 2); comboFpsMode = "mult"; }
+            if (intent.hasExtra("comboDur")) { double cd = intent.getDoubleExtra("comboDur", 0); comboDurIdx = Math.abs(cd - 3) < 0.1 ? 0 : (Math.abs(cd - 5) < 0.1 ? 1 : (Math.abs(cd - 10) < 0.1 ? 2 : 3)); }
+            if (comboShortEdge == 0 && intent.hasExtra("comboNative")) comboShortEdge = 0;
+            final double testCDur = intent.getDoubleExtra("comboDur", -1);
+            switchTab(3);
+            adoptComboDirectFile(new File(comboPath));
+            if (comboModelTv != null) {
+                comboModelTv.setText(comboModelTitle);
+            }
+            refreshComboChips(); updateComboFpsLabel();
+            new android.os.Handler(getMainLooper()).postDelayed(() -> startComboTask(testCDur), 900);
+        }
         String zip = intent.getStringExtra("importModelZipPath");
         if (zip != null) startImportZip(Uri.fromFile(new File(zip)));
 
@@ -2385,6 +2428,591 @@ public class MainActivity extends Activity {
         if (proBtn != null) { proBtn.setText("已解锁 Pro ✨"); styleMainBtn(proBtn, true, true); }
         if (proSubTv != null) proSubTv.setText("已永久解锁 · 朋友内部价 ¥0（免费）");
         toast("已自动解锁 Pro，软件名变为 ZHYRsPro");
+    }
+
+
+    // ==================== 预览框底部对比控制条（画面内零遮挡） ====================
+
+    private View buildCompareBar(final CompareView cv) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(12), dp(4), dp(8), dp(4));
+        bar.setBackground(chipBg(false));
+
+        TextView lbl = tv("对比", 11, SUB, true);
+        bar.addView(lbl, new LinearLayout.LayoutParams(dp(30), dp(30)));
+
+        final TextView posTv = tv("50%", 10, SUB, true);
+        posTv.setGravity(Gravity.CENTER);
+        final android.view.View[] trackHolder = new android.view.View[1];
+
+        android.view.View track = new android.view.View(this) {
+            float pos = cv.getDividerRatio();
+            final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                super.onDraw(canvas);
+                float w = getWidth(), cy = getHeight() / 2f;
+                paint.setColor(isNight ? 0x44ffffff : 0x22000000);
+                float r = (float) (dp(2) * 1.25);
+                canvas.drawRoundRect(dp(8), cy - r, Math.max(dp(8), w - dp(8)), cy + r, r, r, paint);
+                float knobX = dp(8) + (w - dp(16)) * pos;
+                paint.setColor(isNight ? 0xeeffffff : 0xff1c1c1e);
+                canvas.drawCircle(knobX, cy, (float) dp(9), paint);
+                paint.setColor(isNight ? 0xff1c1c1e : 0xffffffff);
+                canvas.drawCircle(knobX, cy, (float) dp(3) * 1.1f, paint);
+            }
+        };
+        trackHolder[0] = track;
+        track.setContentDescription("拖动调整对比线位置");
+        track.setOnTouchListener((v, ev) -> {
+            int action = ev.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_MOVE) {
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                float w = Math.max(1f, track.getWidth());
+                float rel = (ev.getX() - dp(8)) / Math.max(1f, w - dp(16));
+                cv.setDividerRatio(rel);
+                return true;
+            }
+            if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                return true;
+            }
+            return true;
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        tlp.setMargins(dp(4), 0, dp(4), 0);
+        bar.addView(track, tlp);
+
+        bar.addView(posTv, new LinearLayout.LayoutParams(dp(34), dp(30)));
+
+        final TextView zoomTv = tv("100%", 10, TEXT, true);
+        zoomTv.setGravity(Gravity.CENTER);
+
+        cv.setOnCompareChangeListener((divider, scale) -> runOnUiThread(() -> {
+            posTv.setText(Math.round(divider * 100) + "%");
+            zoomTv.setText(Math.round(scale * 100) + "%");
+            trackHolder[0].postInvalidate();
+        }));
+
+        TextView bMinus = tv("−", 15, TEXT, true), bPlus = tv("+", 14, TEXT, true), bReset = tv("↺", 13, TEXT, true);
+        bMinus.setGravity(Gravity.CENTER); bPlus.setGravity(Gravity.CENTER); bReset.setGravity(Gravity.CENTER);
+        zoomTv.setGravity(Gravity.CENTER);
+        bMinus.setOnClickListener(v -> cv.stepZoomBy(-0.5f));
+        bPlus.setOnClickListener(v -> cv.stepZoomBy(0.5f));
+        bReset.setOnClickListener(v -> cv.resetCompare());
+        bar.addView(bMinus, new LinearLayout.LayoutParams(dp(28), dp(30)));
+        bar.addView(zoomTv, new LinearLayout.LayoutParams(dp(36), dp(30)));
+        bar.addView(bPlus, new LinearLayout.LayoutParams(dp(28), dp(30)));
+        bar.addView(bReset, new LinearLayout.LayoutParams(dp(28), dp(30)));
+        return bar;
+    }
+
+    // ==================== 底部菜单栏长按液态玻璃滑动（兼容点按与直接横滑） ====================
+
+    private void setupBottomNavGlassDrag(final FrameLayout tabFrame) {
+        final float touchSlop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        final Runnable[] pendingLong = new Runnable[1];
+        final boolean[] draggingLens = {false};
+        final float[] downXY = new float[2];
+
+        tabFrame.setOnTouchListener((v, ev) -> {
+            int action = ev.getActionMasked();
+            int tw = tabRow != null ? tabRow.getWidth() : 0;
+            int single = tw > dp(12) ? (tw - dp(12)) / TAB_COUNT : 1;
+            float fingerX = ev.getX();
+            float tx = tabPill.getLeft() > 0 ? (fingerX - tabPill.getLeft() - single / 2f) : (fingerX - single / 2f);
+            tx = Math.max(0f, Math.min((TAB_COUNT - 1) * single, tx));
+
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                draggingLens[0] = false;
+                downXY[0] = fingerX; downXY[1] = ev.getY();
+                if (pendingLong[0] != null) tabFrame.removeCallbacks(pendingLong[0]);
+                pendingLong[0] = () -> {
+                    if (!draggingLens[0]) {
+                        draggingLens[0] = true;
+                        tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                        tabPill.animate().cancel();
+                        if (tabStretchAnim != null) tabStretchAnim.cancel();
+                        tabPill.animate().scaleX(1.10f).scaleY(1.06f).setDuration(160).start();
+                        tabPill.setTranslationX(Math.max(0f, Math.min((TAB_COUNT - 1) * single,
+                                downXY[0] - tabPill.getLeft() - single / 2f)));
+                    }
+                };
+                tabFrame.postDelayed(pendingLong[0], 190);
+                return true;
+            } else if (action == android.view.MotionEvent.ACTION_MOVE) {
+                float dx = Math.abs(fingerX - downXY[0]);
+                if (!draggingLens[0] && dx > Math.max(touchSlop, dp(10))) {
+                    draggingLens[0] = true;
+                    if (pendingLong[0] != null) tabFrame.removeCallbacks(pendingLong[0]);
+                    tabPill.animate().cancel();
+                    if (tabStretchAnim != null) tabStretchAnim.cancel();
+                    tabPill.animate().scaleX(1.10f).scaleY(1.06f).setDuration(150).start();
+                    tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                }
+                if (draggingLens[0]) {
+                    tabPill.setTranslationX(tx);
+                    tabPill.setScaleX(1.10f); tabPill.setScaleY(1.06f);
+                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, Math.round(tx / single)));
+                    if (idx != currentTab) {
+                        updateTabHighlightDuringDrag(idx);
+                        tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                    }
+                }
+                return true;
+            } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                if (pendingLong[0] != null) tabFrame.removeCallbacks(pendingLong[0]);
+                if (draggingLens[0] && action == android.view.MotionEvent.ACTION_UP) {
+                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, Math.round(tx / single)));
+                    draggingLens[0] = false;
+                    tabPill.animate().cancel();
+                    tabPill.setScaleX(1f); tabPill.setScaleY(1f);
+                    switchTab(idx);
+                } else if (action == android.view.MotionEvent.ACTION_UP) {
+                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) ((fingerX - dp(6)) / Math.max(1, single))));
+                    switchTab(idx);
+                } else if (draggingLens[0]) {
+                    draggingLens[0] = false;
+                    tabPill.setScaleX(1f); tabPill.setScaleY(1f);
+                    switchTab(currentTab);
+                }
+                return true;
+            }
+            return true;
+        });
+    }
+
+    private void updateTabHighlightDuringDrag(int idx) {
+        currentTab = idx;
+        for (int i = 0; i < TAB_COUNT; i++) {
+            pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            pages[i].animate().cancel();
+            pages[i].setAlpha(1f); pages[i].setTranslationY(0f);
+            pages[i].setScaleX(1f); pages[i].setScaleY(1f);
+            styleTabItem(i, i == idx);
+        }
+    }
+
+    // ==================== 第 3 页：一键补帧超分 ====================
+
+    private String comboModelBase = "realesr-general-x4v3";
+    private File comboDirectFile = null;
+    private Uri comboVideoUri = null;
+    private int comboModelScale = 4;
+    private String comboModelTitle = "通用高清（视频超分专属）";
+    private android.widget.SeekBar comboFpsSeek, comboMotionSeek;
+    private LinearLayout comboMultWrap, comboFpsWrap;
+    private View comboMultRowOuter, comboFpsRowOuter;
+    private LinearLayout comboShortChipRow;
+    private int comboShortEdge = 720, comboFactor = 2, comboTargetFps = 60, comboDurIdx = 3, comboSharpIdx = 1, comboProfile = 1;
+    private double comboMotion = 1.0;
+    private String comboFpsMode = "fps";
+    private boolean comboRunning = false;
+    private Button comboStartBtn;
+    private TextView comboNameTv, comboInfoTv, comboStageTv, comboPctTv, comboStatsTv, comboFpsTv, comboMotionValTv, comboModelTv;
+    private int comboImportSeq = 0;
+    private LinearLayout comboFactorRow, comboFpsRow, comboModeRow, comboDurRow;
+    private ProgressBar comboProgress;
+    private ImageView comboPreviewIv;
+    private Bitmap comboPreviewBmp = null;
+    private Uri comboOutputUri = null;
+    private LinearLayout comboDoneRow;
+    private String comboName = "", comboBaseName = "video";
+
+    private View buildComboPage() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(0, 0, 0, dp(20));
+        sv.addView(root);
+        headerRow(root, "补帧超分");
+
+        // 素材选择卡
+        LinearLayout sc = cleanCard();
+        LinearLayout infoRow = new LinearLayout(this);
+        infoRow.setOrientation(LinearLayout.HORIZONTAL);
+        infoRow.setGravity(Gravity.CENTER_VERTICAL);
+        comboNameTv = tv("未选择视频", 14, TEXT, true);
+        comboInfoTv = tv("一键完成 AI 超分 + 光流补帧", 12, SUB, false);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(comboNameTv); texts.addView(comboInfoTv);
+        infoRow.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+        sc.addView(infoRow);
+        LinearLayout br = new LinearLayout(this);
+        br.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.setMargins(0, dp(8), 0, 0);
+        br.setLayoutParams(blp);
+        br.addView(smallActionBtn("相册", v -> pickVideo(false, REQ_COMBO_ALBUM)), new LinearLayout.LayoutParams(0, -2, 1f));
+        View sp = new View(this); br.addView(sp, new LinearLayout.LayoutParams(dp(8), 1));
+        br.addView(smallActionBtn("文件", v -> pickVideo(true, REQ_COMBO_FILE)), new LinearLayout.LayoutParams(0, -2, 1f));
+        sc.addView(br);
+        TextView useSr = tv("使用超分辨率页的素材", 11, SUB, false);
+        useSr.setPadding(0, dp(8), 0, 0);
+        useSr.setOnClickListener(v -> {
+            if (comboRunning) return;
+            if (srDirectFile != null) adoptComboDirectFile(srDirectFile);
+            else if (srVideoUri != null) adoptComboUri(srVideoUri);
+            else toast("超分辨率页还没有素材");
+        });
+        sc.addView(useSr);
+        root.addView(sc);
+
+        // 参数卡
+        LinearLayout pc = cleanCard();
+        comboModelTv = tv(comboModelTitle, 12, TEXT, true);
+        comboModelTv.setGravity(Gravity.CENTER_VERTICAL);
+        comboModelTv.setPadding(dp(10), 0, dp(10), 0);
+        comboModelTv.setBackground(chipBg(false));
+        comboModelTv.setOnClickListener(v -> { if (!comboRunning) showComboModelDialog(); });
+        addParamRow(pc, "模型", comboModelTv);
+
+        LinearLayout sRow = new LinearLayout(this);
+        sRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] sVals = {480, 720, 1080, 1440, 2160};
+        String[] sLabs = {"480P", "720P", "1080P", "2K", "4K"};
+        for (int i = 0; i < sVals.length; i++) {
+            final int seVal = sVals[i];
+            TextView c = cleanChip(sLabs[i], comboShortEdge == seVal, v -> {
+                comboShortEdge = seVal; prefs.edit().putInt("combo_short_edge", seVal).apply(); refreshComboChips();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(4), 0, 0, 0);
+            sRow.addView(c, lp);
+        }
+        addParamRow(pc, "画质", sRow);
+        comboShortChipRow = sRow;
+
+        LinearLayout shRow = new LinearLayout(this);
+        shRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < SHARP_NAMES.length; i++) {
+            final int si = i;
+            TextView c = cleanChip(SHARP_NAMES[i], comboSharpIdx == si, v -> {
+                comboSharpIdx = si; refreshComboChips();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            shRow.addView(c, lp);
+        }
+        addParamRow(pc, "锐度", shRow);
+
+        comboModeRow = new LinearLayout(this); comboModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] mLabs = {"按倍率", "定帧率"};
+        String[] mVals = {"mult", "fps"};
+        for (int i = 0; i < 2; i++) {
+            final String mv = mVals[i];
+            TextView c = cleanChip(mLabs[i], mv.equals(comboFpsMode), v -> {
+                comboFpsMode = mv; prefs.edit().putString("combo_fps_mode", mv).apply();
+                refreshComboChips(); updateComboFpsLabel();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(6), 0, 0, 0);
+            comboModeRow.addView(c, lp);
+        }
+        addParamRow(pc, "方式", comboModeRow);
+
+        comboMultWrap = new LinearLayout(this); comboMultWrap.setOrientation(LinearLayout.HORIZONTAL);
+        comboFactorRow = new LinearLayout(this); comboFactorRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int f : new int[]{1, 2, 3, 4}) {
+            final int fv = f;
+            TextView c = cleanChip(f + "×", comboFactor == f, v -> {
+                comboFactor = fv; refreshComboChips(); updateComboFpsLabel();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (comboFactorRow.getChildCount() > 0) lp.setMargins(dp(5), 0, 0, 0);
+            comboFactorRow.addView(c, lp);
+        }
+        ((LinearLayout) comboMultWrap).addView(comboFactorRow, new LinearLayout.LayoutParams(-1, -2));
+        addParamRow(pc, "倍率", comboMultWrap);
+        comboMultRowOuter = (View) comboMultWrap.getParent();
+
+        comboFpsWrap = new LinearLayout(this); comboFpsWrap.setOrientation(LinearLayout.VERTICAL);
+        comboFpsRow = new LinearLayout(this); comboFpsRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] fpsOpts = {60, 90, 120, 144, 240};
+        for (int i = 0; i < fpsOpts.length; i++) {
+            final int fv = fpsOpts[i];
+            TextView c = cleanChip(String.valueOf(fv), comboTargetFps == fv, v -> {
+                comboTargetFps = fv; comboFpsSeek.setProgress(fv - 24); refreshComboChips(); updateComboFpsLabel();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(4), 0, 0, 0);
+            comboFpsRow.addView(c, lp);
+        }
+        comboFpsWrap.addView(comboFpsRow);
+        LinearLayout fsl = new LinearLayout(this); fsl.setGravity(Gravity.CENTER_VERTICAL);
+        comboFpsSeek = new android.widget.SeekBar(this);
+        comboFpsSeek.setMax(240 - 24); comboFpsSeek.setProgress(comboTargetFps - 24);
+        fsl.addView(comboFpsSeek, new LinearLayout.LayoutParams(0, -2, 1f));
+        comboFpsTv = tv("60 fps", 11, TEXT, true);
+        comboFpsTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        fsl.addView(comboFpsTv, new LinearLayout.LayoutParams(dp(62), -2));
+        LinearLayout.LayoutParams fslLp = new LinearLayout.LayoutParams(-1, -2);
+        fslLp.setMargins(0, dp(4), 0, 0);
+        comboFpsWrap.addView(fsl, fslLp);
+        comboFpsSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                comboTargetFps = 24 + progress;
+                comboFpsTv.setText(comboTargetFps + " fps");
+                refreshComboFpsChipsOnly();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
+        addParamRow(pc, "帧率", comboFpsWrap);
+        comboFpsRowOuter = (View) comboFpsWrap.getParent();
+
+        LinearLayout mvRow = new LinearLayout(this); mvRow.setGravity(Gravity.CENTER_VERTICAL);
+        comboMotionSeek = new android.widget.SeekBar(this);
+        comboMotionSeek.setMax(15); comboMotionSeek.setProgress(10);
+        mvRow.addView(comboMotionSeek, new LinearLayout.LayoutParams(0, -2, 1f));
+        comboMotionValTv = tv("100%", 12, TEXT, true);
+        comboMotionValTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        mvRow.addView(comboMotionValTv, new LinearLayout.LayoutParams(dp(50), -2));
+        addParamRow(pc, "补偿", mvRow);
+        comboMotionSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                comboMotion = progress / 10.0;
+                comboMotionValTv.setText(progress * 10 + "%");
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
+
+        LinearLayout pfRow = new LinearLayout(this); pfRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] pfLabs = {"极速", "均衡", "精细"};
+        for (int i = 0; i < 3; i++) {
+            final int pi = i;
+            TextView c = cleanChip(pfLabs[i], comboProfile == pi, v -> { comboProfile = pi; refreshComboChips(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            pfRow.addView(c, lp);
+        }
+        addParamRow(pc, "精度", pfRow);
+
+        comboDurRow = new LinearLayout(this); comboDurRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] dLabs = {"3秒", "5秒", "10秒", "完整"};
+        for (int i = 0; i < 4; i++) {
+            final int di = i;
+            TextView c = cleanChip(dLabs[i], comboDurIdx == di, v -> { comboDurIdx = di; refreshComboChips(); });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            comboDurRow.addView(c, lp);
+        }
+        addParamRow(pc, "范围", comboDurRow);
+
+        TextView tipTv = tv("先对原片逐帧 AI 超分，再自动光流补帧到目标帧率；全程只编码一次，原 AAC 音轨无损保留", 10, SUB, false);
+        tipTv.setPadding(dp(40), dp(4), 0, 0); pc.addView(tipTv);
+        root.addView(pc);
+
+        comboStartBtn = mainBtn("开始补帧超分");
+        styleMainBtn(comboStartBtn, false, false);
+        comboStartBtn.setOnClickListener(v -> {
+            if (comboRunning) { ComboProcessor.cancel(); return; }
+            startComboTask(-1);
+        });
+        root.addView(comboStartBtn);
+
+        LinearLayout rc = cleanCard();
+        LinearLayout sr = new LinearLayout(this);
+        sr.setOrientation(LinearLayout.HORIZONTAL);
+        comboStageTv = tv("待开始", 14, TEXT, true);
+        comboPctTv = tv("0%", 14, TEXT, true);
+        sr.addView(comboStageTv, new LinearLayout.LayoutParams(0, -2, 1f));
+        sr.addView(comboPctTv);
+        rc.addView(sr);
+        comboProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        comboProgress.setMax(1000);
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, dp(4));
+        pLp.setMargins(0, dp(6), 0, dp(6));
+        rc.addView(comboProgress, pLp);
+        comboStatsTv = tv("AI 超分 + 光流补帧一次完成", 11, SUB, false);
+        rc.addView(comboStatsTv);
+        comboPreviewIv = new ImageView(this);
+        comboPreviewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        comboPreviewIv.setBackground(bg(Color.BLACK, 12, 0));
+        comboPreviewIv.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(180));
+        ivLp.setMargins(0, dp(8), 0, 0);
+        comboPreviewIv.setLayoutParams(ivLp);
+        rc.addView(comboPreviewIv);
+
+        comboDoneRow = new LinearLayout(this);
+        comboDoneRow.setOrientation(LinearLayout.HORIZONTAL);
+        comboDoneRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.setMargins(0, dp(8), 0, 0);
+        comboDoneRow.setLayoutParams(dlp);
+        TextView playBtn = tv("播放", 12, TEXT, true), shareBtn = tv("分享", 12, TEXT, true);
+        styleChip(playBtn, false); styleChip(shareBtn, false);
+        playBtn.setGravity(Gravity.CENTER); shareBtn.setGravity(Gravity.CENTER);
+        playBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1f));
+        LinearLayout.LayoutParams isLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        isLp.setMargins(dp(8), 0, 0, 0); shareBtn.setLayoutParams(isLp);
+        playBtn.setOnClickListener(v -> openOutput(comboOutputUri, "video/mp4"));
+        shareBtn.setOnClickListener(v -> shareOutput(comboOutputUri, "video/mp4"));
+        comboDoneRow.addView(playBtn); comboDoneRow.addView(shareBtn);
+        rc.addView(comboDoneRow);
+        root.addView(rc);
+        refreshComboChips();
+        updateComboFpsLabel();
+        return sv;
+    }
+
+    private void refreshComboFpsChipsOnly() {
+        if (comboFpsRow == null) return;
+        int[] opts = {60, 90, 120, 144, 240};
+        for (int i = 0; i < comboFpsRow.getChildCount() && i < opts.length; i++) {
+            styleChip((TextView) comboFpsRow.getChildAt(i), comboTargetFps == opts[i]);
+        }
+    }
+
+    private void refreshComboChips() {
+        if (comboModeRow == null) return;
+        boolean mult = "mult".equals(comboFpsMode);
+        comboModeRow.getChildAt(0).setSelected(mult); styleChip((TextView) comboModeRow.getChildAt(0), mult);
+        styleChip((TextView) comboModeRow.getChildAt(1), !mult);
+        if (comboMultRowOuter != null) comboMultRowOuter.setVisibility(mult ? View.VISIBLE : View.GONE);
+        if (comboFpsRowOuter != null) comboFpsRowOuter.setVisibility(mult ? View.GONE : View.VISIBLE);
+        if (comboShortChipRow != null) {
+            int[] vals = {480, 720, 1080, 1440, 2160};
+            for (int j = 0; j < comboShortChipRow.getChildCount() && j < vals.length; j++) {
+                styleChip((TextView) comboShortChipRow.getChildAt(j), comboShortEdge == vals[j]);
+            }
+        }
+        if (comboFactorRow != null) for (int i = 0; i < comboFactorRow.getChildCount(); i++) {
+            styleChip((TextView) comboFactorRow.getChildAt(i), comboFactor == i + 1);
+        }
+        refreshComboFpsChipsOnly();
+        if (comboFpsSeek != null && comboFpsSeek.getProgress() != comboTargetFps - 24) comboFpsSeek.setProgress(Math.max(0, comboTargetFps - 24));
+    }
+
+    private void updateComboFpsLabel() {
+        if (comboFpsTv == null) return;
+        comboFpsTv.setText("mult".equals(comboFpsMode) ? (comboFactor + "× 倍率") : (comboTargetFps + " fps"));
+    }
+
+    private void showComboModelDialog() {
+        loadModelItems();
+        final List<String> titles = new ArrayList<>();
+        for (String[] m : modelItems) titles.add(m[2]);
+        titles.add("＋ 导入外部模型 (.zip)");
+        new AlertDialog.Builder(this).setTitle("选择超分模型").setItems(titles.toArray(new String[0]), (d, which) -> {
+            if (which < modelItems.size()) {
+                String[] m = modelItems.get(which);
+                comboModelBase = m[0]; comboModelScale = Integer.parseInt(m[1]); comboModelTitle = m[2];
+                comboModelTv.setText(m[2]);
+            } else {
+                openModelZipPicker();
+            }
+        }).show();
+    }
+
+    private void adoptComboUri(final Uri uri) {
+        final int seq = ++comboImportSeq;
+        if (comboNameTv != null) { comboNameTv.setText("正在导入视频…"); comboInfoTv.setText("正在复制到应用私有空间…"); }
+        new Thread(() -> {
+            try {
+                File local = copyUriToPrivateDir(uri, "combo_input");
+                runOnUiThread(() -> {
+                    if (seq != comboImportSeq || isFinishing() || isDestroyed()) return;
+                    adoptComboDirectFile(local);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> { if (seq == comboImportSeq) toast("导入视频失败：" + e.getMessage()); });
+            }
+        }).start();
+    }
+
+    private void adoptComboDirectFile(final File f) {
+        comboDirectFile = f; comboVideoUri = null;
+        comboName = f.getName();
+        comboBaseName = comboName.contains(".") ? comboName.substring(0, comboName.lastIndexOf('.')) : comboName;
+        new Thread(() -> {
+            int w = 0, h = 0; double fps = 30, dur = 0;
+            try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
+                mmr.setDataSource(f.getAbsolutePath());
+                w = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
+                h = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+                String r = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                if (r != null && (Integer.parseInt(r) == 90 || Integer.parseInt(r) == 270)) { int tmp = w; w = h; h = tmp; }
+                String fr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+                if (fr != null) fps = Double.parseDouble(fr);
+                dur = Double.parseDouble(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)) / 1000.0;
+            } catch (Exception ignored) {}
+            final String info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", fps) + "fps · " + String.format(Locale.US, "%.1f", dur) + "秒";
+            final String bname = comboBaseName;
+            runOnUiThread(() -> {
+                if (comboDirectFile != f) return;
+                comboNameTv.setText(comboName); comboInfoTv.setText(info);
+                comboOutputUri = null; if (comboDoneRow != null) comboDoneRow.setVisibility(View.GONE);
+                comboStageTv.setText("已就绪"); comboProgress.setProgress(0); comboPctTv.setText("0%");
+                if (!"mult".equals(comboFpsMode)) updateComboFpsLabel();
+            });
+        }).start();
+    }
+
+    private void startComboTask(final double overrideMaxDur) {
+        if (comboDirectFile == null && comboVideoUri == null) { toast("请先选择视频"); return; }
+        if (comboRunning) return;
+        comboRunning = true;
+        comboStartBtn.setText("停止任务"); styleMainBtn(comboStartBtn, true, true);
+        comboDoneRow.setVisibility(View.GONE);
+        comboStageTv.setText("初始化补帧超分…"); comboProgress.setProgress(0); comboPctTv.setText("0%");
+
+        final double maxDur = overrideMaxDur >= 0 ? overrideMaxDur : DUR_VALUES[Math.max(0, Math.min(3, comboDurIdx))];
+        final int factor = comboFactor;
+        final int modelProfile = comboProfile;
+        final int motionPct = (int) Math.round(comboMotion * 100);
+        final double fpsOverride = "fps".equals(comboFpsMode) ? (double) comboTargetFps : 0.0;
+        final int shortEdgeSel = comboShortEdge;
+        final int mScale = Math.max(1, comboModelScale);
+        final String mBase = comboModelBase;
+        final float softening = SHARP_SOFT[Math.max(0, Math.min(2, comboSharpIdx))];
+
+        new Thread(() -> {
+            try {
+                final File f = comboDirectFile != null ? comboDirectFile : new File(VideoProcessor.findVideoPath(this, comboVideoUri));
+                ComboProcessor.run(this, f, comboBaseName, mBase, mScale, softening, VideoProcessor.forceCpu,
+                        shortEdgeSel, factor, fpsOverride, maxDur, modelProfile, motionPct, new VideoProcessor.Callback() {
+                    @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
+                    @Override public void onProgress(double pct, int done, int total, double fps, double eta, long el, String stg) {
+                        runOnUiThread(() -> {
+                            comboStageTv.setText(stg); comboProgress.setProgress((int) (pct * 10), true); comboPctTv.setText(Math.round(pct) + "%");
+                            comboStatsTv.setText(String.format(Locale.US, "已超分源帧 %d%s · %.2f 帧/秒", done, total > 0 && total > done ? "/" + total : "", fps));
+                        });
+                    }
+                    @Override public void onPreview(Bitmap orig, Bitmap sr, Bitmap co, Bitmap cs, int idx, int ow, int oh) {
+                        runOnUiThread(() -> {
+                            comboPreviewBmp = sr;
+                            if (sr != null) { comboPreviewIv.setImageBitmap(sr); comboPreviewIv.setVisibility(View.VISIBLE); }
+                        });
+                    }
+                    @Override public void onDone(Uri uri, String p, int frames, double sec, double mb) {
+                        runOnUiThread(() -> {
+                            comboRunning = false; comboOutputUri = uri;
+                            comboStartBtn.setText("开始补帧超分"); styleMainBtn(comboStartBtn, true, false);
+                            comboStageTv.setText("补帧超分完成 · 已存相册"); comboProgress.setProgress(1000); comboPctTv.setText("100%");
+                            comboStatsTv.setText(String.format(Locale.US, "共 %d 帧 · %.1f MB · 耗时 %.1f 秒", frames, mb, sec));
+                            comboDoneRow.setVisibility(View.VISIBLE);
+                        });
+                    }
+                    @Override public void onError(String msg) {
+                        runOnUiThread(() -> {
+                            comboRunning = false;
+                            comboStartBtn.setText("开始补帧超分"); styleMainBtn(comboStartBtn, true, false);
+                            boolean cancel = msg != null && msg.contains("取消");
+                            comboStageTv.setText(cancel ? "已停止" : "任务中断");
+                            toast(msg);
+                        });
+                    }
+                });
+            } catch (Throwable e) {
+                runOnUiThread(() -> { comboRunning = false; comboStartBtn.setText("开始补帧超分"); styleMainBtn(comboStartBtn, true, false); toast("补帧超分失败：" + e.getMessage()); });
+            }
+        }).start();
     }
 
 }

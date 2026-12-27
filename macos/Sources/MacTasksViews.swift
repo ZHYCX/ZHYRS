@@ -785,3 +785,228 @@ struct MacProPrankSheet: View {
         }
     }
 }
+
+
+struct MacComboSRView: View {
+    @ObservedObject var videoVM: VideoSRViewModel
+    @StateObject private var runner = MacPythonTaskRunner()
+    @AppStorage("mac_combo_model") private var modelID = "general-4x"
+    @AppStorage("mac_combo_shortedge") private var shortEdgeOpt = 1080
+    @AppStorage("mac_combo_fpsmode") private var intMode = "fps"
+
+    @State private var sharpnessIdx = 1
+    @State private var factor = 2
+    @State private var targetFPS: Double = 60
+    @State private var motionStrength: Double = 1.0
+    @State private var profile = 1
+    @State private var durSec: Double = 3
+    @State private var showFileImporter = false
+    @State private var dropTargeted = false
+
+    private var models: [SRModelOption] { videoVM.allModels.isEmpty ? SRModelOption.all : videoVM.allModels }
+    private var selectedModel: SRModelOption {
+        models.first(where: { $0.id == modelID }) ?? SRModelOption.all.first(where: { $0.id == "general-4x" }) ?? models[0]
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                MacPageHeader(subtitle: "补帧超分辨率：先逐帧 AI 超分到目标分辨率，再光流补帧；单次编码，原音轨无损保留")
+
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Button("选择视频…") { showFileImporter = true }
+                            .macGlassBtn(prominent: false)
+                        Text(runner.inputURL?.lastPathComponent ?? "拖拽或选择视频文件（支持 mp4 / mov / mkv 等）")
+                            .font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        if let input = runner.inputURL {
+                            Text("目标超分 " + (shortEdgeOpt > 0 ? "\(shortEdgeOpt)P" : "原生倍率"))
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1.2, dash: [6, 4]))
+                            .foregroundColor(dropTargeted ? Color.accentColor : Color.primary.opacity(0.12))
+                    )
+                    .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                        guard let p = providers.first else { return false }
+                        _ = p.loadObject(ofClass: NSURL.self) { obj, _ in
+                            if let url = obj as? URL { DispatchQueue.main.async { adoptVideo(url) } }
+                        }
+                        return true
+                    }
+                }
+                .macGlassPanel()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    MacParamRow(title: "超分模型") {
+                        Picker("", selection: $modelID) {
+                            ForEach(models, id: \.id) { m in Text(m.title).tag(m.id) }
+                        }
+                        .labelsHidden().frame(maxWidth: 300).disabled(runner.isRunning)
+                        Spacer()
+                    }
+                    MacParamRow(title: "输出画质") {
+                        MacGlassSegBar(options: [MacSegOption(id: "native", title: "原生倍率", value: 0),
+                                                 MacSegOption(id: "720", title: "720P", value: 720),
+                                                 MacSegOption(id: "1080", title: "1080P", value: 1080),
+                                                 MacSegOption(id: "1440", title: "2K", value: 1440),
+                                                 MacSegOption(id: "2160", title: "4K", value: 2160)],
+                                       selection: $shortEdgeOpt).disabled(runner.isRunning)
+                    }
+                    MacParamRow(title: "锐度") {
+                        MacGlassSegBar(options: [MacSegOption(id: "n", title: "自然", value: 0),
+                                                 MacSegOption(id: "b", title: "均衡", value: 1),
+                                                 MacSegOption(id: "h", title: "高锐", value: 2)],
+                                       selection: $sharpnessIdx).disabled(runner.isRunning)
+                    }
+                }
+                .macGlassPanel()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    MacParamRow(title: "补帧方式") {
+                        MacGlassSegBar(options: [MacSegOption(id: "mult", title: "按倍率", value: "mult"),
+                                                 MacSegOption(id: "fps", title: "定帧率", value: "fps")],
+                                       selection: $intMode).disabled(runner.isRunning)
+                    }
+                    if intMode == "mult" {
+                        MacParamRow(title: "补帧倍率") {
+                            MacGlassSegBar(options: [2, 3, 4].map { MacSegOption(id: "\($0)x", title: "\($0)×", value: $0) },
+                                           selection: $factor).disabled(runner.isRunning)
+                        }
+                    } else {
+                        MacParamRow(title: "目标帧率") {
+                            HStack {
+                                GlassRangeSlider(value: $targetFPS, range: 24...240, step: 1).disabled(runner.isRunning)
+                                Text("\(Int(targetFPS)) fps").font(.system(size: 12, design: .rounded).weight(.semibold)).frame(width: 58)
+                            }
+                        }
+                        MacParamRow(title: "快捷") {
+                            MacGlassSegBar(options: [60, 90, 120, 144, 240].map { MacSegOption(id: "\($0)", title: "\($0)fps", value: Double($0)) },
+                                           selection: Binding(get: { targetFPS }, set: { targetFPS = $0 })).disabled(runner.isRunning)
+                        }
+                    }
+                    MacParamRow(title: "补偿强度") {
+                        HStack {
+                            GlassRangeSlider(value: $motionStrength, range: 0...1.5, step: 0.05).disabled(runner.isRunning)
+                            Text("\(Int((motionStrength * 100).rounded()))%").font(.system(size: 12, design: .rounded)).frame(width: 46)
+                        }
+                    }
+                    MacParamRow(title: "光流精度") {
+                        MacGlassSegBar(options: [MacSegOption(id: "0", title: "极速", value: 0),
+                                                 MacSegOption(id: "1", title: "均衡", value: 1),
+                                                 MacSegOption(id: "2", title: "精细", value: 2)],
+                                       selection: $profile).disabled(runner.isRunning)
+                    }
+                    MacParamRow(title: "处理范围") {
+                        MacGlassSegBar(options: DurationOption.all.map { MacSegOption(id: $0.id, title: $0.title, value: $0.seconds) },
+                                       selection: $durSec).disabled(runner.isRunning)
+                    }
+                }
+                .macGlassPanel()
+
+                HStack(spacing: 12) {
+                    Button(runner.isRunning ? "停止补帧超分" : "开始一键补帧超分") {
+                        if runner.isRunning { runner.cancel() } else { startCombo() }
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .macGlassBtn(prominent: runner.inputURL != nil || runner.isRunning)
+                    .disabled((runner.inputURL == nil) && !runner.isRunning)
+                    .keyboardShortcut(.defaultAction)
+                    Spacer()
+                    Text("AI 超分 + 光流补帧一次完成").font(.caption).foregroundColor(.secondary)
+                }
+
+                MacRunnerProgressCard(runner: runner, leftTitle: "原片", rightTitle: "超分后")
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .background(MacPageBackground())
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: MacImportTypes.video, allowsMultipleSelection: false) { res in
+            if case .success(let urls) = res, let u = urls.first { adoptVideo(u) }
+        }
+        .onAppear { handleQA() }
+    }
+
+    private func adoptVideo(_ url: URL) {
+        guard !runner.isRunning else { return }
+        guard MacEngineSupport.videoExts.contains(url.pathExtension.lowercased()) else {
+            runner.banner = "请拖入视频文件（mp4 / mov / mkv / avi 等）"; runner.bannerIsError = true
+            return
+        }
+        runner.inputURL = url
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let sz = attrs[.size] as? Int64 {
+            runner.inputFileSize = String(format: "%.1f MB", Double(sz) / 1024.0 / 1024.0)
+        }
+        runner.stage = "已就绪，点击开始补帧超分"
+        runner.banner = ""; runner.thumb = nil; runner.origImage = nil; runner.srImage = nil; runner.outputURL = nil
+        let urlCopy = url
+        DispatchQueue.global(qos: .userInitiated).async {
+            let asset = AVURLAsset(url: urlCopy)
+            let dur = CMTimeGetSeconds(asset.duration)
+            if let tr = asset.tracks(withMediaType: .video).first {
+                let sz = tr.naturalSize.applying(tr.preferredTransform)
+                let w = Int(abs(sz.width)), h = Int(abs(sz.height))
+                let fps = tr.nominalFrameRate
+                DispatchQueue.main.async {
+                    self.runner.inputFileSize += String(format: " · %d×%d · %.1f fps · %.1f 秒", w, h, fps, dur)
+                    self.runner.sourceW = w; self.runner.sourceH = h
+                }
+            }
+            let thumbPath = FileManager.default.temporaryDirectory.appendingPathComponent("combo_thumb_\(UUID().uuidString.prefix(6)).jpg").path
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: MacEngineSupport.resolveFFmpeg())
+            task.arguments = ["-y", "-v", "error", "-ss", "0.2", "-i", urlCopy.path, "-frames:v", "1", "-vf", "scale='min(640,iw)':-2", thumbPath]
+            try? task.run(); task.waitUntilExit()
+            if let img = NSImage(contentsOfFile: thumbPath) { DispatchQueue.main.async { self.runner.thumb = img } }
+            try? FileManager.default.removeItem(atPath: thumbPath)
+        }
+    }
+
+    private func modelArgs() -> [String] {
+        let spec = selectedModel
+        var modelArgs = ["--model", spec.id]
+        if let cp = spec.customPath {
+            modelArgs += ["--model-path", cp, "--model-scale", String(spec.scale),
+                          "--model-tile", String(spec.tile), "--model-label", spec.title]
+            if !spec.inKey.isEmpty { modelArgs += ["--in-key", spec.inKey] }
+            if !spec.outKey.isEmpty { modelArgs += ["--out-key", spec.outKey] }
+        }
+        return modelArgs
+    }
+
+    private func startCombo() {
+        guard let input = runner.inputURL, !runner.isRunning else { return }
+        let soft = [0.65, 0.35, 0.0][max(0, min(2, sharpnessIdx))]
+        var extra: [String] = ["--max-duration", String(durSec), "--motion-pct", String(motionStrength <= 0.01 ? 0.0 : motionStrength * 100.0),
+                               "--model-profile", String(profile), "--out-short-edge", String(shortEdgeOpt), "--softening", String(soft)]
+        var fpsTag = ""
+        if intMode == "fps" {
+            let tf = min(240, max(24, Int(targetFPS.rounded())))
+            extra += ["--target-fps", String(tf), "--factor", "2"]
+            fpsTag = "\(tf)fps"
+        } else {
+            extra += ["--target-fps", "0", "--factor", String(max(1, min(4, factor)))]
+            fpsTag = "\(max(1, min(4, factor)))x"
+        }
+        runner.run(input: input, mode: "combo", extraArgs: extra, modelArgs: modelArgs(),
+                   outSuffix: "补帧超分_\(fpsTag)", ext: "mp4")
+    }
+
+    private func handleQA() {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-testCombo"), i + 1 < args.count else { return }
+        let u = URL(fileURLWithPath: args[i + 1])
+        adoptVideo(u)
+        if let si = args.firstIndex(of: "-comboShortEdge"), si + 1 < args.count, let v = Int(args[si + 1]) { shortEdgeOpt = v }
+        if let fi = args.firstIndex(of: "-comboFps"), fi + 1 < args.count, let v = Double(args[fi + 1]) { targetFPS = v; intMode = "fps" }
+        if let di = args.firstIndex(of: "-comboDur"), di + 1 < args.count, let v = Double(args[di + 1]) { durSec = v }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { if !runner.isRunning { startCombo() } }
+    }
+}

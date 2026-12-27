@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Mac 端原图 / 超分对比拉杆组件（支持拖动分割线、滚轮/触控板捏合缩放、放大平移、双击放大）
+/// Mac 端原图 / 超分对比组件（无遮挡优化版）：画面内无圆钮与缩放胶囊，对比滑杆置于预览框下方
 struct BeforeAfterCompareView: View {
     let orig: NSImage?
     let sr: NSImage?
@@ -15,9 +15,8 @@ struct BeforeAfterCompareView: View {
     @State private var scale: CGFloat
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize? = nil
-    @State private var dragStartDivider: CGFloat? = nil
-    @State private var pinchStartScale: CGFloat? = nil
     @State private var handleStartDivider: CGFloat? = nil
+    @State private var pinchStartScale: CGFloat? = nil
     @State private var viewSize: CGSize = .zero
 
     init(orig: NSImage?, sr: NSImage?, leftTitle: String = "原图", rightTitle: String = "AI 超分",
@@ -56,62 +55,63 @@ struct BeforeAfterCompareView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-                let w = geo.size.width, h = geo.size.height
-                ZStack {
-                    Color.black
-                    layerView(image: sr, placeholder: "超分画面将在此实时显示", in: CGSize(width: w, height: h))
-                    layerView(image: orig, placeholder: nil, in: CGSize(width: w, height: h))
-                        .mask(alignment: .leading) { Rectangle().frame(width: max(0, w * divider)) }
-
-                    ZStack {
-                        Rectangle().fill(Color.white.opacity(0.95)).frame(width: 2.5, height: h)
-                            .shadow(color: .black.opacity(0.4), radius: 3)
-                            .allowsHitTesting(false)
-                        handleCircle
-                    }
-                    .frame(width: 44, height: h)
-                    .contentShape(Rectangle())
-                    .gesture(handleDragGesture(in: CGSize(width: w, height: h)))
-                    .position(x: min(max(22, w * divider), max(22, w - 22)), y: h / 2)
-                    .zIndex(5)
-
-                    VStack {
-                        HStack {
-                            labelPill(leftTitle, dark: true)
-                            Spacer()
-                            labelPill(rightTitle, dark: false)
-                        }
-                        Spacer()
-                    }.padding(10)
-
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            zoomBar
-                        }
-                    }.padding(10)
-                }
-                .frame(width: w, height: h)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .contentShape(Rectangle())
-                .simultaneousGesture(dragGesture(in: CGSize(width: w, height: h)))
-                .simultaneousGesture(magnifyGesture(in: CGSize(width: w, height: h)))
-                .onTapGesture(count: 2) {
-                    withAnimation(springAnim) {
-                        if scale > 1.05 { scale = 1.0; offset = .zero }
-                        else { scale = 2.5; offset = .zero }
-                    }
-                }
-                .onAppear { viewSize = CGSize(width: w, height: h) }
-                .onChange(of: geo.size) { _, ns in viewSize = ns; offset = clampedOffset(offset, in: ns, at: scale) }
-                .onChange(of: scale) { _, ns in offset = clampedOffset(offset, in: viewSize, at: ns) }
-                .background(MouseWheelZoomView { delta in
-                    stepZoom(delta > 0 ? 0.2 : -0.2)
-                })
+        VStack(spacing: 8) {
+            GeometryReader { geo in
+                stageView(in: geo.size)
             }
             .frame(height: height)
+
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.left.and.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Slider(value: $divider, in: 0.03...0.97)
+                    .controlSize(.small)
+                zoomBar
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private func stageView(in sz: CGSize) -> some View {
+        let w = max(1, sz.width), h = max(1, sz.height)
+        return ZStack {
+            Color.black
+            layerView(image: sr, placeholder: "超分画面将在此实时显示", in: sz)
+            layerView(image: orig, placeholder: nil, in: sz)
+                .mask(alignment: .leading) { Rectangle().frame(width: max(0, min(w, w * divider))) }
+
+            Rectangle().fill(Color.white.opacity(0.96)).frame(width: 2, height: h)
+                .shadow(color: .black.opacity(0.45), radius: 2)
+                .position(x: w * divider, y: h / 2)
+                .allowsHitTesting(false)
+
+            VStack {
+                HStack {
+                    labelPill(leftTitle, dark: true)
+                    Spacer()
+                    labelPill(rightTitle, dark: false)
+                }
+                Spacer()
+            }.padding(9).allowsHitTesting(false)
+        }
+        .frame(width: w, height: h)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .simultaneousGesture(dragGesture(in: sz))
+        .simultaneousGesture(magnifyGesture(in: sz))
+        .onTapGesture(count: 2) {
+            withAnimation(springAnim) {
+                if scale > 1.05 { scale = 1.0; offset = .zero }
+                else { scale = 2.5; offset = clampedOffset(.zero, in: sz, at: 2.5) }
+            }
+        }
+        .onAppear { viewSize = sz }
+        .onChange(of: sz) { ns in viewSize = ns; offset = clampedOffset(offset, in: ns, at: scale) }
+        .onChange(of: scale) { ns in offset = clampedOffset(offset, in: viewSize, at: ns) }
+        .background(MouseWheelZoomView { delta in
+            stepZoom(delta > 0 ? 0.2 : -0.2)
+        })
     }
 
     @ViewBuilder
@@ -137,16 +137,6 @@ struct BeforeAfterCompareView: View {
             .background(Capsule().fill(dark ? Color.black.opacity(0.68) : Color.white.opacity(0.9)))
     }
 
-    private var handleCircle: some View {
-        ZStack {
-            Circle().fill(Color.white.opacity(0.92))
-            Image(systemName: "arrow.left.and.right").font(.system(size: 9, weight: .bold)).foregroundColor(.black)
-        }
-        .frame(width: 28, height: 28)
-        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-        .shadow(color: .black.opacity(0.25), radius: 6)
-    }
-
     private var zoomBar: some View {
         HStack(spacing: 2) {
             Button { stepZoom(-0.25) } label: { Image(systemName: "minus").frame(width: 24, height: 22) }.buttonStyle(.plain)
@@ -154,10 +144,9 @@ struct BeforeAfterCompareView: View {
             Button { stepZoom(0.25) } label: { Image(systemName: "plus").frame(width: 24, height: 22) }.buttonStyle(.plain)
             Button { resetZoom() } label: { Image(systemName: "arrow.counterclockwise").frame(width: 24, height: 22) }.buttonStyle(.plain)
         }
-        .foregroundColor(.black)
+        .foregroundColor(.primary)
         .padding(.horizontal, 4)
-        .background(Capsule().fill(Color.white.opacity(0.92)))
-        .shadow(color: .black.opacity(0.2), radius: 5)
+        .background(Capsule().fill(Color.primary.opacity(0.08)))
     }
 
     private func stepZoom(_ delta: CGFloat) {
@@ -173,19 +162,18 @@ struct BeforeAfterCompareView: View {
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 2)
+        DragGesture(minimumDistance: 1)
             .onChanged { val in
                 if scale > 1.01 {
                     if dragStartOffset == nil { dragStartOffset = offset }
                     let base = dragStartOffset ?? .zero
-                    offset = clampedOffset(CGSize(width: base.width + val.translation.width, height: base.height + val.translation.height), in: size, at: scale)
+                    offset = clampedOffset(CGSize(width: base.width + val.translation.width,
+                                                  height: base.height + val.translation.height), in: size, at: scale)
                 } else {
-                    if dragStartDivider == nil { dragStartDivider = divider }
-                    let base = dragStartDivider ?? 0.5
-                    divider = min(0.97, max(0.03, base + val.translation.width / max(1, size.width)))
+                    divider = min(0.97, max(0.03, val.location.x / max(1, size.width)))
                 }
             }
-            .onEnded { _ in dragStartOffset = nil; dragStartDivider = nil }
+            .onEnded { _ in dragStartOffset = nil }
     }
 
     private func magnifyGesture(in size: CGSize) -> some Gesture {
@@ -193,7 +181,8 @@ struct BeforeAfterCompareView: View {
             .onChanged { val in
                 dragStartOffset = nil
                 if pinchStartScale == nil { pinchStartScale = scale }
-                let next = min(8.0, max(1.0, (pinchStartScale ?? scale) * val))
+                let base = pinchStartScale ?? scale
+                let next = min(8.0, max(1.0, base * val))
                 scale = next
                 offset = clampedOffset(offset, in: size, at: next)
             }
@@ -204,34 +193,26 @@ struct BeforeAfterCompareView: View {
     }
 }
 
-/// 鼠标滚轮缩放桥接（NSView 本地监听器，仅鼠标在预览区时响应）
-private struct MouseWheelZoomView: NSViewRepresentable {
-    let onScroll: (CGFloat) -> Void
-    func makeNSView(context: Context) -> NSView {
-        let v = WheelNSView(onScroll: onScroll)
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {
-        (nsView as? WheelNSView)?.onScroll = onScroll
-    }
-}
-
-private final class WheelNSView: NSView {
+final class MouseWheelZoomNSView: NSView {
     var onScroll: ((CGFloat) -> Void)?
-    private var monitor: Any?
-    init(onScroll: @escaping (CGFloat) -> Void) {
-        self.onScroll = onScroll
-        super.init(frame: .zero)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
-            guard let self = self, let win = self.window, ev.window == win else { return ev }
-            let locInView = self.convert(ev.locationInWindow, from: nil)
-            if self.bounds.contains(locInView), ev.deltaY != 0 {
-                self.onScroll?(ev.deltaY)
-                return nil
-            }
-            return ev
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) > 0.5 {
+            onScroll?(event.scrollingDeltaY)
+        } else {
+            super.scrollWheel(with: event)
         }
     }
-    required init?(coder: NSCoder) { fatalError() }
-    deinit { if let m = monitor { NSEvent.removeMonitor(m) } }
+    override var acceptsFirstResponder: Bool { false }
+}
+
+struct MouseWheelZoomView: NSViewRepresentable {
+    let onScroll: (CGFloat) -> Void
+    func makeNSView(context: Context) -> MouseWheelZoomNSView {
+        let v = MouseWheelZoomNSView()
+        v.onScroll = onScroll
+        return v
+    }
+    func updateNSView(_ nsView: MouseWheelZoomNSView, context: Context) {
+        nsView.onScroll = onScroll
+    }
 }

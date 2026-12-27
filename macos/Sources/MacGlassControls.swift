@@ -567,7 +567,7 @@ final class MacPythonTaskRunner: ObservableObject {
 
         stage = "正在准备任务…"
         isRunning = true
-        appendLog("========== 开始\(mode == "image" ? "图片超分" : "补帧")任务 ==========")
+        appendLog("========== 开始\(mode == "image" ? "图片超分" : (mode == "combo" ? "补帧超分" : "补帧"))任务 ==========")
         appendLog("参数：\(extraArgs.joined(separator: " "))")
 
         let p = Process()

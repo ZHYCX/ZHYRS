@@ -41,21 +41,29 @@ public class FrameInterpProcessor {
     }
 
     /** 封装器状态管理（单实例维护 started / track / 结束标记，绝不错乱） */
-    private static class EncPump {
+    static class EncPump {
         final MediaCodec encoder;
         final MediaMuxer muxer;
         final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        private final java.util.concurrent.Callable<Boolean> cancelCheck;
         boolean started = false;
         boolean finished = false;
         int track = -1;
 
-        EncPump(MediaCodec enc, MediaMuxer m) { encoder = enc; muxer = m; }
+        EncPump(MediaCodec enc, MediaMuxer m) { this(enc, m, null); }
+        EncPump(MediaCodec enc, MediaMuxer m, java.util.concurrent.Callable<Boolean> cc) {
+            encoder = enc; muxer = m; cancelCheck = cc;
+        }
+
+        private boolean isCancelled() throws Exception {
+            return cancelCheck != null ? Boolean.TRUE.equals(cancelCheck.call()) : cancelFlag;
+        }
 
         void pump(boolean block) throws Exception {
             long pumpStart = System.currentTimeMillis();
             int burst = 0;
             while (!finished) {
-                if (cancelFlag) throw new Exception("已取消补帧");
+                if (isCancelled()) throw new Exception("已取消补帧");
                 if (block && System.currentTimeMillis() - pumpStart > 20000) {
                     throw new Exception("补帧编码器缓冲等待超时");
                 }
@@ -350,7 +358,7 @@ public class FrameInterpProcessor {
         }
     }
 
-    private static int[] estimateMotion(byte[] rgb0, int w, int h, int block, int search) {
+    static int[] estimateMotion(byte[] rgb0, int w, int h, int block, int search) {
         int gx = Math.max(1, w / block), gy = Math.max(1, h / block);
         int[] luma = new int[w * h];
         for (int i = 0; i < w * h; i++) {
@@ -383,7 +391,7 @@ public class FrameInterpProcessor {
         return out;
     }
 
-    private static byte[] blendMotion(byte[] rgb0, byte[] rgb1, int w, int h, double alpha, int[] mvs, int block, double motionScale) {
+    static byte[] blendMotion(byte[] rgb0, byte[] rgb1, int w, int h, double alpha, int[] mvs, int block, double motionScale) {
         byte[] out = new byte[w * h * 3];
         int gx = Math.max(1, w / block), gyMax = Math.max(0, h / block - 1), gxMax = Math.max(0, gx - 1);
         for (int y = 0; y < h; y++) {
@@ -447,7 +455,7 @@ public class FrameInterpProcessor {
         return out;
     }
 
-    private static Bitmap makeThumb(byte[] rgb, int w, int h, int maxW) {
+    static Bitmap makeThumb(byte[] rgb, int w, int h, int maxW) {
         int tw = Math.min(maxW, w);
         int th = Math.max(2, Math.round(h * (tw / (float) w)));
         int[] pix = new int[tw * th];
@@ -462,7 +470,7 @@ public class FrameInterpProcessor {
         return Bitmap.createBitmap(pix, tw, th, Bitmap.Config.ARGB_8888);
     }
 
-    private static float tinyMeanDiff(byte[] a, byte[] b, int w, int h) {
+    static float tinyMeanDiff(byte[] a, byte[] b, int w, int h) {
         long sum = 0; int n = 0;
         for (int gy = 0; gy < 12; gy++) {
             int y = gy * h / 12;
@@ -476,7 +484,7 @@ public class FrameInterpProcessor {
     }
 
     /** 单趟 YUV -> 旋转 + 等比缩放目标尺寸 RGB，省去全尺寸 RGB 中间缓冲与二次搬运 */
-    private static byte[] yuvToOutRgb(Image image, int outW, int outH, int rot) {
+    static byte[] yuvToOutRgb(Image image, int outW, int outH, int rot) {
         int iw = image.getWidth(), ih = image.getHeight();
         byte[] out = new byte[outW * outH * 3];
         Image.Plane yp = image.getPlanes()[0], up = image.getPlanes()[1], vp = image.getPlanes()[2];
@@ -509,7 +517,7 @@ public class FrameInterpProcessor {
     }
 
     /** 纯封装拷贝（不解码/不重编码）：把原视频音轨按视频时长混入纯画面 MP4；失败保底保留纯画面 */
-    private static void muxAudioLossless(File origInput, File videoOnly, File cacheDir, long videoMaxUs, VideoProcessor.Callback cb) {
+    static void muxAudioLossless(File origInput, File videoOnly, File cacheDir, long videoMaxUs, VideoProcessor.Callback cb) {
         MediaExtractor vEx = new MediaExtractor(), aEx = new MediaExtractor();
         MediaMuxer mm = null;
         File tmp = new File(cacheDir, "remux_" + System.currentTimeMillis() + ".mp4");

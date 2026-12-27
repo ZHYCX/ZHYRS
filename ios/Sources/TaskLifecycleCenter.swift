@@ -51,6 +51,7 @@ final class TaskLifecycleCenter: ObservableObject {
         switch kind {
         case "interp": return 1
         case "image": return 2
+        case "combo": return 3
         default: return 0
         }
     }

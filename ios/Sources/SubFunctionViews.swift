@@ -125,32 +125,47 @@ struct MainTabView: View {
     private var scheme: ColorScheme? { appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil) }
     @Namespace private var mainTabNS
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
+    @State private var barDragCenterX: CGFloat? = nil
     @available(iOS 26.0, *)
     private var liquidTabBarHStack: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 4) {
-                ForEach(0..<4, id: \.self) { idx in
-                    let sel = selectedTab == idx
-                    Button {
-                        withAnimation(.spring(response: 0.44, dampingFraction: 0.68)) { selectedTab = idx }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: tabSpecs[idx].1)
-                                .font(.system(size: 16, weight: .semibold))
-                                .symbolEffect(.bounce, value: selectedTab)
-                            Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
+        GeometryReader { geo in
+            let w = max(1, geo.size.width - 28)
+            let stride = (w - 8) / 5 + 4
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 4) {
+                    ForEach(0..<5, id: \.self) { idx in
+                        let sel = selectedTab == idx
+                        Button {
+                            withAnimation(.spring(response: 0.44, dampingFraction: 0.68)) { selectedTab = idx }
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: tabSpecs[idx].1)
+                                    .font(.system(size: 16, weight: .semibold))
+                                Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundColor(sel ? Color.primary : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .padding(.horizontal, 2)
+                            .contentShape(Capsule())
                         }
-                        .foregroundColor(sel ? Color.primary : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 4)
-                        .contentShape(Capsule())
+                        .buttonStyle(CleanPressStyle())
+                        .modifier(IOSLiquidLensMod(selected: sel && barDragCenterX == nil, ns: mainTabNS, lensID: "iosBottomLiquidLens"))
                     }
-                    .buttonStyle(CleanPressStyle())
-                    .modifier(IOSLiquidLensMod(selected: sel, ns: mainTabNS, lensID: "iosBottomLiquidLens"))
                 }
             }
+            .overlay(alignment: .topLeading) {
+                if let dx = barDragCenterX {
+                    GlassLensView()
+                        .frame(width: stride - 6, height: 52)
+                        .offset(x: dx - (stride - 6) / 2, y: 5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .simultaneousGesture(bottomLongPressDrag(stride: stride))
+            .highPriorityGesture(bottomDirectDrag(stride: stride))
         }
+        .frame(height: 68)
         .padding(5)
         .modifier(MainTabLiquidGlassMod())
         .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
@@ -169,33 +184,46 @@ struct MainTabView: View {
     }
 
     private var tabBarHStack: some View {
-
-        HStack(spacing: 4) {
-            ForEach(0..<4, id: \.self) { idx in
-                let sel = selectedTab == idx
-                Button {
-                    withAnimation(VSRAnim.bouncy) { selectedTab = idx }
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: tabSpecs[idx].1)
-                            .font(.system(size: 16, weight: .semibold))
-                            .symbolEffect(.bounce, value: selectedTab)
-                        Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundColor(sel ? .primary : .secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .contentShape(Capsule())
-                    .background {
-                        if sel {
-                            GlassLensView()
-                                .matchedGeometryEffect(id: "mainTabActivePill", in: mainTabNS)
+        GeometryReader { geo in
+            let w = max(1, geo.size.width - 28)
+            let stride = (w - 12) / 5 + 4
+            HStack(spacing: 4) {
+                ForEach(0..<5, id: \.self) { idx in
+                    let sel = selectedTab == idx
+                    Button {
+                        withAnimation(VSRAnim.bouncy) { selectedTab = idx }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: tabSpecs[idx].1)
+                                .font(.system(size: 16, weight: .semibold))
+                            Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
                         }
+                        .foregroundColor(sel ? .primary : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(CleanPressStyle())
                 }
-                .buttonStyle(CleanPressStyle())
             }
+            .overlay(alignment: .topLeading) {
+                if let dx = barDragCenterX {
+                    GlassLensView()
+                        .frame(width: stride - 4, height: 54)
+                        .offset(x: dx - (stride - 4) / 2, y: 6)
+                        .allowsHitTesting(false)
+                } else {
+                    GlassLensView()
+                        .frame(width: stride - 4, height: 54)
+                        .offset(x: 6 + CGFloat(selectedTab) * stride, y: 6)
+                        .allowsHitTesting(false)
+                        .animation(VSRAnim.bouncy, value: selectedTab)
+                }
+            }
+            .simultaneousGesture(bottomLongPressDrag(stride: stride))
+            .highPriorityGesture(bottomDirectDrag(stride: stride))
         }
+        .frame(height: 68)
         .padding(6)
         .modifier(MainTabLiquidGlassMod())
         .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
@@ -203,8 +231,42 @@ struct MainTabView: View {
         .padding(.bottom, 4)
     }
 
+    private func updateBottomDrag(x: CGFloat, stride: CGFloat) {
+        let cx0 = 6 + (stride - 4) / 2
+        barDragCenterX = max(cx0, min(cx0 + 4 * stride, x))
+        let idx = max(0, min(4, Int(((x - 6) / max(1, stride)).rounded(.down))))
+        if idx != selectedTab {
+            withAnimation(VSRAnim.bouncy) { selectedTab = idx }
+        }
+    }
+
+    private func finishBottomDrag() {
+        guard barDragCenterX != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            withAnimation(VSRAnim.bouncy) { barDragCenterX = nil }
+        }
+    }
+
+    private func bottomLongPressDrag(stride: CGFloat) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.2).sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+            .onChanged { val in
+                if case .second(true, let opt) = val, let d = opt {
+                    updateBottomDrag(x: d.location.x, stride: stride)
+                }
+            }
+            .onEnded { _ in finishBottomDrag() }
+    }
+
+    private func bottomDirectDrag(stride: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            .onChanged { g in
+                if abs(g.translation.width) > 8 { updateBottomDrag(x: g.location.x, stride: stride) }
+            }
+            .onEnded { _ in finishBottomDrag() }
+    }
+
     private let tabSpecs: [(String, String)] = [
-        ("超分辨率", "sparkles"), ("补帧", "forward.frame"), ("图片超分", "photo"), ("设置", "gearshape")
+        ("超分辨率", "sparkles"), ("补帧", "forward.frame"), ("图片超分", "photo"), ("补帧超分", "wand.and.stars"), ("设置", "gearshape")
     ]
 
     @ViewBuilder private func tabPage<C: View>(_ tag: Int, @ViewBuilder content: () -> C) -> some View {
@@ -224,7 +286,8 @@ struct MainTabView: View {
             tabPage(0) { CleanSRView(vm: sharedVM) }
             tabPage(1) { InterpolationTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
             tabPage(2) { ImageUpscaleTabView(sharedVM: sharedVM) }
-            tabPage(3) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
+            tabPage(3) { ComboTabView(sharedVM: sharedVM) }
+            tabPage(4) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { tabBarBody }
         .tint(.primary)

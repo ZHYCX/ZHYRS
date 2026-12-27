@@ -604,7 +604,7 @@ def save_previews(frame_rgb: bytes, w: int, h: int, sr_rgb: bytes, sw: int, sh: 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["video", "image", "interp"], default="video")
+    ap.add_argument("--mode", choices=["video", "image", "interp", "combo"], default="video")
     ap.add_argument("--out-mult", type=float, default=0.0)
     ap.add_argument("--factor", type=int, default=2)
     ap.add_argument("--target-fps", type=float, default=0.0)
@@ -657,6 +657,9 @@ def main():
 
     if args.mode == "image":
         run_image(args, out_dir, model_path, mconf)
+        return
+    if args.mode == "combo":
+        run_combo(args, out_dir, model_path, mconf)
         return
     log(f"[初始化] 正在读取视频信息：{args.input}")
     info = probe_video(args.input)
@@ -961,6 +964,283 @@ def _grab_jpg(src: str, at_sec: float, out_jpg: str, max_w: int = 960):
     cmd = [FFMPEG, "-y", "-v", "error", "-ss", f"{max(0.0, at_sec):.3f}", "-i", src,
            "-frames:v", "1", "-vf", f"scale='min({max_w},iw)':-2", "-q:v", "3", out_jpg]
     subprocess.run(cmd, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
+    """一键补帧超分辨率：源帧逐帧 AI 超分到目标分辨率 -> 超分帧序列 minterpolate 光流补帧到目标帧率
+    -> 单次 H.264 硬件编码 -> 无损封装原音轨。不产生中间超分视频，不二次有损压缩。"""
+    t_start = time.time()
+    emit({"type": "stage", "stage": "正在读取视频信息…"})
+    info = probe_video(args.input)
+    w, h, src_fps = info["width"], info["height"], info["fps"]
+    scale = mconf["scale"]
+    factor = max(1, min(4, int(args.factor)))
+    tfps = float(args.target_fps or 0.0)
+    out_fps = max(1.0, min(240.0, tfps if tfps > 0 else (src_fps if factor == 1 else min(240.0, src_fps * factor))))
+    is_pass = (tfps <= 0 and factor == 1) or abs(out_fps - src_fps) < 0.4
+
+    if args.out_short_edge > 0:
+        f = args.out_short_edge / max(1, min(w, h))
+        sw = max(2, int(round(w * f)) & ~1)
+        sh = max(2, int(round(h * f)) & ~1)
+        ideal_in_se = max(32, int(round(args.out_short_edge / float(scale))))
+        in_se = min(min(w, h), ideal_in_se)
+        fi = in_se / float(max(1, min(w, h)))
+        mw = max(2, int(round(w * fi)) & ~1)
+        mh = max(2, int(round(h * fi)) & ~1)
+    else:
+        sw, sh = max(2, w * scale), max(2, h * scale)
+        mw, mh = w, h
+
+    # 只提示不限制：绝不因像素量自动缩小用户目标尺寸或报错拦截
+    if sw * sh > 8_800_000:
+        log(f"[提示] 目标输出分辨率较大（{sw}×{sh}），处理耗时与内存占用会明显增加，按你的设定继续执行")
+    if out_fps > 120 and sw * sh > 4_000_000:
+        log(f"[提示] 高分辨率（{sw}×{sh}）+ 高帧率（{out_fps:.0f}fps）组合渲染与光流计算耗时较长，可继续等待")
+
+    dur = info["duration"]
+    eff_dur = dur
+    if args.max_duration > 0 and (dur <= 0 or args.max_duration < dur):
+        eff_dur = args.max_duration
+    est_src_frames = max(1, int(round(eff_dur * src_fps))) if eff_dur > 0 else 0
+    est_out_frames = max(1, int(round(eff_dur * out_fps))) if eff_dur > 0 else 0
+
+    emit({
+        "type": "meta",
+        "width": w, "height": h, "fps": src_fps, "duration": info["duration"],
+        "outWidth": sw, "outHeight": sh,
+        "totalFrames": max(1, est_out_frames), "modelLabel": mconf["label"],
+        "hasAudio": info["hasAudio"],
+    })
+    log(f"[补帧超分] 原始 {w}x{h} @{src_fps:.2f}fps → AI超分 {sw}x{sh}（模型输入 {mw}x{mh}）→ 光流补帧目标 {out_fps:.2f}fps（单次编码）")
+
+    use_gpu = bool(mconf.get("gpu", False))
+    load_done = threading.Event()
+    def _load_tick():
+        sec = 0
+        while not load_done.is_set():
+            if load_done.wait(3.0):
+                break
+            sec += 3
+            emit({"type": "progress", "frame": 0, "total": max(1, est_src_frames), "fps": 0, "frameMs": 0,
+                  "percent": round(min(3.5, 0.4 + sec * 0.05), 2), "eta": 0,
+                  "elapsed": round(time.time() - t_start, 1),
+                  "stage": f"补帧超分 · 正在加载 CoreML 模型 · 已等待 {sec}s"})
+    lt = threading.Thread(target=_load_tick, daemon=True)
+    lt.start()
+    try:
+        tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"],
+                              use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key,
+                              target_w=sw, target_h=sh, cpu_only=getattr(args, "cpu_only", False))
+    finally:
+        load_done.set()
+        lt.join(timeout=1.0)
+    log(f"[模型加载] CoreML 模型就绪（每帧 {tiler.tile_count} 个 {tiler.T}×{tiler.T} 瓦片直写 {sw}×{sh}）")
+
+    tmp_dir = Path(args.output).parent
+    video_only = str(tmp_dir / ("combo_vonly_" + str(int(time.time() * 1000)) + ".mp4"))
+
+    dec_cmd = [FFMPEG, "-v", "error"]
+    if args.max_duration > 0:
+        dec_cmd += ["-t", f"{args.max_duration:.3f}"]
+    dec_cmd += ["-i", args.input, "-an", "-sn", "-dn",
+                "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+
+    bitrate = max(10_000_000, min(80_000_000, int(sw * sh * min(out_fps, 120) * 0.13)))
+    if is_pass:
+        vf = f"scale={sw}:{sh}:flags=lanczos,format=yuv420p"
+    else:
+        mp = max(0, min(2, int(args.model_profile)))
+        mci = [
+            "mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:vsbmc=0",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:vsbmc=1",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:vsbmc=1",
+        ][mp]
+        pct = float(args.motion_pct)
+        cs = min(1.0, 960.0 / float(max(1, max(sw, sh))))
+        cw = max(64, (int(round(sw * cs)) & ~1))
+        ch = max(64, (int(round(sh * cs)) & ~1))
+        if pct <= 1.0:
+            interp_part = f"minterpolate=fps={out_fps:.6f}:mi_mode=blend"
+        else:
+            thr = max(1, int(round(12.0 - (min(150.0, pct) / 150.0) * 10.0)))
+            interp_part = f"minterpolate=fps={out_fps:.6f}:{mci}:scd=fdiff:scd_threshold={thr}"
+        vf = (f"scale={cw}:{ch}:flags=bicubic,{interp_part},scale={sw}:{sh}:flags=lanczos,format=yuv420p"
+              if (cw, ch) != (sw, sh) else f"{interp_part},format=yuv420p")
+
+    enc_cmd = [FFMPEG, "-y", "-v", "warning",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{sw}x{sh}", "-r", f"{src_fps:.6f}", "-i", "pipe:0",
+               "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}",
+               "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
+               "-tag:v", "avc1", "-movflags", "+faststart", video_only]
+
+    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
+    _running_procs.append(dec)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=10**7)
+    _running_procs.append(enc)
+
+    dec_err_tail = deque(maxlen=30)
+    enc_err_tail = deque(maxlen=40)
+    def _drain_pipe(pstream, tail):
+        try:
+            for ln in iter(pstream.readline, b""):
+                if not ln:
+                    break
+                tail.append(ln.decode("utf-8", errors="ignore").rstrip())
+        except Exception:
+            pass
+    threading.Thread(target=_drain_pipe, args=(dec.stderr, dec_err_tail), daemon=True).start()
+    threading.Thread(target=_drain_pipe, args=(enc.stderr, enc_err_tail), daemon=True).start()
+
+    frame_bytes = w * h * 3
+    idx = 0
+    ok_done = False
+    s_soft = min(0.85, max(0.0, args.softening))
+    emit({"type": "stage", "stage": f"AI 超分中（完成后光流补帧至 {out_fps:.0f}fps）"})
+
+    try:
+        while True:
+            raw = read_exact_fast(dec.stdout, frame_bytes, timeout_s=30.0)
+            if not raw or len(raw) < frame_bytes:
+                break
+            t_f0 = time.time()
+            frame_img = Image.frombytes("RGB", (w, h), raw)
+            model_img = frame_img.resize((mw, mh), Image.Resampling.BILINEAR) if (mw, mh) != (w, h) else frame_img
+            model_rgb, _, t_tot = tiler.upscale_rgb_bytes(model_img.tobytes())
+            sr_full_img = Image.frombytes("RGB", (sw, sh), model_rgb)
+            if s_soft > 0.001:
+                blur_img = sr_full_img.filter(ImageFilter.GaussianBlur(radius=1.05))
+                src_up = frame_img.resize((sw, sh), Image.Resampling.BILINEAR)
+                wb, wo = 0.8 * s_soft, 0.35 * s_soft
+                mix_aux = Image.blend(blur_img, src_up, wo / (wb + wo))
+                out_img = Image.blend(mix_aux, sr_full_img, 1.0 - (wb + wo))
+            else:
+                out_img = sr_full_img
+            out_rgb = out_img.tobytes()
+            idx += 1
+            try:
+                write_all_timed(enc.stdin, out_rgb, timeout_s=20.0)
+            except BrokenPipeError:
+                raise RuntimeError("编码器异常退出 (BrokenPipe): " + " | ".join(list(enc_err_tail)[-8:])[-1500:])
+
+            now = time.time()
+            elapsed = now - t_start
+            avg_fps = idx / elapsed if elapsed > 0 else 0
+            eta = (est_src_frames - idx) / avg_fps if (est_src_frames > idx and avg_fps > 0) else 0
+
+            if idx == 1 or idx % max(1, args.preview_interval) == 0:
+                po, ps, pco, pcs = save_previews(raw, w, h, out_rgb, sw, sh, idx, out_dir)
+                emit({"type": "preview", "frame": idx, "orig": po, "sr": ps, "cropOrig": pco, "cropSr": pcs})
+
+            if idx == 1 or idx % 2 == 0:
+                pct_now = min(94.5, idx * 94.5 / max(1, est_src_frames)) if est_src_frames > 0 else min(94.5, idx * 1.5)
+                emit({
+                    "type": "progress",
+                    "frame": idx, "total": max(1, est_src_frames),
+                    "fps": round(avg_fps, 2),
+                    "frameMs": round((time.time() - t_f0) * 1000, 1),
+                    "percent": round(pct_now, 1),
+                    "eta": round(eta, 1), "elapsed": round(elapsed, 1),
+                    "stage": f"AI 超分源帧中（成片补帧 {out_fps:.0f}fps）· 每帧 {t_tot} 瓦片",
+                })
+                if idx == 1 or idx % 10 == 0:
+                    log(f"[补帧超分] 源帧 AI 超分 {idx}" + (f"/{est_src_frames}" if est_src_frames else "") +
+                        f" | 本帧 {(time.time()-t_f0)*1000:.0f}ms（{t_tot} 瓦片）| 平均 {avg_fps:.2f} 帧/秒 | 预计剩余 {eta:.0f}s")
+
+        try:
+            if enc.stdin and not enc.stdin.closed:
+                enc.stdin.close()
+        except BrokenPipeError:
+            pass
+
+        emit({"type": "stage", "stage": f"正在光流插值至 {out_fps:.0f}fps 并编码收尾…"})
+        emit({"type": "progress", "frame": idx, "total": max(idx, est_src_frames), "fps": 0, "frameMs": 0,
+              "percent": 97.5, "eta": 0, "elapsed": round(time.time() - t_start, 1),
+              "stage": "正在光流插值与编码收尾…"})
+        try:
+            enc_ret = enc.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("光流插值编码收尾超过 90 秒未完成，已强制终止防止永久卡死")
+        if enc_ret != 0:
+            raise RuntimeError(f"ffmpeg 编码失败 (code={enc_ret}): " + " | ".join(list(enc_err_tail)[-8:])[-1500:] + " | " + " | ".join(list(dec_err_tail)[-4:]))
+
+        if idx <= 0:
+            raise RuntimeError("未解码出任何有效视频帧，已拒绝发布残缺成片")
+        if not os.path.exists(video_only) or os.path.getsize(video_only) < 1024:
+            raise RuntimeError("超分视频流生成失败或体积异常")
+        vinfo = probe_video(video_only)
+        if vinfo["width"] != sw or vinfo["height"] != sh:
+            raise RuntimeError(f"成片分辨率校验失败：期望 {sw}×{sh}，实际 {vinfo['width']}×{vinfo['height']}")
+
+        # 两段式无损合入原音轨（优先原编码直通 copy，不兼容再回退 AAC 192k）
+        emit({"type": "stage", "stage": "正在无损合入原音轨…"})
+        vdur = vinfo["duration"] if vinfo["duration"] > 0 else eff_dur
+        muxed = False
+        if info["hasAudio"]:
+            for extra in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "192k"]):
+                mc = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+                      "-i", video_only, "-i", args.input, "-map", "0:v:0", "-map", "1:a?",
+                      "-c:v", "copy", "-t", f"{vdur:.6f}"] + extra + ["-movflags", "+faststart", args.output]
+                try:
+                    r = subprocess.run(mc, capture_output=True, timeout=30)
+                    if r.returncode == 0 and os.path.exists(args.output) and os.path.getsize(args.output) > 1024:
+                        muxed = True
+                        break
+                except Exception:
+                    pass
+        if not muxed:
+            import shutil
+            shutil.copyfile(video_only, args.output)
+        ok_done = True
+    finally:
+        for pipe_obj in (dec.stdout, enc.stdin):
+            try:
+                if pipe_obj and not pipe_obj.closed:
+                    pipe_obj.close()
+            except Exception:
+                pass
+        for p_obj in (dec, enc):
+            try:
+                if p_obj.poll() is None:
+                    p_obj.kill()
+                    p_obj.wait(timeout=3)
+            except Exception:
+                pass
+            try:
+                if p_obj in _running_procs:
+                    _running_procs.remove(p_obj)
+            except Exception:
+                pass
+        try:
+            if os.path.exists(video_only):
+                os.remove(video_only)
+        except OSError:
+            pass
+        if not ok_done:
+            try:
+                if os.path.exists(args.output):
+                    os.remove(args.output)
+            except OSError:
+                pass
+
+    # 完成预览帧对比
+    orig_jpg = str(out_dir / "combo_orig.jpg")
+    sr_jpg = str(out_dir / "combo_sr.jpg")
+    vdur_final = vdur if vdur > 0 else 1.0
+    _grab_jpg(args.input, min(1.0, vdur_final * 0.25), orig_jpg)
+    _grab_jpg(args.output, min(1.0, vdur_final * 0.25), sr_jpg)
+    if os.path.exists(orig_jpg) and os.path.exists(sr_jpg):
+        emit({"type": "preview", "frame": idx, "orig": orig_jpg, "sr": sr_jpg,
+              "cropOrig": orig_jpg, "cropSr": sr_jpg})
+
+    emit({"type": "stage", "stage": "封装完成"})
+    elapsed = round(time.time() - t_start, 2)
+    out_frames = max(idx, int(round(vdur_final * out_fps)))
+    log(f"[补帧超分完成] 超分源帧 {idx} 帧，输出约 {out_frames} 帧 @ {out_fps:.2f}fps，{sw}x{sh}，耗时 {elapsed}s，音轨={'已无损合入' if muxed else '无/纯画面'}")
+    emit({"type": "done", "output": args.output, "frames": out_frames, "elapsed": elapsed,
+          "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
+          "outWidth": sw, "outHeight": sh, "outFps": out_fps})
 
 
 def run_interp(args, out_dir: Path):

@@ -28,6 +28,13 @@ enum FrameInterpError: LocalizedError {
     }
 }
 
+/// 可选前置帧变换器（如一键补帧超分：解码源帧后先做 AI 超分，再进入光流补帧队列）。
+/// 约定：transform(pb:) 每次必须返回独立持有的 CVPixelBuffer（尺寸为 prepare 返回的 outW×outH），不可复用同一对象。
+protocol ZHYRSFrameTransformer: AnyObject {
+    func prepare(srcW: Int, srcH: Int) throws -> (outW: Int, outH: Int)
+    func transform(pb: CVPixelBuffer) throws -> CVPixelBuffer?
+}
+
 /// 视频补帧引擎：Vision 光流（硬件加速）+ 双向运动补偿扭曲混合插值 + 硬件编码
 final class FrameInterpolator {
     private var cancelled = false
@@ -52,7 +59,8 @@ final class FrameInterpolator {
              onStage: (String) -> Void,
              onLog: (String) -> Void,
              onProgress: (Int, Int, Double, Double) -> Void,
-             onPreview: (UIImage) -> Void) async throws {
+             onPreview: (UIImage) -> Void,
+             frameTransformer: ZHYRSFrameTransformer? = nil) async throws {
         cancelled = false
         let factor = max(1, min(4, factor))
         let asset = AVURLAsset(url: input)
@@ -68,8 +76,13 @@ final class FrameInterpolator {
         if targetShortEdge > 0, min(baseW, baseH) > targetShortEdge {
             scaleOut = Double(targetShortEdge) / Double(min(baseW, baseH))
         }
-        let w = max(2, (Int((Double(baseW) * scaleOut).rounded())) & ~1)
-        let h = max(2, (Int((Double(baseH) * scaleOut).rounded())) & ~1)
+        var w = max(2, (Int((Double(baseW) * scaleOut).rounded())) & ~1)
+        var h = max(2, (Int((Double(baseH) * scaleOut).rounded())) & ~1)
+        if let ft = frameTransformer {
+            onStage("正在加载 AI 超分模型…")
+            let dims = try ft.prepare(srcW: baseW, srcH: baseH)
+            w = max(2, dims.outW & ~1); h = max(2, dims.outH & ~1)
+        }
         let targetFPS = targetFPSOverride != nil ? max(1.0, min(240.0, targetFPSOverride!)) : (factor == 1 ? sourceFPS : min(240.0, sourceFPS * Double(factor)))
         let rawDur = (try? await asset.load(.duration).seconds) ?? 0
         let duration = (rawDur.isFinite && rawDur > 0) ? rawDur : 0
@@ -249,7 +262,12 @@ final class FrameInterpolator {
                     guard let sample = vOut.copyNextSampleBuffer() else { return true }
                     guard let pb = CMSampleBufferGetImageBuffer(sample) else { return false }
                     let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                    copyFrameToBuf(pb)
+                    if let ft = frameTransformer {
+                        guard let tpb = try ft.transform(pb: pb) else { return false }
+                        copyFrameToBuf(tpb)
+                    } else {
+                        copyFrameToBuf(pb)
+                    }
                     try appendCurrentBuf(at: pts)
                     return false
                 }
@@ -341,7 +359,14 @@ final class FrameInterpolator {
                 let cont: Bool = try autoreleasepool {
                     while !eof && q.count < 2 {
                         guard let sample = vOut.copyNextSampleBuffer() else { eof = true; break }
-                        guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
+                        guard let rawPB = CMSampleBufferGetImageBuffer(sample) else { continue }
+                        let pb: CVPixelBuffer
+                        if let ft = frameTransformer {
+                            guard let tpb = try ft.transform(pb: rawPB) else { continue }
+                            pb = tpb
+                        } else {
+                            pb = rawPB
+                        }
                         let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
                         let tv = t.isFinite ? t : (q.last?.t ?? 0) + 1.0 / sourceFPS
                         if firstT == nil { firstT = tv }

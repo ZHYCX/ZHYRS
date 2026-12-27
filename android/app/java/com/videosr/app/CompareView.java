@@ -6,15 +6,23 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 
+/**
+ * 干净版原图/超分对比预览：画面内只有细对比线与角落小标签（无中央圆钮、无缩放胶囊遮挡）。
+ * 外部底部控制条通过 setDividerRatio / stepZoomBy / resetCompare 控制对比线与缩放。
+ */
 public class CompareView extends View {
+    public interface OnCompareChangeListener { void onCompareChanged(float divider, float scale); }
+
     private Bitmap orig, sr;
     private String leftLabel = "原图", rightLabel = "AI 超分";
+    private OnCompareChangeListener changeListener;
+    public void setOnCompareChangeListener(OnCompareChangeListener l) { this.changeListener = l; }
+    private void notifyChange() { if (changeListener != null) changeListener.onCompareChanged(divider, scale); }
 
     public void setLabels(String l, String r) { this.leftLabel = l; this.rightLabel = r; postInvalidate(); }
     private float divider = 0.5f;
@@ -25,20 +33,29 @@ public class CompareView extends View {
     private boolean dragging = false, pinching = false, dragDividerMode = true;
     private long lastTapTime = 0;
 
+    public float getDividerRatio() { return divider; }
+    public float getScaleValue() { return scale; }
+    public void setDividerRatio(float r) {
+        divider = clamp(r, 0.03f, 0.97f);
+        invalidate();
+        notifyChange();
+    }
+    public void stepZoomBy(float delta) { stepZoom(delta); }
+    public void resetCompare() { resetView(true); notifyChange(); }
+
     private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint lineShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix mBase = new Matrix();
-    private final Matrix mDraw = new Matrix();
-
-    private final RectF minusRect = new RectF(), plusRect = new RectF(), resetRect = new RectF(), pctRect = new RectF();
-    private final RectF minusTap = new RectF(), plusTap = new RectF(), resetTap = new RectF();
 
     private final ScaleGestureDetector scaleDetector;
 
     public CompareView(Context context) {
         super(context);
         setClickable(true);
+        lineShadowPaint.setColor(0x55000000);
+        lineShadowPaint.setStyle(Paint.Style.FILL);
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
                 pinching = true;
@@ -49,11 +66,12 @@ public class CompareView extends View {
                 scale = clamp(pinchBase * detector.getScaleFactor(), 1f, 8f);
                 clampPan();
                 invalidate();
+                notifyChange();
                 return true;
             }
             @Override public void onScaleEnd(ScaleGestureDetector detector) {
                 pinching = false;
-                if (scale <= 1.01f) resetView(false);
+                if (scale <= 1.01f) { resetView(false); notifyChange(); }
                 invalidate();
             }
         });
@@ -95,13 +113,13 @@ public class CompareView extends View {
             case MotionEvent.ACTION_DOWN:
                 downX = lastX = ev.getX(idx);
                 downY = lastY = ev.getY(idx);
-                dragDividerMode = (scale <= 1.01f || Math.abs(lastX - getWidth() * divider) <= dp(22));
+                dragDividerMode = (scale <= 1.01f || Math.abs(lastX - getWidth() * divider) <= dp(28));
                 dragging = true;
-                getParent().requestDisallowInterceptTouchEvent(true);
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
                 dragging = false;
-                getParent().requestDisallowInterceptTouchEvent(true);
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (!pinching && dragging && ev.getPointerCount() == 1) {
@@ -110,8 +128,9 @@ public class CompareView extends View {
                     if (!dragDividerMode && scale > 1.01f) {
                         panX += dx; panY += dy;
                         clampPan();
-                    } else {
+                    } else if (Math.abs(x - downX) > dp(2) || Math.abs(y - downY) > dp(2)) {
                         divider = clamp(divider + dx / Math.max(1f, getWidth()), 0.03f, 0.97f);
+                        notifyChange();
                     }
                     lastX = x; lastY = y;
                     invalidate();
@@ -119,7 +138,6 @@ public class CompareView extends View {
                 break;
             case MotionEvent.ACTION_POINTER_UP:
                 if (ev.getPointerCount() <= 2) {
-                    // 双指松开一根后剩余手指立即可继续平移/拖线，不用重新抬手触摸
                     int rem = ev.getActionIndex() == 0 ? 1 : 0;
                     lastX = downX = ev.getX(rem); lastY = downY = ev.getY(rem);
                     dragging = true;
@@ -127,27 +145,32 @@ public class CompareView extends View {
                 }
                 break;
             case MotionEvent.ACTION_UP:
-                getParent().requestDisallowInterceptTouchEvent(false);
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
                 float ux = ev.getX(), uy = ev.getY();
                 double move = Math.hypot(ux - downX, uy - downY);
                 if (move < dp(10)) {
-                    if (minusTap.contains(ux, uy)) { stepZoom(-0.5f); return true; }
-                    if (plusTap.contains(ux, uy)) { stepZoom(0.5f); return true; }
-                    if (resetTap.contains(ux, uy)) { resetView(true); return true; }
                     long now = System.currentTimeMillis();
                     if (now - lastTapTime < 320) {
-                        if (scale > 1.05f) resetView(false);
-                        else { scale = 2.5f; panX = 0; panY = 0; invalidate(); }
+                        if (scale > 1.05f) { resetView(false); }
+                        else { scale = 2.5f; panX = 0; panY = 0; clampPan(); }
+                        invalidate();
+                        notifyChange();
                         lastTapTime = 0;
                         return true;
                     }
                     lastTapTime = now;
+                    // 1x 下单击画面直接把对比线移到点击处，放大时单击不移动画面
+                    if (scale <= 1.01f && getWidth() > 0) {
+                        divider = clamp(ux / getWidth(), 0.03f, 0.97f);
+                        invalidate();
+                        notifyChange();
+                    }
                 }
                 dragging = false;
                 break;
             case MotionEvent.ACTION_CANCEL:
                 dragging = false; pinching = false;
-                getParent().requestDisallowInterceptTouchEvent(false);
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
                 break;
         }
         return true;
@@ -158,6 +181,7 @@ public class CompareView extends View {
         if (scale <= 1.01f) { scale = 1f; panX = 0; panY = 0; }
         clampPan();
         invalidate();
+        notifyChange();
     }
 
     @Override
@@ -167,66 +191,25 @@ public class CompareView extends View {
         canvas.drawColor(Color.BLACK);
 
         // 底层：超分图（右侧显示），顶层：原图（裁切左侧 divider 区域）
-        drawLayer(canvas, sr, null, w, h, false);
+        drawLayer(canvas, sr, w, h, false);
         canvas.save();
         canvas.clipRect(0, 0, w * divider, h);
-        drawLayer(canvas, orig, null, w, h, true);
+        drawLayer(canvas, orig, w, h, true);
         canvas.restore();
 
-        // 分割线与手柄
+        // 细对比线（带柔和暗边，浅色画面下同样清晰，无圆钮不挡视野）
         float x = w * divider;
+        canvas.drawRect(x - dp(2.2f), 0, x + dp(2.2f), h, lineShadowPaint);
         fillPaint.setColor(Color.WHITE);
         fillPaint.setStyle(Paint.Style.FILL);
-        canvas.drawRect(x - dp(1.2f), 0, x + dp(1.2f), h, fillPaint);
-
-        float r = dp(15);
-        canvas.drawCircle(x, h / 2f, r + dp(1.5f), fillPaint);
-        fillPaint.setColor(0xeeffffff);
-        canvas.drawCircle(x, h / 2f, r, fillPaint);
-
-        fillPaint.setColor(Color.BLACK);
-        fillPaint.setStyle(Paint.Style.STROKE);
-        fillPaint.setStrokeWidth(dp(1.6f));
-        fillPaint.setStrokeCap(Paint.Cap.ROUND);
-        float chH = dp(3.2f), chW = dp(2.2f), cy = h / 2f;
-        float lx = x - dp(3.5f), rx = x + dp(3.5f);
-        canvas.drawLine(lx + chW, cy - chH, lx - chW, cy, fillPaint);
-        canvas.drawLine(lx - chW, cy, lx + chW, cy + chH, fillPaint);
-        canvas.drawLine(rx - chW, cy - chH, rx + chW, cy, fillPaint);
-        canvas.drawLine(rx + chW, cy, rx - chW, cy + chH, fillPaint);
-        fillPaint.setStyle(Paint.Style.FILL);
+        canvas.drawRect(x - dp(1.1f), 0, x + dp(1.1f), h, fillPaint);
 
         // 标签
         drawBadge(canvas, leftLabel, dp(8), dp(8), true);
         drawBadgeRight(canvas, rightLabel, w - dp(8), dp(8));
-
-        // 右下紧凑缩放控制条（内置在画布内，不占额外布局高度）
-        float bw = dp(124), bh = dp(28);
-        float bx = w - dp(8) - bw, by = h - dp(8) - bh;
-        fillPaint.setColor(0xeeffffff);
-        RectF bar = new RectF(bx, by, bx + bw, by + bh);
-        canvas.drawRoundRect(bar, bh / 2, bh / 2, fillPaint);
-
-        textPaint.setColor(Color.BLACK);
-        textPaint.setTextSize(dp(12));
-        textPaint.setFakeBoldText(true);
-        textPaint.setTextAlign(Paint.Align.CENTER);
-        float ty = by + bh * 0.68f;
-        canvas.drawText("−", bx + dp(15), ty, textPaint);
-        textPaint.setTextSize(dp(10));
-        canvas.drawText(Math.round(scale * 100) + "%", bx + dp(46), ty - dp(0.5f), textPaint);
-        textPaint.setTextSize(dp(12));
-        canvas.drawText("+", bx + dp(78), ty, textPaint);
-        canvas.drawText("↺", bx + dp(106), ty, textPaint);
-        textPaint.setFakeBoldText(false);
-
-        minusTap.set(bx - dp(2), by, bx + dp(28), by + bh);
-        pctRect.set(bx + dp(28), by, bx + dp(62), by + bh);
-        plusTap.set(bx + dp(62), by, bx + dp(94), by + bh);
-        resetTap.set(bx + dp(94), by, bx + bw + dp(2), by + bh);
     }
 
-    private void drawLayer(Canvas canvas, Bitmap bmp, String placeholder, float w, float h, boolean isLeft) {
+    private void drawLayer(Canvas canvas, Bitmap bmp, float w, float h, boolean isLeft) {
         if (bmp != null && !bmp.isRecycled() && bmp.getWidth() > 0) {
             float bw = bmp.getWidth(), bh = bmp.getHeight();
             float fit = Math.min(w / bw, h / bh);
