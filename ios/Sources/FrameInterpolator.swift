@@ -55,7 +55,8 @@ final class FrameInterpolator {
         let w = max(2, Int(nSize.width) & ~1), h = max(2, Int(nSize.height) & ~1)
         let rawTargetFPS = sourceFPS * Double(factor)
         let targetFPS = factor == 1 ? sourceFPS : min(120.0, rawTargetFPS)
-        let duration = (try? await asset.load(.duration).seconds) ?? 0
+        let rawDur = (try? await asset.load(.duration).seconds) ?? 0
+        let duration = (rawDur.isFinite && rawDur > 0) ? rawDur : 0
         let effDur = maxDuration > 0 ? (duration > 0 ? min(maxDuration, duration) : maxDuration) : duration
         let estSrcFrames = effDur > 0 ? max(1, Int((effDur * sourceFPS).rounded())) : 0
         let estFrames = estSrcFrames > 0 ? (factor == 1 ? estSrcFrames : max(1, (estSrcFrames - 1) * factor + 1)) : 0
@@ -77,9 +78,13 @@ final class FrameInterpolator {
         let bitrate = max(8_000_000, min(60_000_000, Int(Double(w * h) * targetFPS * 0.14)))
         var preferHEVC = targetFPS > 60.0 || Double(w * h) > 5_500_000
 
-        func makeWriter(hevc: Bool) -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
-            if FileManager.default.fileExists(atPath: output.path) { try? FileManager.default.removeItem(at: output) }
-            let wr = try! AVAssetWriter(outputURL: output, fileType: .mp4)
+        try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partURL = output.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).part.mp4")
+        defer { try? FileManager.default.removeItem(at: partURL) }
+
+        func makeWriter(hevc: Bool) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
+            if FileManager.default.fileExists(atPath: partURL.path) { try? FileManager.default.removeItem(at: partURL) }
+            let wr = try AVAssetWriter(outputURL: partURL, fileType: .mp4)
             var comp: [String: Any] = [AVVideoAverageBitRateKey: bitrate]
             if !hevc { comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
             let s: [String: Any] = [
@@ -107,21 +112,22 @@ final class FrameInterpolator {
             return (wr, vi, ad, ai)
         }
 
-        var (writer, vInput, adaptor, aInput) = makeWriter(hevc: preferHEVC)
+        var (writer, vInput, adaptor, aInput) = try makeWriter(hevc: preferHEVC)
         var okStart = false
         let wErr = ZHYRSRunGuarded("补帧编码器启动") { okStart = writer.startWriting() }
         if !okStart {
             writer.cancelWriting()
             if !preferHEVC {
                 preferHEVC = true
-                (writer, vInput, adaptor, aInput) = makeWriter(hevc: true)
+                (writer, vInput, adaptor, aInput) = try makeWriter(hevc: true)
             }
             guard writer.startWriting() else {
                 throw FrameInterpError.writerFailed(writer.error?.localizedDescription ?? wErr ?? "无法启动编码")
             }
         }
         onLog("[编码] 使用 \(preferHEVC ? "HEVC" : "H.264") 硬件编码 @ \(String(format: "%.1f", targetFPS))fps")
-        writer.startSession(atSourceTime: .zero)
+        var sessionStarted = false
+        var sessionStartPTS = CMTime.zero
         guard reader.startReading() else { throw FrameInterpError.readerFailed(reader.error?.localizedDescription ?? "解码启动失败") }
 
         onStage("光流插值计算中")
@@ -133,6 +139,12 @@ final class FrameInterpolator {
         var frameBuf = [UInt8](repeating: 255, count: w * h * 4)
 
         func appendCurrentBuf(at pts: CMTime) throws {
+            if !sessionStarted {
+                let startPts = (pts.isValid && !pts.seconds.isNaN) ? pts : CMTime(seconds: Double(outIdx) / max(1, targetFPS), preferredTimescale: 600)
+                writer.startSession(atSourceTime: startPts)
+                sessionStartPTS = startPts
+                sessionStarted = true
+            }
             while !vInput.isReadyForMoreMediaData && writer.status == .writing {
                 if cancelled { throw FrameInterpError.cancelled }
                 usleep(2000)
@@ -268,7 +280,7 @@ final class FrameInterpolator {
                 }
             }
             CVPixelBufferUnlockBaseAddress(last, .readOnly)
-            try? appendCurrentBuf(at: prevPTS)
+            try appendCurrentBuf(at: prevPTS)
         }
         prevPB = nil
 
@@ -286,14 +298,25 @@ final class FrameInterpolator {
             }
             let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
             aReader.add(aOut)
-            aReader.startReading()
-            while aReader.status == .reading && !cancelled {
-                autoreleasepool {
-                    guard let s = aOut.copyNextSampleBuffer() else { return }
-                    while !aIn.isReadyForMoreMediaData && writer.status == .writing && !cancelled {
-                        usleep(2000)
+            if aReader.startReading() {
+                while aReader.status == .reading && !cancelled {
+                    if writer.status != .writing { break }
+                    let shouldBreak: Bool = autoreleasepool {
+                        guard let s = aOut.copyNextSampleBuffer() else { return true }
+                        if sessionStarted && CMSampleBufferGetPresentationTimeStamp(s) < sessionStartPTS { return false }
+                        while !aIn.isReadyForMoreMediaData && writer.status == .writing && !cancelled {
+                            usleep(2000)
+                        }
+                        if writer.status != .writing || cancelled { return true }
+                        var aOK = false
+                        let aErr = ZHYRSRunGuarded("补帧音轨写入") { aOK = aIn.append(s) }
+                        if aErr != nil || !aOK {
+                            onLog("[音频] 部分音轨片段跳过，不影响视频画面")
+                            return true
+                        }
+                        return false
                     }
-                    _ = ZHYRSRunGuarded("补帧音轨写入") { _ = aIn.append(s) }
+                    if shouldBreak { break }
                 }
             }
             aReader.cancelReading()
@@ -304,6 +327,10 @@ final class FrameInterpolator {
         guard writer.status == .completed else {
             throw FrameInterpError.writerFailed(writer.error?.localizedDescription ?? "编码未正常完成")
         }
+        if FileManager.default.fileExists(atPath: output.path) {
+            try? FileManager.default.removeItem(at: output)
+        }
+        try FileManager.default.moveItem(at: partURL, to: output)
         let outBytes = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0
         onLog("[完成] 补帧完成，共输出 \(outIdx) 帧，文件大小 \(String(format: "%.1f", Double(outBytes) / 1048576.0)) MB")
     }

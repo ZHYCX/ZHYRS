@@ -19,7 +19,7 @@ swiftc -O -parse-as-library -swift-version 5 \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libObservationMacros.dylib" \
   -target arm64-apple-macosx14.0 \
   -sdk "$(xcrun --show-sdk-path)" \
-  -framework CoreML -framework Foundation \
+  -framework CoreML -framework Foundation -framework AVKit -framework AVFoundation \
   "$ROOT/Sources/"*.swift \
   -o "$MACOS/VideoSR"
 
@@ -46,9 +46,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2</string>
+    <string>1.2.4</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -85,7 +85,13 @@ rm -rf "$SITE/pip" "$SITE/setuptools" "$SITE/pkg_resources" 2>/dev/null || true
 rm -rf "$RES/runtime/lib/python3.12/test" "$RES/runtime/include" "$RES/runtime/share" 2>/dev/null || true
 
 # 纯 CoreML 运行时依赖（无 PyTorch、无 NCNN）
-COREML_VENV="/tmp/sr_coreml_env/lib/python3.12/site-packages"
+if [ -n "${COREML_VENV_DIR:-}" ]; then
+  COREML_VENV="$COREML_VENV_DIR"
+elif [ -d "/tmp/sr_coreml_env/lib/python3.12/site-packages/coremltools" ]; then
+  COREML_VENV="/tmp/sr_coreml_env/lib/python3.12/site-packages"
+else
+  COREML_VENV="/Users/zhy/Doubao/chats/2026-12-27/new-chat/pydeps/site-packages"
+fi
 cp -R "$COREML_VENV/"* "$SITE/"
 find "$SITE" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 rm -rf "$SITE/coremltools/test" "$SITE/coremltools/testing" 2>/dev/null || true

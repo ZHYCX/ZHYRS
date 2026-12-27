@@ -24,7 +24,7 @@ final class ImageUpscaler {
     private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "mts", "m2ts"]
 
     /// 严格校验并加载图片（禁止视频；通过 ImageIO 内容类型识别，兼容相册导出后的临时扩展名）
-    static func loadImage(from url: URL, maxPixel: Int = 3200) throws -> (cg: CGImage, origSize: CGSize) {
+    static func loadImage(from url: URL, maxPixel: Int = 2048) throws -> (cg: CGImage, origSize: CGSize) {
         let ext = url.pathExtension.lowercased()
         if videoExtensions.contains(ext) {
             throw ImageUpscaleError.notImage
@@ -102,14 +102,15 @@ final class ImageUpscaler {
         let tiler = try SRTiler(modelURL: mURL, scale: scaleInt, width: w, height: h,
                                 targetW: outW, targetH: outH, tile: spec.tileSize,
                                 preferGPU: spec.preferGPU, forceCPU: forceCPU)
-        let srBGRA = bgra.withUnsafeBufferPointer { srcBuf -> [UInt8] in
+        let srBGRA = try bgra.withUnsafeBufferPointer { srcBuf -> [UInt8] in
             guard let base = srcBuf.baseAddress else { return [] }
-            return tiler.upscale(
+            return try tiler.upscale(
                 bgra: base, bytesPerRow: w * 4, softening: softening,
-                isCancelled: { [weak cancelToken] in cancelToken?.isCancelled ?? false }
-            ) { ratio in
-                onProgress?(0.05 + ratio * 0.88)
-            }
+                isCancelled: { [weak cancelToken] in cancelToken?.isCancelled ?? false },
+                onProgress: { ratio in
+                    onProgress?(0.05 + ratio * 0.88)
+                }
+            )
         }
         if cancelToken?.isCancelled == true || Task.isCancelled { throw CancellationError() }
         guard srBGRA.count == outW * outH * 4 else { throw ImageUpscaleError.loadFailed }

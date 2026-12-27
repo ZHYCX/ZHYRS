@@ -20,11 +20,22 @@ enum MediaStorage {
 
     /// PhotosPicker 的 FileRepresentation 导入回调内调用：received.file 在回调返回后会被系统清理，
     /// 因此直接 move 到沙盒持久目录（同卷 rename，几乎零耗时），失败再退化 copy。
-    static func storeTransferredFile(_ src: URL, folderName: String, prefix: String, defaultExt: String) throws -> URL {
+    static func storeTransferredFile(_ src: URL, folderName: String, prefix: String, defaultExt: String, preferredDisplayName: String? = nil) throws -> URL {
         let dir = folder(folderName)
         let rawExt = src.pathExtension.lowercased()
-        let ext = rawExt.isEmpty ? defaultExt : rawExt
-        let dst = dir.appendingPathComponent("\(prefix)_\(UUID().uuidString).\(ext)")
+        let ext = (rawExt.isEmpty ? defaultExt : rawExt).filter { $0.isLetter || $0.isNumber }.prefix(5).description
+        let finalExt = ext.isEmpty ? defaultExt : ext
+        let dst: URL
+        if let pref = preferredDisplayName, !pref.isEmpty {
+            let base = ((pref as NSString).deletingPathExtension as NSString).lastPathComponent
+                .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|")).joined(separator: "_")
+            let cleanBase = String(base.prefix(40))
+            let shortID = UUID().uuidString.prefix(6).lowercased()
+            let stem = cleanBase.isEmpty ? prefix : "\(prefix)_\(cleanBase)"
+            dst = dir.appendingPathComponent("\(stem)_\(shortID).\(finalExt)")
+        } else {
+            dst = dir.appendingPathComponent("\(prefix)_\(UUID().uuidString).\(finalExt)")
+        }
         let fm = FileManager.default
         let accessing = src.startAccessingSecurityScopedResource()
         defer { if accessing { src.stopAccessingSecurityScopedResource() } }

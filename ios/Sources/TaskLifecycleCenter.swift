@@ -145,9 +145,11 @@ final class TaskLifecycleCenter: ObservableObject {
 
 enum TaskLifecycleError: LocalizedError {
     case concurrentTask
+    case systemExpired
     var errorDescription: String? {
         switch self {
         case .concurrentTask: return "已有其他任务正在进行，请先完成或停止当前任务后再开始。"
+        case .systemExpired: return "系统在后台暂停了本次任务（多发生于锁屏或内存资源紧张时）。素材和最近进度已保留，回到 App 后点击「开始」即可继续，不会从头偷跑。"
         }
     }
 }
@@ -176,6 +178,7 @@ private final class SessionBox<T>: ActiveSessionHandle {
         private var legacyId: UIBackgroundTaskIdentifier = .invalid
         private weak var continuedObj: AnyObject?
         private var continuedSettled = false
+        private var lastUnits: Int64 = 1
 
         func attach(continuedObj: AnyObject) {
             lock.lock()
@@ -191,11 +194,27 @@ private final class SessionBox<T>: ActiveSessionHandle {
 
         func updateContinuedProgress(units: Int64, title: String, subtitle: String) {
             lock.lock()
+            // 保证 completedUnitCount 单调递增：模型编译/首帧推理期间进度值未变时至少每次推进 1 格，
+            // 避免系统把持续任务判定为 stalled（进度停滞）而过期强杀
+            var next = max(units, lastUnits)
+            if next >= 1000 { next = 999 }
+            if next <= lastUnits { next = min(999, lastUnits + 1) }
+            lastUnits = next
             let obj = continuedObj
             lock.unlock()
             if #available(iOS 26.0, *), let ct = obj as? BGContinuedProcessingTask {
-                ct.progress.completedUnitCount = units
+                ct.progress.completedUnitCount = next
                 ct.updateTitle(title, subtitle: subtitle)
+            }
+        }
+
+        func markContinuedFullProgress() {
+            lock.lock()
+            lastUnits = 1000
+            let obj = continuedObj
+            lock.unlock()
+            if #available(iOS 26.0, *), let ct = obj as? BGContinuedProcessingTask {
+                ct.progress.completedUnitCount = 1000
             }
         }
 
@@ -231,6 +250,7 @@ private final class SessionBox<T>: ActiveSessionHandle {
     private var continuedTaskObject: AnyObject?
     private var workTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
 
     private var lastPercent: Double = 0
     private var lastFrame: Int = 0
@@ -293,6 +313,9 @@ private final class SessionBox<T>: ActiveSessionHandle {
             handleSubmitFailure()
         }
 
+        // 工作与系统后台任务解耦：立即开始执行，不等 launchHandler（避免个别设备回调迟迟不来导致点开始后没反应）
+        launchWorkIfNeeded()
+
         // 兜底看门狗：系统若未及时回调 launchHandler，不让任务卡在“准备中”
         watchdogTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -325,7 +348,7 @@ private final class SessionBox<T>: ActiveSessionHandle {
         continuedTaskObject = ct
         taskGuard.attach(continuedObj: ct)
         ct.progress.totalUnitCount = 1000
-        ct.progress.completedUnitCount = 0
+        ct.progress.completedUnitCount = 1
         let guardRef = taskGuard
         ct.expirationHandler = { [weak self, guardRef] in
             // 同步标记完成，避免 expirationHandler 返回后系统判定未结束而终止进程
@@ -333,6 +356,14 @@ private final class SessionBox<T>: ActiveSessionHandle {
             Task { @MainActor in self?.systemExpired() }
         }
         launchWorkIfNeeded()
+        // 每秒心跳上报当前进度与阶段文案，防止模型加载阶段被判进度停滞
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, self.mode == .continued else { break }
+                self.pushHeartbeat()
+            }
+        }
     }
 
     private func startFallback() {
@@ -375,20 +406,35 @@ private final class SessionBox<T>: ActiveSessionHandle {
 
     private func systemExpired() {
         guard mode == .continued else { return }
+        NSLog("[ZHYRS-Lifecycle] systemExpired mode=continued kind=\(kind) pct=\(lastPercent)")
         expiredBySystem = true
         persistSnapshotNow()
         onCancelBlock?()
         workTask?.cancel()
-        complete(.failure(CancellationError()))
+        complete(.failure(TaskLifecycleError.systemExpired))
     }
 
     private func legacyTaskExpired() {
         guard mode == .fallback else { return }
+        NSLog("[ZHYRS-Lifecycle] legacyTaskExpired kind=\(kind) pct=\(lastPercent)")
         expiredBySystem = true
         persistSnapshotNow()
         onCancelBlock?()
         workTask?.cancel()
-        complete(.failure(CancellationError()))
+        complete(.failure(TaskLifecycleError.systemExpired))
+    }
+
+    private func pushHeartbeat() {
+        guard mode == .continued else { return }
+        let subtitle: String
+        if lastPercent >= 99.9 {
+            subtitle = "即将完成…"
+        } else if lastStage.isEmpty {
+            subtitle = "\(Int(lastPercent.rounded()))%"
+        } else {
+            subtitle = "\(Int(lastPercent.rounded()))% · \(lastStage)"
+        }
+        taskGuard.updateContinuedProgress(units: Int64((lastPercent * 10).rounded()), title: modelTitle, subtitle: String(subtitle.prefix(60)))
     }
 
     func userCancel() {
@@ -452,6 +498,8 @@ private final class SessionBox<T>: ActiveSessionHandle {
         mode = .finished
         watchdogTask?.cancel()
         watchdogTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
 
         let succeeded: Bool
         let statusText: String
@@ -471,7 +519,11 @@ private final class SessionBox<T>: ActiveSessionHandle {
             }
         }
 
-        taskGuard.settleContinued(success: succeeded)
+        if succeeded { taskGuard.markContinuedFullProgress() }
+        // 用户主动停止按正常完成收尾，避免灵动岛误报“失败”
+        var cleanFinish = succeeded
+        if case .failure(let err) = result, !expiredBySystem, TaskLifecycleCenter.isUserCancellation(err) { cleanFinish = true }
+        taskGuard.settleContinued(success: cleanFinish)
         continuedTaskObject = nil
         taskGuard.endLegacy()
         if usedCustomActivity {

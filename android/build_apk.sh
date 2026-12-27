@@ -11,12 +11,19 @@ NDK="$SDK/ndk/28.2.13676358"
 NDK_PREBUILT="$NDK/toolchains/llvm/prebuilt/darwin-x86_64"
 JDK="/Users/zhy/Library/Java/JavaVirtualMachines/jdk-21.0.13+9/Contents/Home"
 NCNN_PKG="$ROOT/ncnn_pkg/ncnn-20261020-android-vulkan-shared"
+if [ ! -d "$NCNN_PKG" ]; then
+  ALT_NCNN="$ROOT/../../Mobile/android/ncnn_pkg/ncnn-20261020-android-vulkan-shared"
+  if [ -d "$ALT_NCNN" ]; then NCNN_PKG="$ALT_NCNN"; fi
+fi
 
-rm -rf "$BUILD"
+if [ -d "$BUILD" ]; then mv "$BUILD" "${TMPDIR:-/tmp}/zhyrs_android_build_old_$(date +%s)"; fi
 mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/stage/lib/arm64-v8a" "$BUILD/stage/lib/armeabi-v7a" "$BUILD/stage/assets" "$BUILD/stage/res"
 
 echo "==> 生成应用图标"
-"$ROOT/../../VideoSR/.venv/bin/python" - "$BUILD/res" <<'PY'
+ICON_PYTHON="${ICON_PYTHON:-/Users/zhy/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3.12}"
+if [ -x "$ROOT/../../VideoSR/.venv/bin/python" ]; then ICON_PYTHON="$ROOT/../../VideoSR/.venv/bin/python"; fi
+if [ ! -x "$ICON_PYTHON" ]; then ICON_PYTHON="python3"; fi
+PYTHONPATH="${COREML_PYDEPS:-/Users/zhy/Doubao/chats/2026-12-27/new-chat/pydeps/site-packages}${PYTHONPATH:+:$PYTHONPATH}" "$ICON_PYTHON" - "$BUILD/res" <<'PY'
 import sys, os
 from PIL import Image, ImageDraw
 out = sys.argv[1]

@@ -107,6 +107,22 @@ struct MainTabView: View {
         .task {
             // 异步准备自定义模型索引后恢复素材；只执行一次，切页/回前台绝不重新覆盖运行中的状态
             await sharedVM.restoreOnLaunch()
+            if await VSRReleaseSelfTest.runIfRequested() { return }
+            // 调试/验收参数：-cleanImport <视频路径> 仅导入素材；-cleanAutoTest <视频路径> 自动跑超分并验证完整视频与滑块输出
+            let launchArgs = ProcessInfo.processInfo.arguments
+            let importFlag = launchArgs.contains("-cleanImport") ? "-cleanImport" : (launchArgs.contains("-cleanAutoTest") ? "-cleanAutoTest" : nil)
+            if let flag = importFlag, let fi = launchArgs.firstIndex(of: flag), fi + 1 < launchArgs.count {
+                let u = URL(fileURLWithPath: launchArgs[fi + 1])
+                if let ri = launchArgs.firstIndex(of: "-resShort"), ri + 1 < launchArgs.count, let r = Int(launchArgs[ri + 1]) {
+                    sharedVM.setTargetShortEdge(r)
+                }
+                sharedVM.setInput(u)
+                if flag == "-cleanAutoTest" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        if !sharedVM.isRunning { Task { await sharedVM.runCleanVerification(input: u) } }
+                    }
+                }
+            }
             // 自动化测试参数（与 -tab 一致）：显式传入 -autostart 时自动开始超分
             if ProcessInfo.processInfo.arguments.contains("-autostart"), sharedVM.inputURL != nil, !sharedVM.isRunning {
                 sharedVM.start()
@@ -152,10 +168,11 @@ struct InterpolationTabView: View {
     @State private var saved = false
     @State private var errorMsg: String?
     @State private var showImporter = false
-    @State private var photoItem: PhotosPickerItem?
     @State private var showFullPreview = false
     @State private var interp: FrameInterpolator?
     @State private var isImportingVideo = false
+    @State private var showAlbumPicker = false
+    @State private var albumLoadStarted = false
     @State private var importStatusText = ""
     @State private var importTask: Task<Void, Never>?
     @State private var importToken = 0
@@ -199,16 +216,26 @@ struct InterpolationTabView: View {
                                     Text(inputURL != nil ? inputName : (isImportingVideo ? "正在导入视频…" : "未选择视频")).font(.subheadline.weight(.semibold)).lineLimit(1)
                                     Text(inputURL != nil ? infoText : (importStatusText.isEmpty ? "选择视频后可预览素材" : importStatusText)).font(.caption).foregroundColor(.secondary).lineLimit(1)
                                 }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if !isRunning {
+                                            albumLoadStarted = false
+                                            showAlbumPicker = true
+                                        }
+                                    }
                                 Spacer(minLength: 0)
                             }
-                            HStack(spacing: 8) {
-                                PhotosPicker(selection: $photoItem, matching: .videos) {
-                                    Text("相册").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(CleanPressStyle()).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning || isImportingVideo)
-                                Button { showImporter = true } label: {
-                                    Text("文件").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(CleanPressStyle()).background(Capsule().fill(Color.primary.opacity(0.08))).disabled(isRunning || isImportingVideo)
-                            }
+                            UploadMediaButtons(
+                                kind: .video,
+                                hasInput: inputURL != nil,
+                                isImporting: isImportingVideo,
+                                isDisabled: isRunning,
+                                albumAction: {
+                                    albumLoadStarted = false
+                                    showAlbumPicker = true
+                                },
+                                fileAction: { showImporter = true }
+                            )
                             if isImportingVideo {
                                 HStack(spacing: 8) {
                                     ProgressView().scaleEffect(0.75)
@@ -255,7 +282,7 @@ struct InterpolationTabView: View {
                                     .contentTransition(.numericText())
                             }
                             ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
-                                .animation(VSRAnim.gentle, value: percent)
+                                .animation(.easeOut(duration: 0.35), value: percent)
                             Text(statsLine).font(.caption2).foregroundColor(.secondary)
                             if let preview = preview {
                                 Image(uiImage: preview).resizable().scaledToFit()
@@ -281,13 +308,42 @@ struct InterpolationTabView: View {
             }
             .background(GlassBackdrop(isRunning: isRunning || otherTaskRunning))
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showAlbumPicker, onDismiss: {
+                if !albumLoadStarted {
+                    isImportingVideo = false
+                    importStatusText = ""
+                }
+            }) {
+                AlbumPickerSheet(
+                    kind: .video,
+                    isPresented: $showAlbumPicker,
+                    onStart: {
+                        albumLoadStarted = true
+                        importToken &+= 1
+                        isImportingVideo = true
+                        importStatusText = "正在从相册读取视频…"
+                    },
+                    onProgress: { frac in
+                        guard isImportingVideo, frac > 0.01 else { return }
+                        importStatusText = "正在读取/下载视频 \(min(99, Int(frac * 100)))%…"
+                    },
+                    onNote: { note in if isImportingVideo { importStatusText = note } },
+                    onResult: { res in
+                        albumLoadStarted = false
+                        isImportingVideo = false
+                        importStatusText = ""
+                        switch res {
+                        case .success(let picked):
+                            MediaStorage.cleanupOldPickedFiles(folderName: "LastInput", keeping: picked.url)
+                            adoptVideo(picked.url, copyLocal: false, displayName: picked.originalName)
+                        case .failure(let e):
+                            if !(e is CancellationError) { errorMsg = "读取视频失败：\(e.localizedDescription)" }
+                        }
+                    }
+                )
+            }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType.movie, UTType.video], allowsMultipleSelection: false) { res in
                 if case .success(let urls) = res, let u = urls.first { importExternalVideo(u) }
-            }
-            .onChange(of: photoItem) { _, item in
-                guard let item = item else { return }
-                photoItem = nil
-                importPickedVideo(item)
             }
             .onAppear { if inputURL == nil { restoreLast() } }
             .sheet(isPresented: $showFullPreview) {
@@ -296,26 +352,6 @@ struct InterpolationTabView: View {
             .alert("提示", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
                 Button("知道了", role: .cancel) {}
             } message: { Text(errorMsg ?? "") }
-        }
-    }
-
-    private func importPickedVideo(_ item: PhotosPickerItem) {
-        importTask?.cancel()
-        importToken &+= 1
-        let token = importToken
-        isImportingVideo = true
-        importStatusText = "正在从相册读取视频…"
-        importTask = Task {
-            do {
-                guard let mv = try await item.loadTransferable(type: PickedMovie.self) else { throw VideoSRError.noVideoTrack }
-                guard token == importToken, !Task.isCancelled else { return }
-                isImportingVideo = false; importStatusText = ""
-                adoptVideo(mv.url, copyLocal: false)
-            } catch {
-                guard token == importToken, !Task.isCancelled else { return }
-                isImportingVideo = false; importStatusText = ""
-                errorMsg = "读取视频失败：\(error.localizedDescription)"
-            }
         }
     }
 
@@ -340,6 +376,7 @@ struct InterpolationTabView: View {
     }
 
     private func cancelImport() {
+        AlbumMediaPicker.cancelActive()
         importToken &+= 1
         importTask?.cancel()
         importTask = nil
@@ -524,22 +561,24 @@ struct ImageUpscaleTabView: View {
     @ObservedObject private var lifecycle = TaskLifecycleCenter.shared
 
     @State private var inputURL: URL?
+    @State private var inputDisplayName = ""
     @State private var origPreview: UIImage?
     @State private var srPreview: UIImage?
     @State private var outputURL: URL?
     @State private var resultInfo = ""
     @State private var scaleKey: String = "4"
     @AppStorage("vsr_sharpness_style") private var sharpnessRaw: String = "balanced"
-    @State private var modelId: String = SRModelSpec.all[0].id
+    @State private var modelId: String = SRModelSpec.defaultModel.id
     @State private var isRunning = false
     @State private var percent: Double = 0
     @State private var stage = "待开始"
     @State private var saved = false
     @State private var errorMsg: String?
     @State private var showFileImporter = false
-    @State private var photoItem: PhotosPickerItem?
     @State private var showFull = false
     @State private var isImportingImage = false
+    @State private var showAlbumPicker = false
+    @State private var albumLoadStarted = false
     @State private var importStatusText = ""
     @State private var importTask: Task<Void, Never>?
     @State private var importToken = 0
@@ -582,9 +621,16 @@ struct ImageUpscaleTabView: View {
                                         .overlay(
                                             Group {
                                                 if isImportingImage { ProgressView(importStatusText.isEmpty ? "正在读取…" : "正在读取…") }
-                                                else { Text("放入图片（不支持视频）").font(.caption).foregroundColor(.secondary) }
+                                                else { Text("还没有照片，点击下方「上传照片」").font(.caption).foregroundColor(.secondary) }
                                             }
                                         )
+                                        .contentShape(RoundedRectangle(cornerRadius: 12))
+                                        .onTapGesture {
+                                            if !isRunning {
+                                                albumLoadStarted = false
+                                                showAlbumPicker = true
+                                            }
+                                        }
                                 }
                                 if isImportingImage && origPreview != nil {
                                     RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.28))
@@ -595,16 +641,23 @@ struct ImageUpscaleTabView: View {
                             .animation(VSRAnim.snappy, value: isImportingImage)
 
                             if let u = inputURL, !isImportingImage {
-                                Text(u.lastPathComponent).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                HStack {
+                                    Text(inputDisplayName.isEmpty ? u.lastPathComponent : inputDisplayName).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                    Spacer()
+                                    Text("点「更换照片」可换一张").font(.caption2).foregroundColor(.secondary.opacity(0.8))
+                                }
                             }
-                            HStack(spacing: 8) {
-                                PhotosPicker(selection: $photoItem, matching: .images) {
-                                    Text(isImportingImage ? "读取中…" : "相册选图").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(CleanPressStyle()).cleanLiquidButton().disabled(isRunning || isImportingImage)
-                                Button { showFileImporter = true } label: {
-                                    Text("文件选图").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }.buttonStyle(CleanPressStyle()).cleanLiquidButton().disabled(isRunning || isImportingImage)
-                            }
+                            UploadMediaButtons(
+                                kind: .image,
+                                hasInput: inputURL != nil,
+                                isImporting: isImportingImage,
+                                isDisabled: isRunning,
+                                albumAction: {
+                                    albumLoadStarted = false
+                                    showAlbumPicker = true
+                                },
+                                fileAction: { showFileImporter = true }
+                            )
                             if isImportingImage {
                                 HStack(spacing: 8) {
                                     ProgressView().scaleEffect(0.75)
@@ -660,7 +713,7 @@ struct ImageUpscaleTabView: View {
                             }
                             if isRunning || percent > 0 {
                                 ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
-                                    .animation(VSRAnim.gentle, value: percent)
+                                    .animation(.easeOut(duration: 0.35), value: percent)
                             }
                             if !resultInfo.isEmpty { Text(resultInfo).font(.caption2).foregroundColor(.secondary) }
                             BeforeAfterCompareView(orig: origPreview, sr: srPreview, leftTitle: "原图", rightTitle: "放大后", height: 205)
@@ -681,21 +734,48 @@ struct ImageUpscaleTabView: View {
             }
             .background(GlassBackdrop(isRunning: isRunning || otherTaskRunning))
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showAlbumPicker, onDismiss: {
+                if !albumLoadStarted {
+                    isImportingImage = false
+                    importStatusText = ""
+                }
+            }) {
+                AlbumPickerSheet(
+                    kind: .image,
+                    isPresented: $showAlbumPicker,
+                    onStart: {
+                        albumLoadStarted = true
+                        importToken &+= 1
+                        isImportingImage = true
+                        importStatusText = "正在从相册读取原图…"
+                    },
+                    onProgress: { frac in
+                        guard isImportingImage, frac > 0.01 else { return }
+                        importStatusText = "正在读取/下载原图 \(min(99, Int(frac * 100)))%…"
+                    },
+                    onNote: { note in if isImportingImage { importStatusText = note } },
+                    onResult: { res in
+                        albumLoadStarted = false
+                        isImportingImage = false
+                        importStatusText = ""
+                        switch res {
+                        case .success(let picked):
+                            adoptImageAsync(picked.url, copyLocal: false, displayName: picked.originalName)
+                        case .failure(let e):
+                            if !(e is CancellationError) { errorMsg = "读取照片失败：\(e.localizedDescription)" }
+                        }
+                    }
+                )
+            }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [UTType.image], allowsMultipleSelection: false) { res in
                 if case .success(let urls) = res, let u = urls.first { adoptImageAsync(u, copyLocal: true, displayName: u.lastPathComponent) }
             }
-            .onChange(of: photoItem) { _, item in
-                guard let item = item else { return }
-                // 立即清空，确保重选同一张图片依然触发；同时立刻进入可见的读取状态
-                photoItem = nil
-                importPickedImage(item)
-            }
             .onAppear {
-                if !models.contains(where: { $0.id == modelId }) { modelId = models.first?.id ?? SRModelSpec.all[0].id }
+                if !models.contains(where: { $0.id == modelId }) { modelId = models.first?.id ?? SRModelSpec.defaultModel.id }
                 if !didRestoreImage {
                     didRestoreImage = true
                     if inputURL == nil, let p = UserDefaults.standard.string(forKey: "vsr_img_last_path"), FileManager.default.fileExists(atPath: p) {
-                        adoptImageAsync(URL(fileURLWithPath: p), copyLocal: false)
+                        adoptImageAsync(URL(fileURLWithPath: p), copyLocal: false, displayName: UserDefaults.standard.string(forKey: "vsr_img_last_name"))
                     }
                 }
             }
@@ -706,36 +786,12 @@ struct ImageUpscaleTabView: View {
         }
     }
 
-    private func importPickedImage(_ item: PhotosPickerItem) {
-        importTask?.cancel()
-        importToken &+= 1
-        let token = importToken
-        isImportingImage = true
-        importStatusText = "正在从相册下载原图（如为 iCloud 照片需稍候）…"
-        stage = "正在读取图片…"
-        imageImportTaskStore(task: Task {
-            do {
-                guard let ph = try await item.loadTransferable(type: PickedPhoto.self) else { throw ImageUpscaleError.loadFailed }
-                guard token == importToken, !Task.isCancelled else { return }
-                adoptImageAsync(ph.url, copyLocal: false)
-            } catch {
-                guard token == importToken else { return }
-                isImportingImage = false
-                importStatusText = ""
-                stage = inputURL != nil ? "已就绪" : "待开始"
-                let nsErr = error as NSError
-                if !Task.isCancelled && !(nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError) {
-                    errorMsg = "读取照片失败：\(error.localizedDescription)"
-                }
-            }
-        })
-    }
-
     private func imageImportTaskStore(task: Task<Void, Never>) {
         importTask = task
     }
 
     private func cancelImageImport() {
+        AlbumMediaPicker.cancelActive()
         importToken &+= 1
         importTask?.cancel()
         importTask = nil
@@ -764,10 +820,13 @@ struct ImageUpscaleTabView: View {
                 }
                 guard token == importToken, !Task.isCancelled else { return }
                 inputURL = destURL
+                inputDisplayName = (displayName != nil && !displayName!.isEmpty) ? displayName! : destURL.lastPathComponent
                 origPreview = UIImage(cgImage: decoded.cg)
                 srPreview = nil; outputURL = nil; saved = false; resultInfo = ""; percent = 0
                 stage = "已就绪"
                 UserDefaults.standard.set(destURL.path, forKey: "vsr_img_last_path")
+                UserDefaults.standard.set(inputDisplayName, forKey: "vsr_img_last_name")
+                MediaStorage.cleanupOldPickedFiles(folderName: "ImageInput", keeping: destURL)
                 isImportingImage = false
                 importStatusText = ""
             } catch {

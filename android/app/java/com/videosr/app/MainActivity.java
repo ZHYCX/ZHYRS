@@ -68,6 +68,8 @@ public class MainActivity extends Activity {
     private String srDisplayBase = "video";
     private int srSrcW = 1920, srSrcH = 1080, modelScale = 4, modelIndex = 0;
     private int srResIdx = 1, srDurIdx = 0;
+    private int srShortEdge = 1080, srLastSeekSE = 1080;
+    private boolean seekFromCode = false;
     private int srSharpIdx = 1, imgSharpIdx = 1;
     private static final String[] SHARP_NAMES = {"自然", "均衡", "高锐"};
     private static final float[] SHARP_SOFT = {0.65f, 0.35f, 0f};
@@ -82,10 +84,15 @@ public class MainActivity extends Activity {
     private static final String[] SCALE_LABELS = {"自动", "1×", "2×", "4×", "原生"};
     private static final String[] DUR_LABELS = {"3秒", "5秒", "10秒", "完整"};
     private static final double[] DUR_VALUES = {3, 5, 10, 0};
+    private static final String[] SR_DUR_LABELS = {"完整", "3秒", "5秒", "10秒"};
+    private static final double[] SR_DUR_VALUES = {0, 3, 5, 10};
 
     private ImageView srThumbIv;
     private TextView srNameTv, srDetailTv, srModelTv, srStageTv, srPctTv, srStatsTv, srEstTv, srResumeTv, srLogTv, srLogToggle;
     private TextView srTabMode0, srTabMode1, srPlayBtn, srShareBtn;
+    private TextView srTabMode2, srResValTv;
+    private android.widget.SeekBar srResSeek;
+    private android.widget.VideoView srVideoView;
     private LinearLayout srResRow, srScaleRow, srDurRow, srSharpRow, srDoneRow;
     private Button srStartBtn;
     private ProgressBar srProgress;
@@ -273,11 +280,14 @@ public class MainActivity extends Activity {
     }
 
     private void styleChip(TextView t, boolean sel) {
+        Object prev = t.getTag();
+        boolean changed = (prev instanceof Boolean) && ((Boolean) prev) != sel;
+        t.setTag(sel);
         t.setBackground(chipBg(sel));
         t.setTextColor(sel ? PRIMARY_TEXT : TEXT);
         t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         t.animate().cancel();
-        if (sel) {
+        if (sel && changed) {
             t.setScaleX(0.94f); t.setScaleY(0.94f);
             t.animate().scaleX(1f).scaleY(1f).setDuration(220)
                     .setInterpolator(new android.view.animation.OvershootInterpolator(0.55f)).start();
@@ -493,8 +503,34 @@ public class MainActivity extends Activity {
 
         // 参数卡（四行）
         LinearLayout pc = cleanCard();
+        LinearLayout resBox = new LinearLayout(this);
+        resBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout seekLine = new LinearLayout(this);
+        seekLine.setOrientation(LinearLayout.HORIZONTAL);
+        seekLine.setGravity(Gravity.CENTER_VERTICAL);
+        TextView rl = tv("分辨率", 12, SUB, false);
+        rl.setLayoutParams(new LinearLayout.LayoutParams(dp(40), -2));
+        seekLine.addView(rl);
+        srResSeek = new android.widget.SeekBar(this);
+        srResSeek.setMax(180); // 360P ~ 2160P，步进 10P
+        seekLine.addView(srResSeek, new LinearLayout.LayoutParams(0, -2, 1f));
+        srResValTv = tv("1080P", 12, TEXT, true);
+        srResValTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        seekLine.addView(srResValTv, new LinearLayout.LayoutParams(dp(68), -2));
+        resBox.addView(seekLine);
         srResRow = buildChipRow(SR_KIND_RES);
-        addParamRow(pc, "分辨率", srResRow);
+        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(-1, -2);
+        rrLp.setMargins(0, dp(6), 0, 0);
+        resBox.addView(srResRow, rrLp);
+        pc.addView(resBox);
+        srResSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                if (!seekFromCode && fromUser) applySliderShortEdge(360 + progress * 10);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
+        syncResSeekBar();
         LinearLayout mRow = new LinearLayout(this);
         mRow.setOrientation(LinearLayout.HORIZONTAL);
         mRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -554,21 +590,34 @@ public class MainActivity extends Activity {
         modeRow.setLayoutParams(mrLp);
         srTabMode0 = tv("滑块对比", 12, TEXT, true);
         srTabMode0.setPadding(0, dp(4), dp(14), dp(4));
-        srTabMode0.setOnClickListener(v -> { previewMode = 0; refreshSrModeTabs(); refreshSrCompare(); });
+        srTabMode0.setOnClickListener(v -> setPreviewMode(0));
         srTabMode1 = tv("1:1 细节", 12, SUB, false);
-        srTabMode1.setPadding(0, dp(4), dp(8), dp(4));
-        srTabMode1.setOnClickListener(v -> { previewMode = 1; refreshSrModeTabs(); refreshSrCompare(); });
-        modeRow.addView(srTabMode0); modeRow.addView(srTabMode1);
+        srTabMode1.setPadding(0, dp(4), dp(12), dp(4));
+        srTabMode1.setOnClickListener(v -> setPreviewMode(1));
+        srTabMode2 = tv("视频预览", 12, SUB, true);
+        srTabMode2.setPadding(0, dp(4), dp(8), dp(4));
+        srTabMode2.setOnClickListener(v -> setPreviewMode(2));
+        modeRow.addView(srTabMode0); modeRow.addView(srTabMode1); modeRow.addView(srTabMode2);
         srEstTv = tv("", 11, SUB, false);
         srEstTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
         srEstTv.setGravity(Gravity.RIGHT);
         modeRow.addView(srEstTv);
         rc.addView(modeRow);
 
+        android.widget.FrameLayout pvFrame = new android.widget.FrameLayout(this);
         srCompare = new CompareView(this);
         srCompare.setBackground(bg(Color.BLACK, 14, 0));
         srCompare.setClipToOutline(true);
-        rc.addView(srCompare, new LinearLayout.LayoutParams(-1, dp(200)));
+        pvFrame.addView(srCompare, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        srVideoView = new android.widget.VideoView(this);
+        srVideoView.setBackgroundColor(Color.BLACK);
+        android.widget.MediaController mc = new android.widget.MediaController(this);
+        srVideoView.setMediaController(mc);
+        mc.setAnchorView(srVideoView);
+        srVideoView.setVisibility(View.GONE);
+        android.widget.FrameLayout.LayoutParams vvLp = new android.widget.FrameLayout.LayoutParams(-1, -1, Gravity.CENTER);
+        pvFrame.addView(srVideoView, vvLp);
+        rc.addView(pvFrame, new LinearLayout.LayoutParams(-1, dp(232)));
 
         srDoneRow = new LinearLayout(this);
         srDoneRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -612,11 +661,16 @@ public class MainActivity extends Activity {
     private LinearLayout buildChipRow(final int kind) {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
-        String[] labels = kind == SR_KIND_RES ? RES_LABELS : (kind == SR_KIND_SCALE ? SCALE_LABELS : (kind == SR_KIND_DUR ? DUR_LABELS : SHARP_NAMES));
+        String[] labels = kind == SR_KIND_RES ? RES_LABELS : (kind == SR_KIND_SCALE ? SCALE_LABELS : (kind == SR_KIND_DUR ? SR_DUR_LABELS : SHARP_NAMES));
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             View.OnClickListener l = v -> {
-                if (kind == SR_KIND_RES) { srResIdx = idx; srScaleChoice = "auto"; }
+                if (kind == SR_KIND_RES) {
+                    srResIdx = idx; srScaleChoice = "auto";
+                    srShortEdge = RES_SHORT_EDGES[idx];
+                    if (srShortEdge > 0) srLastSeekSE = srShortEdge;
+                    syncResSeekBar();
+                }
                 else if (kind == SR_KIND_SCALE) { srScaleChoice = SCALE_KEYS[idx]; }
                 else if (kind == SR_KIND_DUR) { srDurIdx = idx; testOverrideDur = -1; prefs.edit().putInt("last_dur_idx", srDurIdx).apply(); }
                 else { srSharpIdx = idx; prefs.edit().putInt("sr_sharp_idx", srSharpIdx).apply(); }
@@ -642,7 +696,7 @@ public class MainActivity extends Activity {
         if (row == null) return;
         for (int i = 0; i < row.getChildCount(); i++) {
             boolean sel = false;
-            if (kind == SR_KIND_RES) sel = srScaleChoice.equals("auto") && srResIdx == i;
+            if (kind == SR_KIND_RES) sel = srScaleChoice.equals("auto") && srShortEdge == RES_SHORT_EDGES[i];
             else if (kind == SR_KIND_SCALE) sel = srScaleChoice.equals(SCALE_KEYS[i]);
             else if (kind == SR_KIND_DUR) sel = srDurIdx == i;
             else sel = srSharpIdx == i;
@@ -651,10 +705,65 @@ public class MainActivity extends Activity {
     }
 
     private void refreshSrModeTabs() {
-        srTabMode0.setTypeface(previewMode == 0 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        srTabMode0.setTextColor(previewMode == 0 ? TEXT : SUB);
-        srTabMode1.setTypeface(previewMode == 1 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        srTabMode1.setTextColor(previewMode == 1 ? TEXT : SUB);
+        if (srTabMode0 == null) return;
+        // 固定字重只变色与透明度，避免粗细切换引起标签宽度抖动
+        styleSrTab(srTabMode0, previewMode == 0);
+        styleSrTab(srTabMode1, previewMode == 1);
+        styleSrTab(srTabMode2, previewMode == 2);
+    }
+
+    private void styleSrTab(TextView t, boolean sel) {
+        if (t == null) return;
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(sel ? TEXT : SUB);
+        t.setAlpha(sel ? 1f : 0.62f);
+    }
+
+    private void setPreviewMode(int m) {
+        previewMode = m;
+        refreshSrModeTabs();
+        if (srVideoView == null || srCompare == null) return;
+        if (m == 2) {
+            Uri playUri = srOutputUri != null ? srOutputUri
+                    : (srVideoUri != null ? srVideoUri : (srDirectFile != null ? Uri.fromFile(srDirectFile) : null));
+            if (playUri != null) {
+                srCompare.setVisibility(View.GONE);
+                srVideoView.setVisibility(View.VISIBLE);
+                if (!playUri.equals(srVideoView.getTag())) {
+                    srVideoView.setTag(playUri);
+                    srVideoView.setVideoURI(playUri);
+                }
+                srVideoView.setAlpha(0f);
+                srVideoView.animate().alpha(1f).setDuration(200).start();
+                srVideoView.start();
+                return;
+            }
+        }
+        try { if (srVideoView.isPlaying()) srVideoView.stopPlayback(); } catch (Exception ignored) {}
+        srVideoView.setVisibility(View.GONE);
+        srCompare.setVisibility(View.VISIBLE);
+        srCompare.setAlpha(0f);
+        srCompare.animate().alpha(1f).setDuration(180).start();
+        refreshSrCompare();
+    }
+
+    private void applySliderShortEdge(int se) {
+        srShortEdge = se;
+        if (se > 0) srLastSeekSE = se;
+        srScaleChoice = "auto";
+        if (srResValTv != null) srResValTv.setText(srShortEdge + "P");
+        if (srResSeek != null) srResSeek.setProgress(Math.max(0, Math.min(180, (srLastSeekSE - 360) / 10)));
+        prefs.edit().putInt("sr_short_edge_124", srShortEdge).apply();
+        refreshSrChips();
+        updateSrEstText();
+    }
+
+    private void syncResSeekBar() {
+        if (srResSeek == null) return;
+        seekFromCode = true;
+        srResSeek.setProgress(Math.max(0, Math.min(180, (srLastSeekSE - 360) / 10)));
+        seekFromCode = false;
+        if (srResValTv != null) srResValTv.setText(srShortEdge == 0 ? "原生" : (srShortEdge + "P"));
     }
 
     private int effectiveShortEdge() {
@@ -663,7 +772,7 @@ public class MainActivity extends Activity {
             case "2": return scaledSE(2.0);
             case "4": return scaledSE(4.0);
             case "native": return 0;
-            default: return RES_SHORT_EDGES[srResIdx];
+            default: return srShortEdge;
         }
     }
 
@@ -707,10 +816,19 @@ public class MainActivity extends Activity {
     }
 
     private void pickVideo(boolean fileMode, int req) {
-        Intent i = fileMode ? new Intent(Intent.ACTION_GET_CONTENT) : new Intent(Intent.ACTION_PICK);
-        if (fileMode) { i.setType("video/*"); i.addCategory(Intent.CATEGORY_OPENABLE); }
-        else i.setData(MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
-        try { startActivityForResult(i, req); } catch (Exception e) { toast("未找到可用选择器"); }
+        // Android 13+ 官方 Photo Picker 支持 video/* 且无需任何存储权限；旧系统/无 Photo Picker 设备回退到 GET_CONTENT
+        if (!fileMode && android.os.Build.VERSION.SDK_INT >= 33) {
+            try {
+                Intent p = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                p.setType("video/*");
+                startActivityForResult(p, req);
+                return;
+            } catch (Exception ignored) { }
+        }
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("video/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        try { startActivityForResult(i, req); } catch (Exception e) { toast("未找到可用视频选择器"); }
     }
 
     @Override
@@ -729,23 +847,83 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void adoptSrUri(Uri uri) {
-        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
-        srVideoUri = uri; srDirectFile = null;
-        prefs.edit().putString("last_video_uri", uri.toString()).apply();
-        loadSrInfoAndThumb(() -> srOutputUri = null);
+    private int srImportSeq = 0;
+    private int intImportSeq = 0;
+
+    private void adoptSrUri(final Uri uri) {
+        final int seq = ++srImportSeq;
+        srNameTv.setText("正在导入视频…");
+        srDetailTv.setText("正在把所选视频复制到应用本地空间…");
+        new Thread(() -> {
+            try {
+                File local = copyUriToPrivateDir(uri, "sr_input");
+                runOnUiThread(() -> {
+                    if (seq != srImportSeq || isFinishing() || isDestroyed()) return;
+                    srDirectFile = local; srVideoUri = null;
+                    prefs.edit().putString("last_sr_local_path", local.getAbsolutePath()).remove("last_video_uri").apply();
+                    loadSrInfoAndThumb(() -> srOutputUri = null);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (seq != srImportSeq || isFinishing() || isDestroyed()) return;
+                    toast("导入视频失败：" + (e.getMessage() != null ? e.getMessage() : "无法读取"));
+                    if (srDirectFile != null) { srNameTv.setText(srDirectFile.getName()); loadSrInfoAndThumb(null); }
+                    else { srNameTv.setText("导入失败，请重新选择"); srDetailTv.setText("可点击相册或文件重试"); }
+                });
+            }
+        }).start();
+    }
+
+    /** 把相册/文件选择器返回的临时 content:// 素材原子复制进应用私有目录，避免重启后 URI 权限失效 */
+    private File copyUriToPrivateDir(Uri uri, String subDir) throws Exception {
+        String rawName = queryFileName(uri);
+        String ext = "";
+        if (rawName != null && rawName.contains(".")) ext = rawName.substring(rawName.lastIndexOf('.') + 1).toLowerCase(Locale.US);
+        if (ext.isEmpty() || ext.length() > 5 || !ext.matches("[a-z0-9]+")) ext = "mp4";
+        String stem = rawName != null && rawName.contains(".") ? rawName.substring(0, rawName.lastIndexOf('.')) : (rawName != null ? rawName : "");
+        stem = stem.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (stem.isEmpty()) stem = "video";
+        if (stem.length() > 50) stem = stem.substring(0, 50);
+
+        File dir = new File(getFilesDir(), subDir);
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建本地素材目录");
+        File dstFile = new File(dir, stem + "." + ext);
+        if (dstFile.exists()) dstFile = new File(dir, stem + "_" + System.currentTimeMillis() % 10000 + "." + ext);
+        File tmpFile = new File(dir, ".import_" + System.currentTimeMillis() + ".tmp");
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new Exception("无法打开所选文件");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmpFile)) {
+                byte[] buf = new byte[256 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+        }
+        // 拷贝成功后再清理目录里旧的素材文件
+        File[] olds = dir.listFiles();
+        if (olds != null) for (File o : olds) { if (!o.getName().startsWith(".tmp") && o.getName().startsWith(".import_") == false && !o.equals(tmpFile)) o.delete(); }
+        if (dstFile.exists() && !dstFile.delete()) throw new Exception("清理旧素材失败");
+        if (!tmpFile.renameTo(dstFile)) {
+            try (InputStream in = new java.io.FileInputStream(tmpFile);
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dstFile)) {
+                byte[] buf = new byte[256 * 1024]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            tmpFile.delete();
+        }
+        return dstFile;
     }
 
     private void loadSrInfoAndThumb(Runnable after) {
         final Uri u = srVideoUri;
+        final File directF = srDirectFile;
         srNameTv.setText("正在读取素材…");
         srDetailTv.setText("正在读取素材信息…");
         new Thread(() -> {
-            String resolvedName = queryFileName(u);
+            String resolvedName = directF != null ? directF.getName() : queryFileName(u);
             String info = "视频素材"; int w = srSrcW, h = srSrcH;
             Bitmap thumb = null;
             try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
-                mmr.setDataSource(MainActivity.this, u);
+                if (directF != null) mmr.setDataSource(directF.getAbsolutePath()); else mmr.setDataSource(MainActivity.this, u);
                 String ws = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
                 String hs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
                 String ds = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
@@ -760,7 +938,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) { info = "视频素材（可直接超分）"; }
             final String fi = info; final int fw = w, fh = h; final Bitmap ft = thumb;
             runOnUiThread(() -> {
-                if (srVideoUri != u) return;
+                if (directF != null) { if (srDirectFile != directF) return; } else { if (srVideoUri != u) return; }
                 if (!resolvedName.isEmpty()) {
                     srDisplayBase = resolvedName.contains(".") ? resolvedName.substring(0, resolvedName.lastIndexOf('.')) : resolvedName;
                     srNameTv.setText(resolvedName);
@@ -784,7 +962,9 @@ public class MainActivity extends Activity {
         srDoneRow.setVisibility(View.GONE);
         srResumeTv.setVisibility(View.GONE);
         srStageTv.setText("正在加载模型…"); srProgress.setProgress(0); srPctTv.setText("0%");
-        final double maxDur = testOverrideDur >= 0 ? testOverrideDur : DUR_VALUES[srDurIdx];
+        final double maxDur = testOverrideDur >= 0 ? testOverrideDur : SR_DUR_VALUES[srDurIdx];
+        srOutputUri = null;
+        if (previewMode == 2) setPreviewMode(0);
         final int tse = effectiveShortEdge();
         final String modelBase = modelItems.get(modelIndex)[0];
         final int mScale = modelScale;
@@ -816,6 +996,7 @@ public class MainActivity extends Activity {
                             srStageTv.setText("完成 · 已保存到相册"); srProgress.setProgress(1000); srPctTv.setText("100%");
                             srStatsTv.setText(String.format(Locale.US, "共 %d 帧 · %.2f MB · 用时 %.1f 秒", frames, sizeMB, elapsedSec));
                             srDoneRow.setVisibility(View.VISIBLE);
+                            setPreviewMode(2);
                         });
                     }
                     @Override public void onError(String message) {
@@ -1006,18 +1187,34 @@ public class MainActivity extends Activity {
         intFpsTv.setText(String.format(Locale.US, "目标帧率 %.1f fps（原 %.1f fps）", target, intSourceFps));
     }
 
-    private void adoptInterpUri(Uri uri) {
-        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
-        intVideoUri = uri; intDirectFile = null;
-        prefs.edit().putString("interp_uri", uri.toString()).apply();
-        intNameTv.setText("正在读取素材…");
-        readInterpMeta(uri);
+    private void adoptInterpUri(final Uri uri) {
+        final int seq = ++intImportSeq;
+        intNameTv.setText("正在导入视频…");
+        intInfoTv.setText("正在把所选视频复制到应用本地空间…");
+        new Thread(() -> {
+            try {
+                File local = copyUriToPrivateDir(uri, "interp_input");
+                runOnUiThread(() -> {
+                    if (seq != intImportSeq || isFinishing() || isDestroyed()) return;
+                    intDirectFile = local; intVideoUri = null;
+                    intName = local.getName();
+                    prefs.edit().putString("interp_local_path", local.getAbsolutePath()).remove("interp_uri").apply();
+                    readInterpMeta(local.getAbsolutePath());
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (seq != intImportSeq || isFinishing() || isDestroyed()) return;
+                    toast("导入视频失败：" + (e.getMessage() != null ? e.getMessage() : "无法读取"));
+                    intNameTv.setText(intDirectFile != null ? intDirectFile.getName() : "导入失败，请重新选择");
+                });
+            }
+        }).start();
     }
 
     private void adoptInterpDirectFile(File f) {
         intDirectFile = f; intVideoUri = null;
         intName = f.getName().replaceAll("\\.[^.]+$", "");
-        prefs.edit().remove("interp_uri").apply();
+        prefs.edit().remove("interp_uri").putString("interp_local_path", f.getAbsolutePath()).apply();
         readInterpMeta(f.getAbsolutePath());
     }
 
@@ -1249,7 +1446,10 @@ public class MainActivity extends Activity {
             // Android 13+ 官方 Photo Picker，打开更快、云相册体验更好
             i = new Intent(MediaStore.ACTION_PICK_IMAGES); i.setType("image/*");
         } else {
-            i = new Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+            // 旧系统回退到 GET_CONTENT，避免未申请 READ_MEDIA_IMAGES 权限时 ACTION_PICK 无法读取
+            i = new Intent(Intent.ACTION_GET_CONTENT);
+            i.setType("image/*");
+            i.addCategory(Intent.CATEGORY_OPENABLE);
         }
         try { startActivityForResult(i, fileMode ? REQ_IMG_FILE : REQ_IMG_ALBUM); } catch (Exception e) { toast("未找到图片选择器"); }
     }
@@ -1499,6 +1699,17 @@ public class MainActivity extends Activity {
 
         srResIdx = Math.max(0, Math.min(RES_SHORT_EDGES.length - 1, prefs.getInt("last_res_idx", 1)));
         srDurIdx = Math.max(0, Math.min(3, prefs.getInt("last_dur_idx", 0)));
+        if (!prefs.getBoolean("defaults_migrated_124", false)) {
+            srDurIdx = 0;
+            srShortEdge = 1080;
+            srLastSeekSE = 1080;
+            srScaleChoice = "auto";
+            prefs.edit().putBoolean("defaults_migrated_124", true).putInt("last_dur_idx", 0).putInt("sr_short_edge_124", 1080).apply();
+        } else {
+            srShortEdge = prefs.getInt("sr_short_edge_124", RES_SHORT_EDGES[srResIdx]);
+            if (srShortEdge > 0) srLastSeekSE = srShortEdge;
+        }
+        syncResSeekBar();
         srSharpIdx = Math.max(0, Math.min(2, prefs.getInt("sr_sharp_idx", 1)));
         imgSharpIdx = Math.max(0, Math.min(2, prefs.getInt("img_sharp_idx", 1)));
         refreshSrChips();
@@ -1508,18 +1719,40 @@ public class MainActivity extends Activity {
         for (String[] m : modelItems) if (m[0].equals(imgModelId)) { imgModelScale = Integer.parseInt(m[1]); imgModelTv.setText(m[2]); }
 
         // 恢复超分上次视频
+        String sLocal = prefs.getString("last_sr_local_path", null);
+        boolean srRestored = false;
+        if (sLocal != null) {
+            File lf = new File(sLocal);
+            if (lf.exists() && lf.length() > 0) {
+                srDirectFile = lf; srVideoUri = null;
+                loadSrInfoAndThumb(null);
+                srRestored = true;
+            }
+        }
         String sUri = prefs.getString("last_video_uri", null);
-        if (sUri != null) {
+        if (!srRestored && sUri != null) {
             try { adoptSrUriSilent(Uri.parse(sUri)); } catch (Exception ignored) {}
         }
-        // 恢复补帧上次视频
-        String iUri = prefs.getString("interp_uri", null);
-        if (iUri != null) {
-            try {
-                Uri u = Uri.parse(iUri);
-                intVideoUri = u; intName = "视频素材";
-                readInterpMeta(u);
-            } catch (Exception ignored) {}
+        // 恢复补帧上次视频：优先本地持久副本
+        String iLocal = prefs.getString("interp_local_path", null);
+        boolean intRestored = false;
+        if (iLocal != null) {
+            File lf = new File(iLocal);
+            if (lf.exists() && lf.length() > 0) {
+                intDirectFile = lf; intVideoUri = null; intName = lf.getName();
+                readInterpMeta(lf.getAbsolutePath());
+                intRestored = true;
+            }
+        }
+        if (!intRestored) {
+            String iUri = prefs.getString("interp_uri", null);
+            if (iUri != null) {
+                try {
+                    Uri u = Uri.parse(iUri);
+                    intVideoUri = u; intName = "视频素材";
+                    readInterpMeta(u);
+                } catch (Exception ignored) {}
+            }
         }
         // 恢复图片上次素材
         String imUri = prefs.getString("img_uri", null);
@@ -1611,8 +1844,10 @@ public class MainActivity extends Activity {
         }
         if (intent.hasExtra("targetShortEdge")) {
             int se = intent.getIntExtra("targetShortEdge", 1080);
+            srShortEdge = se;
+            if (se > 0) srLastSeekSE = se;
             for (int i = 0; i < RES_SHORT_EDGES.length; i++) if (RES_SHORT_EDGES[i] == se) srResIdx = i;
-            srScaleChoice = "auto"; refreshSrChips(); updateSrEstText();
+            srScaleChoice = "auto"; syncResSeekBar(); refreshSrChips(); updateSrEstText();
         }
         if (intent.hasExtra("maxDuration")) {
             testOverrideDur = intent.getDoubleExtra("maxDuration", 0);

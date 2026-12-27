@@ -47,8 +47,8 @@ final class VideoSRViewModel: ObservableObject {
     @Published var srcW: Int = 1920
     @Published var srcH: Int = 1080
     @Published var selectedRes: ResPreset = ResPreset.all[1]      // 默认 1080P
-    @Published var selectedModel: SRModelSpec = SRModelSpec.all[0]
-    @Published var durationIndex: Int = 0                         // 0:3秒 1:5秒 2:10秒 3:完整
+    @Published var selectedModel: SRModelSpec = SRModelSpec.defaultModel
+    @Published var durationIndex: Int = 3                         // 默认 3:完整（0:3秒 1:5秒 2:10秒）
     @Published var overrideMaxDuration: Double? = nil
     @Published var overrideTargetShortEdge: Int? = nil
 
@@ -98,8 +98,23 @@ final class VideoSRViewModel: ObservableObject {
         let custom = await Task.detached(priority: .utility) { ModelStore.shared.specs() }.value
         if didRestoreSession { return }
         customModels = custom
+        cleanupZeroByteOutputs()
         restoreLastSession()
         LiveActivityManager.shared.cleanupOrphanedActivities()
+    }
+
+    private func cleanupZeroByteOutputs() {
+        Task.detached(priority: .utility) {
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("VideoSR", isDirectory: true)
+            guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else { return }
+            for item in items {
+                let name = item.lastPathComponent
+                let size = (try? FileManager.default.attributesOfItem(atPath: item.path)[.size] as? Int64) ?? 0
+                if name.hasSuffix(".part.mp4") || name.hasSuffix(".partial.mp4") || (name.lowercased().hasSuffix(".mp4") && size == 0) {
+                    try? FileManager.default.removeItem(at: item)
+                }
+            }
+        }
     }
 
     func importModelFiles(_ urls: [URL]) {
@@ -172,7 +187,7 @@ final class VideoSRViewModel: ObservableObject {
         ModelStore.shared.delete(spec: spec)
         customModels = ModelStore.shared.specs()
         if selectedModel.id == spec.id {
-            selectedModel = SRModelSpec.all[0]
+            selectedModel = SRModelSpec.defaultModel
         }
     }
 
@@ -182,6 +197,7 @@ final class VideoSRViewModel: ObservableObject {
     let durationValues: [Double] = [3, 5, 10, 0]
 
     @Published var scaleChoice: String = "auto"
+    @Published var targetShortEdgeValue: Int = UserDefaults.standard.object(forKey: "vsr_target_short_edge_v124") as? Int ?? 1080
     @Published var forceCPUStable: Bool = UserDefaults.standard.bool(forKey: "vsr_force_cpu_stable")
     @Published var showResumeBanner: Bool = false
     @Published var isImportingMedia = false
@@ -193,6 +209,8 @@ final class VideoSRViewModel: ObservableObject {
     private var inputGeneration: Int = 0
     private var mediaImportGeneration: Int = 0
     private var runID: UUID?
+    private var lastProgressUIUpdate = Date.distantPast
+    private var lastPreviewUIUpdate = Date.distantPast
 
     var effectiveTargetShortEdge: Int {
         switch scaleChoice {
@@ -205,8 +223,27 @@ final class VideoSRViewModel: ObservableObject {
         case "native":
             return 0
         default:
-            return overrideTargetShortEdge ?? selectedRes.shortEdge
+            return overrideTargetShortEdge ?? targetShortEdgeValue
         }
+    }
+
+    /// 分辨率滑块回调：连续调节短边输出分辨率（360...2160）
+    func setTargetShortEdge(_ raw: Int) {
+        let v = min(2160, max(360, (raw / 2) * 2))
+        if targetShortEdgeValue != v { targetShortEdgeValue = v }
+        if scaleChoice != "auto" { scaleChoice = "auto" }
+        if overrideTargetShortEdge != nil { overrideTargetShortEdge = nil }
+        if let hit = ResPreset.all.first(where: { $0.shortEdge > 0 && abs($0.shortEdge - v) <= 4 }) {
+            if selectedRes.id != hit.id { selectedRes = hit }
+        }
+        UserDefaults.standard.set(v, forKey: "vsr_target_short_edge_v124")
+    }
+
+    /// 模型原生输出模式（滑块拖动后自动切回固定短边）
+    func useNativeModelScale() {
+        scaleChoice = "native"
+        if let nr = ResPreset.all.first(where: { $0.id == "native" }) { selectedRes = nr }
+        overrideTargetShortEdge = nil
     }
 
     private func scaledShortEdge(mult: Double) -> Int {
@@ -219,14 +256,15 @@ final class VideoSRViewModel: ObservableObject {
         return max(2, shortEdge)
     }
 
+    var estOutputSize: (Int, Int) {
+        let d = VideoEngine.resolveSizing(sourceW: srcW, sourceH: srcH, scale: selectedModel.scale, targetShortEdge: effectiveTargetShortEdge)
+        return (d.outW, d.outH)
+    }
+
     var estOutputText: String {
-        let se = effectiveTargetShortEdge
-        if se == 0 { return "模型原生输出（\(srcW * selectedModel.scale) × \(srcH * selectedModel.scale)）" }
-        let f = Double(se) / Double(max(1, min(srcW, srcH)))
-        let w = Int((Double(srcW) * f).rounded()) & ~1
-        let h = Int((Double(srcH) * f).rounded()) & ~1
-        if scaleChoice == "auto" { return "预计输出 \(w) × \(h)" }
-        return "按 \(scaleChoice == "native" ? "原生" : "\(scaleChoice)×") 输出：\(w)×\(h)"
+        let d = VideoEngine.resolveSizing(sourceW: srcW, sourceH: srcH, scale: selectedModel.scale, targetShortEdge: effectiveTargetShortEdge)
+        if scaleChoice == "native" { return "预计输出 \(d.outW)×\(d.outH)（模型原生）" }
+        return "预计输出 \(d.outW)×\(d.outH)"
     }
 
     var activeResKey: String {
@@ -254,11 +292,8 @@ final class VideoSRViewModel: ObservableObject {
     func persistInput(_ url: URL, copyToLocal: Bool) {
         if copyToLocal { UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_display_name") }
         guard copyToLocal else {
-            if url.path.contains("/LastInput/") {
-                UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_input_name")
-            } else {
-                UserDefaults.standard.set(url.path, forKey: "vsr_last_input_abs")
-            }
+            UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_input_name")
+            UserDefaults.standard.set(url.path, forKey: "vsr_last_input_abs")
             return
         }
         let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
@@ -282,7 +317,7 @@ final class VideoSRViewModel: ObservableObject {
             }
             await MainActor.run {
                 UserDefaults.standard.set(dst.lastPathComponent, forKey: "vsr_last_input_name")
-                UserDefaults.standard.removeObject(forKey: "vsr_last_input_abs")
+                UserDefaults.standard.set(dst.path, forKey: "vsr_last_input_abs")
             }
         }
     }
@@ -291,15 +326,31 @@ final class VideoSRViewModel: ObservableObject {
         guard !didRestoreSession else { return }
         didRestoreSession = true
         // 恢复上次使用的模型、倍率、分辨率
-        let lastMid = UserDefaults.standard.string(forKey: "vsr_last_model_id")
-        if let mid = lastMid, let m = allModels.first(where: { $0.id == mid }) {
-            selectedModel = m
+        // 首次升级到本版本时统一回到默认小模型保证稳定性；之后用户手动选择的模型正常记忆
+        let smallDefaultKey = "vsr_small_model_default_applied_v122"
+        if !UserDefaults.standard.bool(forKey: smallDefaultKey) {
+            UserDefaults.standard.set(true, forKey: smallDefaultKey)
+            selectedModel = SRModelSpec.defaultModel
+            UserDefaults.standard.set(SRModelSpec.defaultModel.id, forKey: "vsr_last_model_id")
+        } else {
+            let lastMid = UserDefaults.standard.string(forKey: "vsr_last_model_id")
+            if let mid = lastMid, let m = allModels.first(where: { $0.id == mid }) {
+                selectedModel = m
+            }
         }
         if let sc = UserDefaults.standard.string(forKey: "vsr_last_scale_choice") {
             scaleChoice = sc
         }
         if let rid = UserDefaults.standard.string(forKey: "vsr_last_res_id"), let r = ResPreset.all.first(where: { $0.id == rid }) {
             selectedRes = r
+        }
+        if !UserDefaults.standard.bool(forKey: "vsr_full_video_default_124") {
+            UserDefaults.standard.set(true, forKey: "vsr_full_video_default_124")
+            durationIndex = 3
+            scaleChoice = "auto"
+            let se = selectedRes.shortEdge > 0 ? selectedRes.shortEdge : 1080
+            targetShortEdgeValue = se
+            UserDefaults.standard.set(se, forKey: "vsr_target_short_edge_v124")
         }
 
         let interrupted = FileManager.default.fileExists(atPath: runFlagURL.path)
@@ -309,18 +360,19 @@ final class VideoSRViewModel: ObservableObject {
 
         // 只恢复素材与显示信息，不启动新任务，也不把 percent/stage 盲目清零
         if inputURL == nil {
-            if let fn = UserDefaults.standard.string(forKey: "vsr_last_input_name") {
+            if let absP = UserDefaults.standard.string(forKey: "vsr_last_input_abs"),
+               FileManager.default.fileExists(atPath: absP),
+               ((try? FileManager.default.attributesOfItem(atPath: absP)[.size] as? Int64) ?? 1) > 0 {
+                let u = URL(fileURLWithPath: absP)
+                setInput(u, copyToLocal: false, displayName: u.lastPathComponent, restoredPercent: restoredPercent)
+                appendLog("已恢复上次素材：\(u.lastPathComponent)")
+            } else if let fn = UserDefaults.standard.string(forKey: "vsr_last_input_name") {
                 let local = lastInputDir.appendingPathComponent(fn)
                 if FileManager.default.fileExists(atPath: local.path) {
                     let origName = UserDefaults.standard.string(forKey: "vsr_last_display_name")
                     setInput(local, copyToLocal: false, displayName: origName, restoredPercent: restoredPercent)
                     appendLog("已恢复上次素材：\(origName ?? local.lastPathComponent)")
                 }
-            }
-            if inputURL == nil, let absP = UserDefaults.standard.string(forKey: "vsr_last_input_abs"),
-               FileManager.default.fileExists(atPath: absP) {
-                setInput(URL(fileURLWithPath: absP), copyToLocal: false, restoredPercent: restoredPercent)
-                appendLog("已恢复上次素材路径")
             }
         }
         if interrupted || restoredPercent != nil {
@@ -375,6 +427,43 @@ final class VideoSRViewModel: ObservableObject {
         }
     }
 
+    func startPickedVideoImport() {
+        mediaImportTask?.cancel()
+        mediaImportGeneration &+= 1
+        isImportingMedia = true
+        mediaImportStatus = "正在从相册读取视频…"
+        errorMessage = nil
+    }
+
+    func updatePickedVideoImportProgress(_ fraction: Double) {
+        guard isImportingMedia else { return }
+        let pct = Int((fraction * 100).rounded())
+        let text = pct >= 1 ? "正在读取/下载视频 \(min(99, pct))%…" : "正在从相册读取视频…"
+        if mediaImportStatus != text { mediaImportStatus = text }
+    }
+
+    func updatePickedVideoImportNote(_ text: String) {
+        guard isImportingMedia else { return }
+        mediaImportStatus = text
+    }
+
+    func finishPickedVideoImport(_ result: Result<AlbumPickedFile, Error>) {
+        isImportingMedia = false
+        mediaImportStatus = ""
+        switch result {
+        case .success(let picked):
+            let url = picked.url
+            MediaStorage.cleanupOldPickedFiles(folderName: "LastInput", keeping: url)
+            setInput(url, copyToLocal: false, displayName: picked.originalName)
+        case .failure(let error):
+            if error is CancellationError { return }
+            let nsErr = error as NSError
+            if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError { return }
+            stage = inputURL != nil ? "已选择视频" : "待开始"
+            errorMessage = "读取视频失败：\(error.localizedDescription)"
+        }
+    }
+
     func importExternalVideo(_ url: URL) {
         guard !isRunning else { return }
         mediaImportTask?.cancel()
@@ -386,7 +475,7 @@ final class VideoSRViewModel: ObservableObject {
 
         mediaImportTask = Task { [weak self] in
             do {
-                let dst = try await MediaStorage.importExternalFile(url, folderName: "LastInput", stableBaseName: "last_input")
+                let dst = try await MediaStorage.importExternalFile(url, folderName: "LastInput", stableBaseName: nil)
                 guard let self, self.mediaImportGeneration == genToken, !Task.isCancelled else { return }
                 self.isImportingMedia = false
                 self.mediaImportStatus = ""
@@ -402,6 +491,7 @@ final class VideoSRViewModel: ObservableObject {
     }
 
     func cancelMediaImport() {
+        AlbumMediaPicker.cancelActive()
         mediaImportGeneration &+= 1
         mediaImportTask?.cancel()
         mediaImportTask = nil
@@ -427,13 +517,10 @@ final class VideoSRViewModel: ObservableObject {
         }
         UserDefaults.standard.set(inputTitle, forKey: "vsr_last_display_name")
 
-        if MediaStorage.isInside(url, folder: lastInputDir) {
-            UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_input_name")
-            UserDefaults.standard.removeObject(forKey: "vsr_last_input_abs")
-        } else if copyToLocal {
+        UserDefaults.standard.set(url.lastPathComponent, forKey: "vsr_last_input_name")
+        UserDefaults.standard.set(url.path, forKey: "vsr_last_input_abs")
+        if copyToLocal && !MediaStorage.isInside(url, folder: lastInputDir) {
             persistInput(url, copyToLocal: true)
-        } else {
-            UserDefaults.standard.set(url.path, forKey: "vsr_last_input_abs")
         }
 
         outputURL = nil
@@ -485,6 +572,71 @@ final class VideoSRViewModel: ObservableObject {
         }
         appendLog("已添加素材：\(inputTitle)")
         MediaStorage.cleanupOldPickedFiles(folderName: "LastInput", keeping: url)
+    }
+
+    /// 仅供模拟器自动化验收（-cleanAutoTest 启动参数）直接调用引擎，绕开模拟器 60 秒 continued task 限制
+    func runCleanVerification(input: URL) async {
+        isRunning = true
+        percent = 0
+        outputURL = nil
+        stage = "AI 超分推理中"
+        let t0 = Date()
+        let maxDur = overrideMaxDuration ?? durationValues[min(durationIndex, durationValues.count - 1)]
+        let targetSE = effectiveTargetShortEdge
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("VideoSR", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let outURL = dir.appendingPathComponent("sim_verify_out.mp4")
+        try? FileManager.default.removeItem(at: outURL)
+        let eng = VideoEngine()
+        do {
+            try await eng.run(input: input, output: outURL, spec: selectedModel,
+                              maxDuration: maxDur, forceCPU: true, targetShortEdge: targetSE, softening: SharpnessStyle.softening(forRaw: UserDefaults.standard.string(forKey: "vsr_sharpness_style")),
+                              onMeta: { _ in },
+                              onStage: { st in Task { @MainActor in self.stage = st } },
+                              onLog: { l in Task { @MainActor in self.logs.append(l) } },
+                              onProgress: { pr in
+                                  Task { @MainActor in
+                                      self.percent = pr.percent
+                                      self.statsLine = String(format: "AI 超分中 · %d/%d 帧 (%.1f%%)", pr.frame, pr.total, pr.percent)
+                                  }
+                              },
+                              onPreview: { pv in
+                                  Task { @MainActor in
+                                      self.origImage = pv.origFull
+                                      self.srImage = pv.srFull
+                                      self.cropOrigImage = pv.cropOrig
+                                      self.cropSrImage = pv.cropSr
+                                  }
+                              })
+            let attrs = try? FileManager.default.attributesOfItem(atPath: outURL.path)
+            let sz = (attrs?[.size] as? Int64) ?? 0
+            let asset = AVURLAsset(url: outURL)
+            let dur = (try? await asset.load(.duration).seconds) ?? 0
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let ns = (try? await tracks.first?.load(.naturalSize)) ?? .zero
+            let aTracks = try await asset.loadTracks(withMediaType: .audio)
+            let rep: [String: Any] = [
+                "ok": true, "bytes": sz, "durationSec": dur, "width": Int(ns.width), "height": Int(ns.height),
+                "hasAudio": !aTracks.isEmpty, "audioTracks": aTracks.count,
+                "elapsedSec": Date().timeIntervalSince(t0), "requestedMaxDur": maxDur, "targetShortEdge": targetSE
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: rep, options: .prettyPrinted) {
+                try? d.write(to: docs.appendingPathComponent("clean_autotest.json"))
+            }
+            percent = 100
+            statsLine = "完成 · 输出 \(Int(ns.width))×\(Int(ns.height)) · \(String(format: "%.2f", dur)) 秒"
+            stage = "超分完成"
+            outputURL = outURL
+        } catch {
+            let rep: [String: Any] = ["ok": false, "error": error.localizedDescription, "elapsedSec": Date().timeIntervalSince(t0)]
+            if let d = try? JSONSerialization.data(withJSONObject: rep) {
+                try? d.write(to: docs.appendingPathComponent("clean_autotest.json"))
+            }
+            stage = "已中断"
+            logs.append("超分失败：\(error.localizedDescription)")
+        }
+        isRunning = false
     }
 
     func start() {
@@ -552,6 +704,7 @@ final class VideoSRViewModel: ObservableObject {
                 case .success:
                     self.percent = 100
                     self.stage = "完成"
+                    if self.statsLine.isEmpty { self.statsLine = "超分完成" } else { self.statsLine = "超分完成 · " + self.statsLine }
                     self.outputURL = outURL
                     self.appendLog("全部完成，成品已生成")
                 case .failure(let error):
@@ -584,7 +737,7 @@ final class VideoSRViewModel: ObservableObject {
                     },
                     onStage: { st in
                         Task { @MainActor in
-                            if self.isRunning { self.stage = st }
+                            if self.isRunning && self.stage != st { self.stage = st }
                             TaskLifecycleCenter.shared.updateStatus(st)
                         }
                     },
@@ -594,20 +747,28 @@ final class VideoSRViewModel: ObservableObject {
                     onProgress: { p in
                         progress(percent: p.percent, frame: p.frame, total: p.total, fps: p.fps, eta: p.eta)
                         Task { @MainActor in
-                            if self.isRunning {
-                                self.percent = p.percent
-                                self.statsLine = String(format: "已处理 %d/%d 帧 · %.1f 帧/秒 · 预计剩余 %.0f 秒", p.frame, p.total, p.fps, p.eta)
+                            let now = Date()
+                            guard self.isRunning else { return }
+                            guard now.timeIntervalSince(self.lastProgressUIUpdate) >= 0.2 || p.percent >= 99.9 else { return }
+                            self.lastProgressUIUpdate = now
+                            self.percent = p.percent
+                            if p.fps > 0 {
+                                self.statsLine = String(format: "已处理 %d/%d 帧 · %.2f 帧/秒 · 预计剩余 %.0f 秒", p.frame, max(p.frame, p.total), p.fps, p.eta)
+                            } else {
+                                self.statsLine = String(format: "AI 超分中 · %d/%d 帧（%.1f%%）", p.frame, max(p.frame, p.total), p.percent)
                             }
                         }
                     },
                     onPreview: { pv in
                         Task { @MainActor in
-                            if self.isRunning {
-                                self.origImage = pv.origFull
-                                self.srImage = pv.srFull
-                                self.cropOrigImage = pv.cropOrig
-                                self.cropSrImage = pv.cropSr
-                            }
+                            let now = Date()
+                            guard self.isRunning else { return }
+                            guard now.timeIntervalSince(self.lastPreviewUIUpdate) >= 0.45 || self.srImage == nil else { return }
+                            self.lastPreviewUIUpdate = now
+                            self.origImage = pv.origFull
+                            self.srImage = pv.srFull
+                            self.cropOrigImage = pv.cropOrig
+                            self.cropSrImage = pv.cropSr
                         }
                     }
                 )
@@ -648,9 +809,10 @@ final class VideoSRViewModel: ObservableObject {
 // MARK: - Liquid Glass 通用样式（iOS 26+ 原生液态玻璃，iOS 17–25 降级毛玻璃）
 
 enum VSRAnim {
-    static let morph = Animation.spring(response: 0.42, dampingFraction: 0.80, blendDuration: 0)
-    static let snappy = Animation.spring(response: 0.30, dampingFraction: 0.86, blendDuration: 0)
-    static let gentle = Animation.spring(response: 0.50, dampingFraction: 0.88, blendDuration: 0)
+    static let press = Animation.spring(response: 0.22, dampingFraction: 0.88, blendDuration: 0)
+    static let morph = Animation.spring(response: 0.34, dampingFraction: 0.90, blendDuration: 0)
+    static let snappy = Animation.spring(response: 0.28, dampingFraction: 0.91, blendDuration: 0)
+    static let gentle = Animation.spring(response: 0.42, dampingFraction: 0.94, blendDuration: 0)
 }
 
 

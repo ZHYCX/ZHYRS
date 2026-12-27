@@ -148,8 +148,8 @@ struct BeforeAfterCompareView: View {
 
     private var handleCircle: some View {
         ZStack {
-            Circle().fill(.ultraThinMaterial)
-            Circle().fill(Color.white.opacity(0.88))
+            // 实色圆柄：拖动时不触发实时毛玻璃重采样，跟手更顺滑
+            Circle().fill(Color.white.opacity(0.96))
             HStack(spacing: 1) {
                 Image(systemName: "chevron.left").font(.system(size: 8, weight: .black))
                 Image(systemName: "chevron.right").font(.system(size: 8, weight: .black))

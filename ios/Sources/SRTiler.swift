@@ -1,5 +1,6 @@
 import Foundation
 import CoreML
+import Accelerate
 
 /// 单个超分模型的描述（内置模型或外部导入模型）
 struct SRModelSpec: Identifiable, Hashable {
@@ -8,23 +9,16 @@ struct SRModelSpec: Identifiable, Hashable {
     let badge: String
     let detail: String
     let scale: Int
-    let resource: String     // 内置编译后的 .mlmodelc 资源名（不含扩展名）；外部模型为空
+    let resource: String
     let weightMB: String
-    let customFileName: String?  // 外部模型在 Documents/CustomModels/ 下的文件名
-    let tileSize: Int            // 模型输入瓦片边长
-    let preferGPU: Bool          // 大模型或自定义模型优先走 Metal GPU，避免 ANE 拓扑不兼容
+    let customFileName: String?
+    let tileSize: Int
+    let preferGPU: Bool
 
     init(id: String, title: String, badge: String, detail: String, scale: Int, resource: String, weightMB: String, customFileName: String? = nil, tileSize: Int = 256, preferGPU: Bool = false) {
-        self.id = id
-        self.title = title
-        self.badge = badge
-        self.detail = detail
-        self.scale = scale
-        self.resource = resource
-        self.weightMB = weightMB
-        self.customFileName = customFileName
-        self.tileSize = tileSize
-        self.preferGPU = preferGPU
+        self.id = id; self.title = title; self.badge = badge; self.detail = detail
+        self.scale = scale; self.resource = resource; self.weightMB = weightMB
+        self.customFileName = customFileName; self.tileSize = tileSize; self.preferGPU = preferGPU
     }
 
     var modelURL: URL? {
@@ -36,102 +30,41 @@ struct SRModelSpec: Identifiable, Hashable {
         return Bundle.main.url(forResource: resource, withExtension: "mlmodelc")
     }
 
+    static let defaultModelID = "general-4x"
+    static var defaultModel: SRModelSpec { all.first(where: { $0.id == defaultModelID }) ?? all[0] }
+
     static let all: [SRModelSpec] = [
-        SRModelSpec(
-            id: "general-4x",
-            title: "通用高清（推荐）",
-            badge: "推荐",
-            detail: "适合真人、风景和日常视频，细节清晰、速度最快",
-            scale: 4,
-            resource: "realesr-general-x4v3_256",
-            weightMB: "4.9 MB"
-        ),
-        SRModelSpec(
-            id: "x2plus-2x",
-            title: "高画质均衡",
-            badge: "均衡",
-            detail: "完整 23 层残差网络，细节自然，适合中长视频",
-            scale: 2,
-            resource: "RealESRGAN_x2plus_256",
-            weightMB: "67 MB"
-        ),
-        SRModelSpec(
-            id: "x4plus-4x",
-            title: "极致精修",
-            badge: "最慢",
-            detail: "官方最高画质模型，细节最强但速度慢，适合短片精修",
-            scale: 4,
-            resource: "RealESRGAN_x4plus_256",
-            weightMB: "67 MB",
-            preferGPU: true
-        ),
-        SRModelSpec(
-            id: "drct-webphoto-4x",
-            title: "DRCT-L 写实精修（大模型）",
-            badge: "大模型",
-            detail: "2700 万参数 DRCT-L 网络，擅长真实照片纹理，GPU 推理内存更稳",
-            scale: 4,
-            resource: "drct_l_webphoto_128",
-            weightMB: "87 MB",
-            tileSize: 128,
-            preferGPU: true
-        ),
+        SRModelSpec(id: "general-4x", title: "轻量通用小模型", badge: "默认·最稳", detail: "默认模型，体积最小、内存占用最低、后台运行最稳定，适合日常视频与照片", scale: 4, resource: "realesr-general-x4v3_256", weightMB: "4.9 MB"),
+        SRModelSpec(id: "x2plus-2x", title: "高画质均衡", badge: "均衡", detail: "完整 23 层残差网络，细节自然，适合中长视频", scale: 2, resource: "RealESRGAN_x2plus_256", weightMB: "67 MB"),
+        SRModelSpec(id: "x4plus-4x", title: "极致精修", badge: "最慢", detail: "官方最高画质模型，细节最强但速度慢，适合短片精修", scale: 4, resource: "RealESRGAN_x4plus_256", weightMB: "67 MB", preferGPU: true),
+        SRModelSpec(id: "drct-webphoto-4x", title: "DRCT-L 写实精修（大模型）", badge: "大模型", detail: "2700 万参数 DRCT-L 网络，擅长真实照片纹理，GPU 推理内存更稳", scale: 4, resource: "drct_l_webphoto_128", weightMB: "87 MB", tileSize: 128, preferGPU: true),
     ]
 }
 
-/// 锐度风格：抑制 GAN 模型的边缘白边与颗粒过冲
 enum SharpnessStyle: String {
-    case natural = "natural"
-    case balanced = "balanced"
-    case sharp = "sharp"
-
-    var softening: Float {
-        switch self {
-        case .natural: return 0.65
-        case .balanced: return 0.35
-        case .sharp: return 0.0
-        }
-    }
-
-    static func softening(forRaw raw: String?) -> Float {
-        (SharpnessStyle(rawValue: raw ?? "") ?? .balanced).softening
-    }
+    case natural = "natural", balanced = "balanced", sharp = "sharp"
+    var softening: Float { switch self { case .natural: return 0.65; case .balanced: return 0.35; case .sharp: return 0.0 } }
+    static func softening(forRaw raw: String?) -> Float { (SharpnessStyle(rawValue: raw ?? "") ?? .balanced).softening }
 }
 
 enum VideoSRError: LocalizedError {
-    case modelMissing(String)
-    case noVideoTrack
-    case outputTooLarge(Int, Int)
-    case writerFailed(String)
-    case modelIncompatible(String)
-    case cancelled
-
+    case modelMissing(String), noVideoTrack, outputTooLarge(Int, Int), writerFailed(String), modelIncompatible(String), cancelled
     var errorDescription: String? {
         switch self {
-        case .modelMissing(let name):
-            return "找不到模型文件：\(name)"
-        case .noVideoTrack:
-            return "这个文件里没有找到视频轨道"
-        case .outputTooLarge(let w, let h):
-            return "输出分辨率 \(w)×\(h) 过大（超过 1600 万像素），请改用 4K 或更低分辨率档位"
-        case .writerFailed(let msg):
-            return "视频编码失败：\(msg)"
-        case .modelIncompatible(let msg):
-            return "模型不兼容：\(msg)"
-        case .cancelled:
-            return "任务已停止"
+        case .modelMissing(let name): return "找不到模型文件：\(name)"
+        case .noVideoTrack: return "这个文件里没有找到视频轨道"
+        case .outputTooLarge(let w, let h): return "输出分辨率 \(w)×\(h) 过大（超过 1600 万像素），请降低分辨率滑块"
+        case .writerFailed(let msg): return "视频编码失败：\(msg)"
+        case .modelIncompatible(let msg): return "模型不兼容：\(msg)"
+        case .cancelled: return "任务已停止"
         }
     }
 }
 
-/// 固定输入特征提供者，复用同一块 MLMultiArray，避免每块瓦片重复分配内存
 final class SRInputProvider: MLFeatureProvider {
     let arr: MLMultiArray
     let name: String
-    init(name: String, arr: MLMultiArray) {
-        self.name = name
-        self.arr = arr
-    }
+    init(name: String, arr: MLMultiArray) { self.name = name; self.arr = arr }
     var featureNames: Set<String> { [name] }
     func featureValue(for featureName: String) -> MLFeatureValue? {
         guard featureName == name else { return nil }
@@ -139,21 +72,29 @@ final class SRInputProvider: MLFeatureProvider {
     }
 }
 
-/// 将任意尺寸帧切分为 256×256 瓦片送 CoreML 推理，羽化后直接拼贴到用户指定的目标分辨率
+/// 高速 CoreML 超分分块器：原生尺度映射 + 无重叠直接裁切拼接 + Accelerate SIMD 前后处理
 final class SRTiler {
     private struct TilePlan {
-        let x0: Int, y0: Int          // 输入坐标
-        let tx0: Int, ty0: Int        // 目标输出坐标
-        let tw: Int, th: Int          // 目标区域宽高
-        let win: [Float]              // tw * th 权重
+        let x0: Int, y0: Int
+        let mapX: [Int], mapY: [Int]
+        let contiguousX: Bool
+        let tx0: Int, ty0: Int, tw: Int, th: Int
+        let colMap: [Int], rowMap: [Int]
+        let unitCopy: Bool
     }
 
+    private static let modelCacheLock = NSLock()
+    private static var modelCache: [String: MLModel] = [:]
+
     private let model: MLModel
+    private let modelFileURL: URL
+    private var cpuFallbackModel: MLModel?
     private let inputName: String
     private let outputName: String
     private let provider: SRInputProvider
     private let inputArr: MLMultiArray
     private let inDataType: MLMultiArrayDataType
+    private let inStrides: [Int]
 
     let scale: Int
     let width: Int
@@ -164,19 +105,17 @@ final class SRTiler {
     var tileSizeForLog: Int { tile }
 
     private let tile: Int
-    private let strideLen: Int
-    private let pW: Int
-    private let pH: Int
     private let plans: [TilePlan]
-    private var padded: [Float]
-    private var inputF32: [Float]
-    private var acc: [Float]
-    private var wsum: [Float]
-    private var outBGRA: [UInt8]
+
+    // 复用原生内存缓冲（SRTiler 实例在单条流水线内串行使用）
+    private let tileBGRA: UnsafeMutablePointer<UInt8>
+    private let u8Planes: UnsafeMutablePointer<UInt8>
+    private let compactF: UnsafeMutablePointer<Float>
+    private let maxPlanPixels: Int
+    private var blurBGRA: UnsafeMutablePointer<UInt8>?
+    private var srcBGRA: UnsafeMutablePointer<UInt8>?
 
     init(modelURL: URL, scale: Int, width: Int, height: Int, targetW: Int, targetH: Int, tile: Int = 256, stride: Int? = nil, preferGPU: Bool = false, forceCPU: Bool = false) throws {
-        // 大模型/自定义模型优先 GPU（避免部分网络在 ANE 编译失败或 FP16 CPU 溢出）；
-        // 若指定后端加载失败，按顺序自动回退 GPU -> CPU
         let order: [MLComputeUnits]
         if forceCPU {
             order = [.cpuOnly]
@@ -184,30 +123,38 @@ final class SRTiler {
             #if targetEnvironment(simulator)
             order = [.cpuOnly]
             #else
-            if preferGPU {
-                order = [.cpuAndGPU, .all, .cpuOnly]
-            } else {
-                order = [.all, .cpuAndGPU, .cpuOnly]
-            }
+            if preferGPU { order = [.cpuAndGPU, .all, .cpuOnly] }
+            else { order = [.all, .cpuAndGPU, .cpuOnly] }
             #endif
         }
         var loadedModel: MLModel? = nil
         var lastErr: Error? = nil
         for unit in order {
+            let key = modelURL.path + "|unit=\(unit.rawValue)"
+            Self.modelCacheLock.lock()
+            let cached = Self.modelCache[key]
+            Self.modelCacheLock.unlock()
+            if let cached { loadedModel = cached; break }
+
             let cfg = MLModelConfiguration()
             cfg.computeUnits = unit
             var candidate: MLModel? = nil
-            let objcErr = ZHYRSRunGuarded("CoreML 模型加载") {
-                candidate = try? MLModel(contentsOf: modelURL, configuration: cfg)
-            }
+            let objcErr = ZHYRSRunGuarded("CoreML 模型加载") { candidate = try? MLModel(contentsOf: modelURL, configuration: cfg) }
             if let e = objcErr { lastErr = VideoSRError.modelIncompatible(e); continue }
-            if let candidate { loadedModel = candidate; break }
+            if let candidate {
+                Self.modelCacheLock.lock()
+                // 最多保留 3 个模型实例，防止大模型常驻过多内存
+                if Self.modelCache.count >= 3 { Self.modelCache.removeAll() }
+                Self.modelCache[key] = candidate
+                Self.modelCacheLock.unlock()
+                loadedModel = candidate
+                break
+            }
             lastErr = VideoSRError.modelIncompatible("后端加载失败")
         }
-        guard let m = loadedModel else {
-            throw lastErr ?? VideoSRError.modelIncompatible("模型加载失败")
-        }
+        guard let m = loadedModel else { throw lastErr ?? VideoSRError.modelIncompatible("模型加载失败") }
         self.model = m
+        self.modelFileURL = modelURL
         let desc = m.modelDescription
         guard let (inKey, inDesc) = desc.inputDescriptionsByName.sorted(by: { $0.key < $1.key })
             .first(where: { $0.value.multiArrayConstraint != nil }),
@@ -222,84 +169,103 @@ final class SRTiler {
         self.outputName = desc.outputDescriptionsByName.keys.sorted().first ?? "output"
         self.inDataType = (inConstraint.dataType == .float16) ? .float16 : .float32
 
-        // 若模型是固定输入形状，必须以模型原生尺寸喂入
         let fixedTile = (inShape[2] > 0 && inShape[3] > 0) ? inShape[2] : tile
         self.tile = fixedTile
-        self.strideLen = stride ?? max(16, fixedTile * 7 / 8)
+        let oShape = desc.outputDescriptionsByName[self.outputName]?.multiArrayConstraint?.shape.map { $0.intValue }
+        let expW = (oShape != nil && oShape!.count >= 4 && oShape![3] > 0) ? oShape![3] : fixedTile * max(1, scale)
+        let expH = (oShape != nil && oShape!.count >= 4 && oShape![2] > 0) ? oShape![2] : fixedTile * max(1, scale)
 
         self.scale = scale
         self.width = width
         self.height = height
         self.outWidth = targetW
         self.outHeight = targetH
-        self.pW = max(width, fixedTile)
-        self.pH = max(height, fixedTile)
-
-        if targetW * targetH > 16_000_000 {
+        if targetW * targetH > 16_000_000 || targetW <= 0 || targetH <= 0 {
             throw VideoSRError.outputTooLarge(targetW, targetH)
         }
 
-        let st = self.strideLen
-        func positions(_ length: Int) -> [Int] {
-            if length <= fixedTile { return [0] }
-            var xs = Array(Swift.stride(from: 0, through: length - fixedTile, by: st))
-            if xs.last != length - fixedTile { xs.append(length - fixedTile) }
-            return xs
+        // 非重叠输出分区 + 感受野边缘裁切（只保留每块瓦片内部区域，每像素只计算一次，无重叠羽化累加）
+        // 最少瓦片数分区：n = ceil(L / T)，窗口居中覆盖非重叠内部区间，同时保证内部接缝远离模型边缘
+        func axisPlans(_ length: Int, _ targetLength: Int) -> [(x0: Int, a: Int, b: Int, map: [Int])] {
+            let n = max(1, Int(ceil(Double(max(1, length)) / Double(fixedTile))))
+            var out: [(Int, Int, Int, [Int])] = []
+            for i in 0..<n {
+                let a = min(max(0, Int((Double(i) * Double(targetLength) / Double(n)).rounded())), max(0, targetLength - 1))
+                let b = max(a + 1, min(targetLength, Int((Double(i + 1) * Double(targetLength) / Double(n)).rounded())))
+                let inA = Double(a) * Double(length) / Double(targetLength)
+                let inB = Double(b) * Double(length) / Double(targetLength)
+                let span = max(1.0, inB - inA)
+                let ideal = Int((inA - max(0, (Double(fixedTile) - span) / 2.0)).rounded())
+                var x0 = max(0, ideal)
+                if length > fixedTile { x0 = min(x0, length - fixedTile) } else { x0 = 0 }
+                var map: [Int] = []
+                map.reserveCapacity(fixedTile)
+                for k in 0..<fixedTile { map.append(Self.reflectIndex(x0 + k, length)) }
+                out.append((x0, a, b, map))
+            }
+            return out
         }
-        let xs = positions(width)
-        let ys = positions(height)
+
+        let xPlans = axisPlans(width, targetW)
+        let yPlans = axisPlans(height, targetH)
         var list: [TilePlan] = []
-        for y0 in ys {
-            for x0 in xs {
-                let tx0 = min(targetW - 1, Int((Double(x0) * Double(targetW) / Double(width)).rounded()))
-                let ty0 = min(targetH - 1, Int((Double(y0) * Double(targetH) / Double(height)).rounded()))
-                let tx1 = max(tx0 + 1, min(targetW, Int((Double(x0 + fixedTile) * Double(targetW) / Double(width)).rounded())))
-                let ty1 = max(ty0 + 1, min(targetH, Int((Double(y0 + fixedTile) * Double(targetH) / Double(height)).rounded())))
-                let tw = max(1, tx1 - tx0), th = max(1, ty1 - ty0)
-                // 边缘羽化：边界处渐变，消除接缝
-                let ramp = max(1, Int(Double(min(tw, th)) * 0.14))
-                var wx = [Float](repeating: 1.0, count: tw)
-                for i in 0..<min(ramp, tw) {
-                    let t = Float(i + 1) / Float(ramp + 1)
-                    let v = 0.2 + 0.8 * t
-                    wx[i] = min(wx[i], v)
-                    wx[tw - 1 - i] = min(wx[tw - 1 - i], v)
+        list.reserveCapacity(xPlans.count * yPlans.count)
+        for yp in yPlans {
+            for xp in xPlans {
+                let tw = xp.b - xp.a, th = yp.b - yp.a
+                var colMap: [Int] = []
+                colMap.reserveCapacity(tw)
+                var unit = true
+                for c in 0..<tw {
+                    let u = Double(xp.a + c) * Double(width) / Double(targetW)
+                    let localIn = u - Double(xp.x0)
+                    let localOut = localIn * Double(expW) / Double(fixedTile)
+                    let v = max(0, min(expW - 1, Int(localOut.rounded())))
+                    colMap.append(v)
+                    if c > 0 && v != colMap[c - 1] + 1 { unit = false }
                 }
-                var wy = [Float](repeating: 1.0, count: th)
-                for i in 0..<min(ramp, th) {
-                    let t = Float(i + 1) / Float(ramp + 1)
-                    let v = 0.2 + 0.8 * t
-                    wy[i] = min(wy[i], v)
-                    wy[th - 1 - i] = min(wy[th - 1 - i], v)
+                var rowMap: [Int] = []
+                rowMap.reserveCapacity(th)
+                for r in 0..<th {
+                    let u = Double(yp.a + r) * Double(height) / Double(targetH)
+                    let localIn = u - Double(yp.x0)
+                    let localOut = localIn * Double(expH) / Double(fixedTile)
+                    let v = max(0, min(expH - 1, Int(localOut.rounded())))
+                    rowMap.append(v)
+                    if r > 0 && v != rowMap[r - 1] + 1 { unit = false }
                 }
-                var win = [Float](repeating: 1, count: tw * th)
-                for r in 0..<th { for c in 0..<tw { win[r * tw + c] = wx[c] * wy[r] } }
-                list.append(TilePlan(x0: x0, y0: y0, tx0: tx0, ty0: ty0, tw: tw, th: th, win: win))
+                list.append(TilePlan(x0: xp.x0, y0: yp.x0, mapX: xp.map, mapY: yp.map, contiguousX: false, tx0: xp.a, ty0: yp.a, tw: tw, th: th, colMap: colMap, rowMap: rowMap, unitCopy: unit))
             }
         }
-        self.plans = list
-        self.tileCount = list.count
-
-        self.padded = [Float](repeating: 0, count: 3 * self.pW * self.pH)
-        self.inputF32 = [Float](repeating: 0, count: 3 * fixedTile * fixedTile)
-        self.acc = [Float](repeating: 0, count: targetW * targetH * 3)
-        self.wsum = [Float](repeating: 0, count: targetW * targetH)
-        self.outBGRA = [UInt8](repeating: 255, count: targetW * targetH * 4)
+        // contiguousX 按 mapX 是否连续修正
+        self.plans = list.map { p in
+            var cx = true
+            for k in 0..<fixedTile where p.mapX[k] != p.x0 + k { cx = false; break }
+            return TilePlan(x0: p.x0, y0: p.y0, mapX: p.mapX, mapY: p.mapY, contiguousX: cx, tx0: p.tx0, ty0: p.ty0, tw: p.tw, th: p.th, colMap: p.colMap, rowMap: p.rowMap, unitCopy: p.unitCopy)
+        }
+        self.tileCount = self.plans.count
+        self.maxPlanPixels = self.plans.map { $0.tw * $0.th }.max() ?? (fixedTile * fixedTile)
 
         let arr = try MLMultiArray(shape: [1, 3, NSNumber(value: fixedTile), NSNumber(value: fixedTile)], dataType: self.inDataType)
         self.inputArr = arr
+        self.inStrides = arr.strides.map { $0.intValue }
         self.provider = SRInputProvider(name: self.inputName, arr: arr)
+
+        self.tileBGRA = UnsafeMutablePointer<UInt8>.allocate(capacity: fixedTile * fixedTile * 4)
+        self.u8Planes = UnsafeMutablePointer<UInt8>.allocate(capacity: fixedTile * fixedTile * 4)
+        self.compactF = UnsafeMutablePointer<Float>.allocate(capacity: max(3 * maxPlanPixels, 16))
+    }
+
+    deinit {
+        tileBGRA.deallocate()
+        u8Planes.deallocate()
+        compactF.deallocate()
+        blurBGRA?.deallocate()
+        srcBGRA?.deallocate()
     }
 
     @inline(__always)
-    private static func toByte(_ v: Float) -> UInt8 {
-        if !v.isFinite || v <= 0 { return 0 }
-        if v >= 1 { return 255 }
-        return UInt8(v * 255.0 + 0.5)
-    }
-
-    @inline(__always)
-    private func reflectIndex(_ i: Int, _ n: Int) -> Int {
+    private static func reflectIndex(_ i: Int, _ n: Int) -> Int {
         if n <= 1 { return 0 }
         let period = 2 * (n - 1)
         var x = i % period
@@ -307,241 +273,263 @@ final class SRTiler {
         return x < n ? x : period - x
     }
 
-    /// 双线性从模型输出取一个像素（兼容任意内存步长布局与 float32 / float16）
-    @inline(__always)
-    private func sample<T: BinaryFloatingPoint>(_ src: UnsafePointer<T>, sC: Int, sH: Int, sW: Int, w: Int, h: Int, fx: Float, fy: Float, _ ch: Int) -> Float {
-        let x0 = max(0, min(w - 1, Int(floor(fx))))
-        let y0 = max(0, min(h - 1, Int(floor(fy))))
-        let x1 = min(w - 1, x0 + 1)
-        let y1 = min(h - 1, y0 + 1)
-        let wx = max(0, min(1, fx - Float(floor(fx))))
-        let wy = max(0, min(1, fy - Float(floor(fy))))
-        let o = ch * sC
-        let top = Float(src[o + y0 * sH + x0]) * (1 - wx) + Float(src[o + y0 * sH + x1]) * wx
-        let bot = Float(src[o + y1 * sH + x0]) * (1 - wx) + Float(src[o + y1 * sH + x1]) * wx
-        return top * (1 - wy) + bot * wy
+    private func predictTile(provider: SRInputProvider) -> (arr: MLMultiArray?, msg: String) {
+        var tmpOut: MLMultiArray? = nil
+        var swiftErr: Error? = nil
+        let objcErr = ZHYRSRunGuarded("CoreML 模型推理") {
+            do { tmpOut = try model.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue }
+            catch { swiftErr = error }
+        }
+        if objcErr == nil, swiftErr == nil, let o = tmpOut { return (o, "") }
+        let msg1 = objcErr ?? swiftErr?.localizedDescription ?? "模型未返回输出"
+
+        // 第二次尝试主模型（不立即休眠，仅在异常时给硬件一次恢复机会）
+        tmpOut = nil; swiftErr = nil
+        let objcErr2 = ZHYRSRunGuarded("CoreML 模型重试") {
+            do { tmpOut = try model.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue }
+            catch { swiftErr = error }
+        }
+        if objcErr2 == nil, swiftErr2OK(swiftErr), let o = tmpOut { return (o, "") }
+
+        if cpuFallbackModel == nil {
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = .cpuOnly
+            cpuFallbackModel = try? MLModel(contentsOf: modelFileURL, configuration: cfg)
+        }
+        if let cm = cpuFallbackModel {
+            var fbOut: MLMultiArray? = nil
+            var fbErr: Error? = nil
+            let fbObjc = ZHYRSRunGuarded("CPU 回退推理") {
+                do { fbOut = try cm.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue }
+                catch { fbErr = error }
+            }
+            if fbObjc == nil, fbErr == nil, let o = fbOut { return (o, "fallback_cpu") }
+            return (nil, msg1 + "；CPU 回退失败：" + (fbObjc ?? fbErr?.localizedDescription ?? "未知"))
+        }
+        return (nil, msg1)
     }
 
-    func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int, softening: Float = 0, isCancelled: (() -> Bool)? = nil, onProgress: ((Double) -> Void)? = nil) -> [UInt8] {
-        let w = width, h = height, T = tile, pW = pW, pH = pH
-        let planeP = pW * pH
+    @inline(__always)
+    private func swiftErr2OK(_ e: Error?) -> Bool { e == nil }
 
-        // 1) BGRA -> RGB 平面（必要时反射填充到至少 256×256）
-        padded.withUnsafeMutableBufferPointer { p in
-            let base = p.baseAddress!
-            for y in 0..<pH {
-                let sy = y < h ? y : reflectIndex(y, h)
-                let srcRow = bgra + sy * bytesPerRow
-                let dstRow = y * pW
-                for x in 0..<pW {
-                    let sx = x < w ? x : reflectIndex(x, w)
-                    let px = srcRow + sx * 4
-                    let di = dstRow + x
-                    base[di] = Float(px[2]) * (1.0 / 255.0)
-                    base[planeP + di] = Float(px[1]) * (1.0 / 255.0)
-                    base[2 * planeP + di] = Float(px[0]) * (1.0 / 255.0)
-                }
-            }
-        }
-
-        let outPixels = outWidth * outHeight
-        acc.withUnsafeMutableBufferPointer { $0.baseAddress!.update(repeating: 0, count: outPixels * 3) }
-        wsum.withUnsafeMutableBufferPointer { $0.baseAddress!.update(repeating: 0, count: outPixels) }
-
+    func upscale(bgra: UnsafePointer<UInt8>, bytesPerRow: Int, softening: Float = 0,
+                 isCancelled: (() -> Bool)? = nil,
+                 onLog: ((String) -> Void)? = nil,
+                 onProgress: ((Double) -> Void)? = nil) throws -> [UInt8] {
+        let T = tile, w = width, h = height
         let planeT = T * T
+        let u8B = u8Planes
+        let u8G = u8B + planeT
+        let u8R = u8B + 2 * planeT
+        let u8A = u8B + 3 * planeT
+        let inPtr = inputArr.dataPointer
+        let inPlaneStride = inStrides.count >= 2 ? inStrides[1] : planeT
+        let inRowStride = inStrides.count >= 3 ? inStrides[2] : T
+        let inIsF16 = (inDataType == .float16)
+        var maxFloat1: [Float] = [1, 1, 1, 1]
+        var minFloat0: [Float] = [0, 0, 0, 0]
 
-        padded.withUnsafeBufferPointer { pBuf in
-            let pBase = pBuf.baseAddress!
-            inputF32.withUnsafeMutableBufferPointer { inF32Buf in
-                let inF32 = inF32Buf.baseAddress!
-                acc.withUnsafeMutableBufferPointer { accBuf in
-                    wsum.withUnsafeMutableBufferPointer { wsumBuf in
-                        let accBase = accBuf.baseAddress!
-                        let wsumBase = wsumBuf.baseAddress!
-                        for (tileIdx, plan) in plans.enumerated() where isCancelled?() != true {
-                            // 拷贝输入瓦片到临时 Float32 平面缓冲
-                            for ch in 0..<3 {
-                                let srcPlane = pBase + ch * planeP
-                                let dstPlane = inF32 + ch * planeT
-                                for r in 0..<T {
-                                    memcpy(dstPlane + r * T, srcPlane + (plan.y0 + r) * pW + plan.x0, T * MemoryLayout<Float>.size)
-                                }
-                            }
-                            // 按模型要求的数据类型写入输入 MLMultiArray
-                            if inDataType == .float16 {
-                                let dst16 = inputArr.dataPointer.bindMemory(to: Float16.self, capacity: 3 * T * T)
-                                for i in 0..<(3 * T * T) { dst16[i] = Float16(inF32[i]) }
-                            } else {
-                                let dst32 = inputArr.dataPointer.bindMemory(to: Float32.self, capacity: 3 * T * T)
-                                memcpy(dst32, inF32, 3 * T * T * MemoryLayout<Float>.size)
-                            }
+        var outBGRA = [UInt8](repeating: 255, count: outWidth * outHeight * 4)
+        var cpuFallbackLogged = false
+        let progressStep = max(1, plans.count / 20)
 
-                            var predResult: MLFeatureProvider? = nil
-                            let predGuardErr = ZHYRSRunGuarded("CoreML 模型推理") {
-                                predResult = try? model.prediction(from: provider)
-                            }
-                            guard predGuardErr == nil, let out = predResult,
-                                  let outArr = out.featureValue(for: outputName)?.multiArrayValue else { continue }
-                            let oShape = outArr.shape.map { $0.intValue }
-                            let oStrides = outArr.strides.map { $0.intValue }
-                            let outW = oShape.count >= 4 ? oShape[3] : Int((Double(outArr.count / 3)).squareRoot())
-                            let outH = oShape.count >= 4 ? oShape[2] : outW
-                            guard outW > 0, outH > 0 else { continue }
-                            let sC = oStrides.count >= 4 ? oStrides[1] : outW * outH
-                            let sH = oStrides.count >= 4 ? oStrides[2] : outW
-                            let sW = oStrides.count >= 4 ? oStrides[3] : 1
-                            let sxStep = Float(outW) / Float(plan.tw)
-                            let syStep = Float(outH) / Float(plan.th)
-                            let isF16 = outArr.dataType == .float16
-                            let ptrF16 = isF16 ? outArr.dataPointer.bindMemory(to: Float16.self, capacity: outArr.count) : nil
-                            let ptrF32 = isF16 ? nil : outArr.dataPointer.bindMemory(to: Float32.self, capacity: outArr.count)
+        // 复用缓冲区在外层作用域固定指针，避免每块瓦片创建闭包
+        try outBGRA.withUnsafeMutableBufferPointer { outBufPtr in
+            guard let outBase = outBufPtr.baseAddress else { return }
+            for (tileIdx, plan) in plans.enumerated() {
+                if isCancelled?() == true { throw CancellationError() }
 
-                            for r in 0..<plan.th {
-                                let fy = (Float(r) + 0.5) * syStep - 0.5
-                                let rowIdx = (plan.ty0 + r) * outWidth + plan.tx0
-                                for c in 0..<plan.tw {
-                                    let fx = (Float(c) + 0.5) * sxStep - 0.5
-                                    let wt = plan.win[r * plan.tw + c]
-                                    let ai = (rowIdx + c) * 3
-                                    if let p16 = ptrF16 {
-                                        accBase[ai] += sample(p16, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 0) * wt
-                                        accBase[ai + 1] += sample(p16, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 1) * wt
-                                        accBase[ai + 2] += sample(p16, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 2) * wt
-                                    } else if let p32 = ptrF32 {
-                                        accBase[ai] += sample(p32, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 0) * wt
-                                        accBase[ai + 1] += sample(p32, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 1) * wt
-                                        accBase[ai + 2] += sample(p32, sC: sC, sH: sH, sW: sW, w: outW, h: outH, fx: fx, fy: fy, 2) * wt
-                                    }
-                                    wsumBase[rowIdx + c] += wt
-                                }
-                            }
-                            if onProgress != nil, tileIdx % 2 == 0 || tileIdx + 1 == plans.count {
-                                onProgress?(Double(tileIdx + 1) / Double(max(1, plans.count)))
+                // 1) 从 BGRA 源帧抽取当前输入瓦片（内部区域直接整行 memcpy，边缘反射填充）
+                tileBGRA.withMemoryRebound(to: UInt8.self, capacity: T * T * 4) { tb in
+                    for r in 0..<T {
+                        let sy = plan.mapY[r]
+                        let srcRow = bgra + sy * bytesPerRow
+                        let dstRow = tb + r * T * 4
+                        if plan.contiguousX && plan.x0 >= 0 && plan.x0 + T <= w {
+                            memcpy(dstRow, srcRow + plan.x0 * 4, T * 4)
+                        } else {
+                            for c in 0..<T {
+                                let sx = plan.mapX[c]
+                                let p = srcRow + sx * 4
+                                let d = dstRow + c * 4
+                                d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255
                             }
                         }
                     }
                 }
+
+                // 2) SIMD BGRA -> Planar U8 -> Planar Float32/Float16 写入 MLMultiArray
+                var srcV = vImage_Buffer(data: tileBGRA, height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: T * 4)
+                var vbB = vImage_Buffer(data: u8B, height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: T)
+                var vbG = vImage_Buffer(data: u8G, height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: T)
+                var vbR = vImage_Buffer(data: u8R, height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: T)
+                var vbA = vImage_Buffer(data: u8A, height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: T)
+                // 内存 BGRA: byte0->u8B, byte1->u8G, byte2->u8R, byte3->u8A
+                vImageConvert_ARGB8888toPlanar8(&srcV, &vbB, &vbG, &vbR, &vbA, vImage_Flags(kvImageDoNotTile))
+
+                let chanU8: [UnsafeMutablePointer<UInt8>] = [u8R, u8G, u8B]
+                for ch in 0..<3 {
+                    var s8 = vImage_Buffer(data: chanU8[ch], height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: T)
+                    let dstRaw = inPtr.advanced(by: ch * inPlaneStride * (inIsF16 ? 2 : 4))
+                    var df = vImage_Buffer(data: dstRaw, height: vImagePixelCount(T), width: vImagePixelCount(T), rowBytes: inRowStride * (inIsF16 ? 2 : 4))
+                    if inIsF16 {
+                        vImageConvert_Planar8toPlanar16F(&s8, &df, vImage_Flags(kvImageDoNotTile))
+                    } else {
+                        vImageConvert_Planar8toPlanarF(&s8, &df, 1.0, 0.0, vImage_Flags(kvImageDoNotTile))
+                    }
+                }
+
+                // 3) CoreML 推理
+                let (outOpt, predMsg) = predictTile(provider: provider)
+                guard let outArr = outOpt else {
+                    throw VideoSRError.modelIncompatible("第 \(tileIdx + 1) 块瓦片推理失败：\(predMsg)")
+                }
+                if predMsg == "fallback_cpu", !cpuFallbackLogged {
+                    cpuFallbackLogged = true
+                    onLog?("[推理] 硬件加速后端异常，已切换纯 CPU 兜底完成剩余瓦片")
+                }
+
+                let oShape = outArr.shape.map { $0.intValue }
+                let oStrides = outArr.strides.map { $0.intValue }
+                let outW = oShape.count >= 4 ? oShape[3] : Int((Double(outArr.count / 3)).squareRoot())
+                let outH = oShape.count >= 4 ? oShape[2] : outW
+                let sC = oStrides.count >= 4 ? oStrides[1] : outW * outH
+                let sH = oStrides.count >= 4 ? oStrides[2] : outW
+                let sW = oStrides.count >= 4 ? oStrides[3] : 1
+                guard outW > 0, outH > 0 else { throw VideoSRError.modelIncompatible("模型输出尺寸异常") }
+
+                let rawOutPtr = outArr.dataPointer
+                let destPtr = outBase + (plan.ty0 * outWidth + plan.tx0) * 4
+                let destRowBytes = outWidth * 4
+
+                // 4) 非重叠区域直接拼接：Float32 连续 1:1 映射走 vImage SIMD ROI 直写 BGRA；其他映射一次最近邻取样
+                if outArr.dataType == .float32 && sW == 1 && plan.unitCopy && !plan.colMap.isEmpty {
+                    // 确认实际输出尺寸下映射仍连续
+                    var stillUnit = true
+                    if plan.tw > 1 {
+                        let span = plan.colMap.last! - plan.colMap.first!
+                        if span != plan.tw - 1 { stillUnit = false }
+                    }
+                    if plan.th > 1 && (plan.rowMap.last! - plan.rowMap.first!) != plan.th - 1 { stillUnit = false }
+                    if stillUnit {
+                        let sy0 = plan.rowMap[0], sx0 = plan.colMap[0]
+                        guard sy0 + plan.th <= outH, sx0 + plan.tw <= outW else {
+                            // 越界保护：走下面的通用取样
+                            gatherCopy(outArr: outArr, rawPtr: rawOutPtr, plan: plan, outW: outW, outH: outH, sC: sC, sH: sH, sW: sW, destPtr: destPtr, destRowBytes: destRowBytes)
+                            continueTileProgress(tileIdx: tileIdx, progressStep: progressStep, total: plans.count, onProgress: onProgress)
+                            continue
+                        }
+                        let baseBytes = rawOutPtr
+                        var vr = vImage_Buffer(data: baseBytes.advanced(by: (0 * sC + sy0 * sH + sx0) * 4), height: vImagePixelCount(plan.th), width: vImagePixelCount(plan.tw), rowBytes: sH * 4)
+                        var vg = vImage_Buffer(data: baseBytes.advanced(by: (1 * sC + sy0 * sH + sx0) * 4), height: vImagePixelCount(plan.th), width: vImagePixelCount(plan.tw), rowBytes: sH * 4)
+                        var vb = vImage_Buffer(data: baseBytes.advanced(by: (2 * sC + sy0 * sH + sx0) * 4), height: vImagePixelCount(plan.th), width: vImagePixelCount(plan.tw), rowBytes: sH * 4)
+                        var vd = vImage_Buffer(data: destPtr, height: vImagePixelCount(plan.th), width: vImagePixelCount(plan.tw), rowBytes: destRowBytes)
+                        _ = maxFloat1.withUnsafeMutableBufferPointer { mp in
+                            minFloat0.withUnsafeMutableBufferPointer { np in
+                                vImageConvert_PlanarFToBGRX8888(&vb, &vg, &vr, 255, &vd, mp.baseAddress!, np.baseAddress!, vImage_Flags(kvImageDoNotTile))
+                            }
+                        }
+                    } else {
+                        gatherCopy(outArr: outArr, rawPtr: rawOutPtr, plan: plan, outW: outW, outH: outH, sC: sC, sH: sH, sW: sW, destPtr: destPtr, destRowBytes: destRowBytes)
+                    }
+                } else {
+                    gatherCopy(outArr: outArr, rawPtr: rawOutPtr, plan: plan, outW: outW, outH: outH, sC: sC, sH: sH, sW: sW, destPtr: destPtr, destRowBytes: destRowBytes)
+                }
+
+                continueTileProgress(tileIdx: tileIdx, progressStep: progressStep, total: plans.count, onProgress: onProgress)
             }
         }
 
-        // 若在中途被取消，直接返回（调用方会检查取消标记并抛出 cancelled，不会编码这份数据）
-        if isCancelled?() == true { return outBGRA }
+        if isCancelled?() == true { throw CancellationError() }
 
-        // 输出 BGRA（softening > 0 时做高斯去光晕 + 原图平滑参考回混，消除锐化过冲）
+        // 5) 锐度风格柔化（Accelerate SIMD 5x5 高斯 + 原图参考回混）
         let s = min(0.85, max(0, softening))
-        if s <= 0.001 {
-            acc.withUnsafeBufferPointer { accBuf in
-                wsum.withUnsafeBufferPointer { wsumBuf in
-                    outBGRA.withUnsafeMutableBufferPointer { outBuf in
-                        let a = accBuf.baseAddress!, ws = wsumBuf.baseAddress!, o = outBuf.baseAddress!
-                        for i in 0..<outPixels {
-                            let w0 = ws[i]
-                            let inv = (w0.isFinite && w0 > 1e-6) ? (1.0 / w0) : 0
-                            let r = Self.toByte(a[i * 3] * inv)
-                            let g = Self.toByte(a[i * 3 + 1] * inv)
-                            let b = Self.toByte(a[i * 3 + 2] * inv)
-                            let oi = i * 4
-                            o[oi] = b
-                            o[oi + 1] = g
-                            o[oi + 2] = r
-                            o[oi + 3] = 255
+        if s > 0.001 {
+            let need = outWidth * outHeight * 4
+            if blurBGRA == nil { blurBGRA = UnsafeMutablePointer<UInt8>.allocate(capacity: need) }
+            if srcBGRA == nil { srcBGRA = UnsafeMutablePointer<UInt8>.allocate(capacity: need) }
+            if let bb = blurBGRA, let sb = srcBGRA {
+                let kernel: [Int16] = [1,4,6,4,1, 4,16,24,16,4, 6,24,36,24,6, 4,16,24,16,4, 1,4,6,4,1]
+                outBGRA.withUnsafeMutableBufferPointer { rawP in
+                    var srcV = vImage_Buffer(data: rawP.baseAddress, height: vImagePixelCount(outHeight), width: vImagePixelCount(outWidth), rowBytes: outWidth * 4)
+                    var blurV = vImage_Buffer(data: bb, height: vImagePixelCount(outHeight), width: vImagePixelCount(outWidth), rowBytes: outWidth * 4)
+                    _ = vImageConvolve_ARGB8888(&srcV, &blurV, nil, 0, 0, kernel, 5, 5, 256, nil, vImage_Flags(kvImageDoNotTile | kvImageEdgeExtend))
+                }
+                bgra.withMemoryRebound(to: UInt8.self, capacity: bytesPerRow * h) { _ in
+                    var inV = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bgra), height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: bytesPerRow)
+                    var sV = vImage_Buffer(data: sb, height: vImagePixelCount(outHeight), width: vImagePixelCount(outWidth), rowBytes: outWidth * 4)
+                    _ = vImageScale_ARGB8888(&inV, &sV, nil, vImage_Flags(kvImageDoNotTile))
+                }
+                let wb = Float(0.8 * s), wo = Float(0.35 * s), wr = max(0, 1 - wb - wo)
+                outBGRA.withUnsafeMutableBufferPointer { rawP in
+                    let rPtr = rawP.baseAddress!
+                    DispatchQueue.concurrentPerform(iterations: outHeight) { y in
+                        let row = rPtr + y * outWidth * 4
+                        let br = bb + y * outWidth * 4
+                        let sr = sb + y * outWidth * 4
+                        for i in 0..<(outWidth * 4) {
+                            let v = wr * Float(row[i]) + wb * Float(br[i]) + wo * Float(sr[i])
+                            row[i] = UInt8(min(255, max(0, v + 0.5)))
                         }
                     }
                 }
             }
-            return outBGRA
         }
 
-        // 归一化并夹取到 0..1 写入 acc（覆盖累加值），减少边缘振铃
-        for i in 0..<outPixels {
-            let w0 = wsum[i]
-            let inv = (w0.isFinite && w0 > 1e-6) ? (1.0 / w0) : 0
-            for c in 0..<3 {
-                let v = acc[i * 3 + c] * inv
-                acc[i * 3 + c] = v < 0 ? 0 : (v > 1 ? 1 : v)
-            }
-        }
-        // 7-tap 可分离高斯（sigma = 1.05 输出像素），压制 GAN 边缘白边/颗粒
-        let sigma: Float = 1.05
-        var rawW = [Float](repeating: 0, count: 7)
-        var sumW: Float = 0
-        for k in 0..<7 {
-            let d = Float(k - 3)
-            let wk = exp(-(d * d) / (2 * sigma * sigma))
-            rawW[k] = wk
-            sumW += wk
-        }
-        let kw = rawW.map { $0 / sumW }
-        var scratch = [Float](repeating: 0, count: outPixels * 3)
-        let strideF = outWidth * 3
-        // 水平滤波 → scratch
-        acc.withUnsafeBufferPointer { aBuf in
-            scratch.withUnsafeMutableBufferPointer { tBuf in
-                kw.withUnsafeBufferPointer { kBuf in
-                    let a = aBuf.baseAddress!, t = tBuf.baseAddress!, kp = kBuf.baseAddress!
-                    for y in 0..<outHeight {
-                        let row = y * strideF
-                        for x in 0..<outWidth {
-                            let o = row + x * 3
-                            var s0: Float = 0, s1: Float = 0, s2: Float = 0
-                            for k in 0..<7 {
-                                let xx = min(outWidth - 1, max(0, x + k - 3))
-                                let io = row + xx * 3
-                                let wk = kp[k]
-                                s0 += a[io] * wk; s1 += a[io + 1] * wk; s2 += a[io + 2] * wk
-                            }
-                            t[o] = s0; t[o + 1] = s1; t[o + 2] = s2
-                        }
-                    }
-                }
-            }
-        }
-        // 垂直滤波 + 原图双线性参考 + 三路加权合成
-        let wb = 0.8 * s, wo = 0.35 * s, wr = max(0, 1 - wb - wo)
-        let stepX = Float(w) / Float(outWidth), stepY = Float(h) / Float(outHeight)
-        acc.withUnsafeBufferPointer { aBuf in
-            scratch.withUnsafeBufferPointer { tBuf in
-                outBGRA.withUnsafeMutableBufferPointer { outBuf in
-                    let a = aBuf.baseAddress!, t = tBuf.baseAddress!, o = outBuf.baseAddress!
-                    for y in 0..<outHeight {
-                        let fy = (Float(y) + 0.5) * stepY - 0.5
-                        let sy0 = max(0, min(h - 1, Int(floor(fy))))
-                        let sy1 = min(h - 1, sy0 + 1)
-                        let wy = max(0, min(1, fy - Float(floor(fy))))
-                        let r0Ptr = bgra + sy0 * bytesPerRow
-                        let r1Ptr = bgra + sy1 * bytesPerRow
-                        for x in 0..<outWidth {
-                            let ci = (y * outWidth + x) * 3
-                            var bR: Float = 0, bG: Float = 0, bB: Float = 0
-                            for k in 0..<7 {
-                                let yy = min(outHeight - 1, max(0, y + k - 3))
-                                let io = yy * strideF + x * 3
-                                let wk = kw[k]
-                                bR += t[io] * wk; bG += t[io + 1] * wk; bB += t[io + 2] * wk
-                            }
-                            let fx = (Float(x) + 0.5) * stepX - 0.5
-                            let sx0 = max(0, min(w - 1, Int(floor(fx))))
-                            let sx1 = min(w - 1, sx0 + 1)
-                            let wx = max(0, min(1, fx - Float(floor(fx))))
-                            let p00 = r0Ptr + sx0 * 4, p01 = r0Ptr + sx1 * 4
-                            let p10 = r1Ptr + sx0 * 4, p11 = r1Ptr + sx1 * 4
-                            let sR = ((Float(p00[2]) * (1 - wx) + Float(p01[2]) * wx) * (1 - wy) + (Float(p10[2]) * (1 - wx) + Float(p11[2]) * wx) * wy) / 255.0
-                            let sG = ((Float(p00[1]) * (1 - wx) + Float(p01[1]) * wx) * (1 - wy) + (Float(p10[1]) * (1 - wx) + Float(p11[1]) * wx) * wy) / 255.0
-                            let sB = ((Float(p00[0]) * (1 - wx) + Float(p01[0]) * wx) * (1 - wy) + (Float(p10[0]) * (1 - wx) + Float(p11[0]) * wx) * wy) / 255.0
-
-                            let r = wr * a[ci] + wb * bR + wo * sR
-                            let g = wr * a[ci + 1] + wb * bG + wo * sG
-                            let bl = wr * a[ci + 2] + wb * bB + wo * sB
-                            let oi = (y * outWidth + x) * 4
-                            o[oi] = Self.toByte(bl)
-                            o[oi + 1] = Self.toByte(g)
-                            o[oi + 2] = Self.toByte(r)
-                            o[oi + 3] = 255
-                        }
-                    }
-                }
-            }
-        }
         return outBGRA
+    }
+
+    @inline(__always)
+    private func continueTileProgress(tileIdx: Int, progressStep: Int, total: Int, onProgress: ((Double) -> Void)?) {
+        if tileIdx % progressStep == 0 || tileIdx + 1 == total {
+            onProgress?(Double(tileIdx + 1) / Double(max(1, total)))
+        }
+    }
+
+    private func gatherCopy(outArr: MLMultiArray, rawPtr: UnsafeMutableRawPointer, plan: TilePlan, outW: Int, outH: Int, sC: Int, sH: Int, sW: Int, destPtr: UnsafeMutablePointer<UInt8>, destRowBytes: Int) {
+        let tw = plan.tw, th = plan.th
+        // 先用 compactF 存放紧凑的 3 平面 Float32 输出块，再统一 SIMD 转 BGRA
+        let dstPlanes = compactF
+
+        if outArr.dataType == .float32 {
+            let base = rawPtr.bindMemory(to: Float.self, capacity: outArr.count)
+            for ch in 0..<3 {
+                let plane = dstPlanes + ch * tw * th
+                let srcCh = base + ch * sC
+                for r in 0..<th {
+                    let sy = min(outH - 1, max(0, plan.rowMap[r]))
+                    let row = srcCh + sy * sH
+                    let outRow = plane + r * tw
+                    for c in 0..<tw { outRow[c] = row[min(outW - 1, max(0, plan.colMap[c])) * sW] }
+                }
+            }
+        } else {
+            let base = rawPtr.bindMemory(to: Float16.self, capacity: outArr.count)
+            for ch in 0..<3 {
+                let plane = dstPlanes + ch * tw * th
+                let srcCh = base + ch * sC
+                for r in 0..<th {
+                    let sy = min(outH - 1, max(0, plan.rowMap[r]))
+                    let row = srcCh + sy * sH
+                    let outRow = plane + r * tw
+                    for c in 0..<tw { outRow[c] = Float(row[min(outW - 1, max(0, plan.colMap[c])) * sW]) }
+                }
+            }
+        }
+
+        let pr = dstPlanes
+        let pg = dstPlanes + tw * th
+        let pb = dstPlanes + 2 * tw * th
+        var vr = vImage_Buffer(data: pr, height: vImagePixelCount(th), width: vImagePixelCount(tw), rowBytes: tw * 4)
+        var vg = vImage_Buffer(data: pg, height: vImagePixelCount(th), width: vImagePixelCount(tw), rowBytes: tw * 4)
+        var vb = vImage_Buffer(data: pb, height: vImagePixelCount(th), width: vImagePixelCount(tw), rowBytes: tw * 4)
+        var vd = vImage_Buffer(data: destPtr, height: vImagePixelCount(th), width: vImagePixelCount(tw), rowBytes: destRowBytes)
+        var mx: [Float] = [1, 1, 1, 1]
+        var mn: [Float] = [0, 0, 0, 0]
+        _ = mx.withUnsafeMutableBufferPointer { mp in
+            mn.withUnsafeMutableBufferPointer { np in
+                vImageConvert_PlanarFToBGRX8888(&vb, &vg, &vr, 255, &vd, mp.baseAddress!, np.baseAddress!, vImage_Flags(kvImageDoNotTile))
+            }
+        }
     }
 }

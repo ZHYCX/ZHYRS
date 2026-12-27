@@ -47,6 +47,12 @@ public class VideoProcessor {
 
     public static String findVideoPath(Context ctx, Uri uri) throws Exception {
         // 复制到内部缓存，避免不同提供方 URI 权限/seek 兼容问题
+        // 顺手清理超过 1 小时的旧临时副本，避免 cacheDir 无限堆积视频文件
+        File[] olds = ctx.getCacheDir().listFiles((d, n) -> n.startsWith("input_"));
+        if (olds != null) {
+            long cutoff = System.currentTimeMillis() - 3600_000L;
+            for (File o : olds) { if (o.lastModified() < cutoff) o.delete(); }
+        }
         String name = "input_" + System.currentTimeMillis() + ".mp4";
         File dest = new File(ctx.getCacheDir(), name);
         try (InputStream in = ctx.getContentResolver().openInputStream(uri);
@@ -100,6 +106,18 @@ public class VideoProcessor {
         return out;
     }
 
+    // 预计算 YUV->RGB 查找表 + 整平面批量读取，避免逐像素 ByteBuffer.get() 的 JNI 边界开销
+    private static final int[] TAB_RV = new int[256], TAB_GU = new int[256], TAB_GV = new int[256], TAB_BU = new int[256];
+    static {
+        for (int i = 0; i < 256; i++) {
+            int uv = i - 128;
+            TAB_RV[i] = (359 * uv) >> 8;
+            TAB_GU[i] = (88 * uv) >> 8;
+            TAB_GV[i] = (183 * uv) >> 8;
+            TAB_BU[i] = (454 * uv) >> 8;
+        }
+    }
+
     private static byte[] yuvToRgb(Image image) {
         int w = image.getWidth();
         int h = image.getHeight();
@@ -107,33 +125,56 @@ public class VideoProcessor {
         Image.Plane yPlane = image.getPlanes()[0];
         Image.Plane uPlane = image.getPlanes()[1];
         Image.Plane vPlane = image.getPlanes()[2];
-        ByteBuffer yBuf = yPlane.getBuffer();
-        ByteBuffer uBuf = uPlane.getBuffer();
-        ByteBuffer vBuf = vPlane.getBuffer();
         int yRow = yPlane.getRowStride();
         int uRow = uPlane.getRowStride();
         int vRow = vPlane.getRowStride();
         int uPix = uPlane.getPixelStride();
         int vPix = vPlane.getPixelStride();
-        int pos = 0;
-        for (int y = 0; y < h; y++) {
-            int yRowOff = y * yRow;
-            int uvRowOff = (y / 2) * uRow;
-            int uvVRowOff = (y / 2) * vRow;
-            for (int x = 0; x < w; x++) {
-                int yv = (yBuf.get(yRowOff + x) & 0xff) - 16;
-                if (yv < 0) yv = 0;
-                int u = (uBuf.get(uvRowOff + (x / 2) * uPix) & 0xff) - 128;
-                int v = (vBuf.get(uvVRowOff + (x / 2) * vPix) & 0xff) - 128;
-                int r = yv + ((359 * v) >> 8);
-                int g = yv - ((88 * u + 183 * v) >> 8);
-                int b = yv + ((454 * u) >> 8);
-                out[pos++] = (byte) (r < 0 ? 0 : (r > 255 ? 255 : r));
-                out[pos++] = (byte) (g < 0 ? 0 : (g > 255 ? 255 : g));
-                out[pos++] = (byte) (b < 0 ? 0 : (b > 255 ? 255 : b));
+        byte[] yArr, uArr, vArr;
+        try {
+            ByteBuffer yb = yPlane.getBuffer().duplicate();
+            ByteBuffer ub = uPlane.getBuffer().duplicate();
+            ByteBuffer vb = vPlane.getBuffer().duplicate();
+            yArr = new byte[yb.remaining()];
+            uArr = new byte[ub.remaining()];
+            vArr = new byte[vb.remaining()];
+            yb.get(yArr); ub.get(uArr); vb.get(vArr);
+            int pos = 0;
+            for (int y = 0; y < h; y++) {
+                int yRowOff = y * yRow;
+                int uvRowOff = (y >> 1) * uRow;
+                int uvVRowOff = (y >> 1) * vRow;
+                for (int x = 0; x < w; x++) {
+                    int yv = (yArr[yRowOff + x] & 0xff) - 16;
+                    if (yv < 0) yv = 0;
+                    int ui = uArr[uvRowOff + (x >> 1) * uPix] & 0xff;
+                    int vi = vArr[uvVRowOff + (x >> 1) * vPix] & 0xff;
+                    int r = yv + TAB_RV[vi];
+                    int g = yv - TAB_GU[ui] - TAB_GV[vi];
+                    int b = yv + TAB_BU[ui];
+                    out[pos++] = (byte) (r < 0 ? 0 : (r > 255 ? 255 : r));
+                    out[pos++] = (byte) (g < 0 ? 0 : (g > 255 ? 255 : g));
+                    out[pos++] = (byte) (b < 0 ? 0 : (b > 255 ? 255 : b));
+                }
             }
+            return out;
+        } catch (Throwable t) {
+            // 回退逐字节读取，确保极端 stride 机型兼容
+            ByteBuffer yBuf = yPlane.getBuffer(), uBuf = uPlane.getBuffer(), vBuf = vPlane.getBuffer();
+            int pos = 0;
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int yv = Math.max(0, (yBuf.get(y * yRow + x) & 0xff) - 16);
+                    int u = (uBuf.get((y / 2) * uRow + (x / 2) * uPix) & 0xff) - 128;
+                    int v = (vBuf.get((y / 2) * vRow + (x / 2) * vPix) & 0xff) - 128;
+                    int r = Math.max(0, Math.min(255, yv + ((359 * v) >> 8)));
+                    int g = Math.max(0, Math.min(255, yv - ((88 * u + 183 * v) >> 8)));
+                    int b = Math.max(0, Math.min(255, yv + ((454 * u) >> 8)));
+                    out[pos++] = (byte) r; out[pos++] = (byte) g; out[pos++] = (byte) b;
+                }
+            }
+            return out;
         }
-        return out;
     }
 
     private static byte[] subRgb(byte[] src, int w, int x0, int y0, int cw, int ch) {
@@ -170,7 +211,19 @@ public class VideoProcessor {
     }
 
     private static Bitmap makePreview(byte[] rgb, int w, int h, int maxW) {
-        return scaleMax(bytesToBitmap(rgb, w, h), maxW, true);
+        if (w <= maxW) return bytesToBitmap(rgb, w, h);
+        int tw = maxW, th = Math.max(2, (int) Math.round(h * (double) tw / w));
+        int[] colors = new int[tw * th];
+        for (int y = 0; y < th; y++) {
+            int sy = Math.min(h - 1, (int) ((long) y * h / th));
+            int rowOff = sy * w;
+            int outRow = y * tw;
+            for (int x = 0; x < tw; x++) {
+                int p = (rowOff + (int) ((long) x * w / tw)) * 3;
+                colors[outRow + x] = 0xff000000 | ((rgb[p] & 0xff) << 16) | ((rgb[p + 1] & 0xff) << 8) | (rgb[p + 2] & 0xff);
+            }
+        }
+        return Bitmap.createBitmap(colors, tw, th, Bitmap.Config.ARGB_8888);
     }
 
     public static File currentInputFile = null;
@@ -260,13 +313,24 @@ public class VideoProcessor {
                 outW = ((int) Math.round(srcW * f)) & ~1;
                 outH = ((int) Math.round(srcH * f)) & ~1;
             }
+            final int modelW, modelH;
+            if (targetShortEdge > 0) {
+                // 原生尺度模型输入：目标短边 / 模型倍率，且不超过源片短边（源片很小时不缩小）
+                int idealIn = Math.max(32, (int) Math.round(targetShortEdge / (double) Math.max(1, scale)));
+                int inSE = Math.min(Math.min(srcW, srcH), idealIn);
+                double fi = inSE / (double) Math.max(1, Math.min(srcW, srcH));
+                modelW = Math.max(2, ((int) Math.round(srcW * fi)) & ~1);
+                modelH = Math.max(2, ((int) Math.round(srcH * fi)) & ~1);
+            } else {
+                modelW = srcW; modelH = srcH;
+            }
             double effDurSec = durationMs / 1000.0;
             if (maxDurationSec > 0 && (effDurSec <= 0 || maxDurationSec < effDurSec)) effDurSec = maxDurationSec;
             int totalFrames = effDurSec > 0 ? Math.max(1, (int) Math.round(effDurSec * fps)) : 0;
             long maxTimeUs = maxDurationSec > 0 ? (long) (maxDurationSec * 1_000_000L) : Long.MAX_VALUE;
 
-            cb.onLog(String.format(Locale.US, "输入 %d×%d → AI 原生 %d×%d → 目标输出 %d×%d @ %dfps，预计 %d 帧",
-                    srcW, srcH, srcW * scale, srcH * scale, outW, outH, fps, totalFrames));
+            cb.onLog(String.format(Locale.US, "输入 %d×%d → 模型输入 %d×%d（原生尺度提速）→ 目标输出 %d×%d @ %dfps，预计 %d 帧",
+                    srcW, srcH, modelW, modelH, outW, outH, fps, totalFrames));
 
             // 音频轨道探测（用于 muxer 添加音轨）
             MediaFormat audioFormat = null;
@@ -391,7 +455,7 @@ public class VideoProcessor {
                             }
 
                             long tF = System.currentTimeMillis();
-                            byte[] srRgb = SRNative.processFrame(rgb, frameW, frameH, outW, outH, softening);
+                            byte[] srRgb = SRNative.processVideoFrame(rgb, frameW, frameH, modelW, modelH, outW, outH, softening);
                             long frameMs = System.currentTimeMillis() - tF;
                             if (srRgb == null) throw new Exception("第 " + (frames + 1) + " 帧 AI 推理返回空");
 
@@ -429,7 +493,7 @@ public class VideoProcessor {
                                         frames, totalFrames, avgFps, frameMs, eta));
                             }
 
-                            if (frames >= maxFramesLimit || (totalFrames > 0 && frames >= totalFrames)) {
+                            if ((maxDurationSec > 0 && (frames >= maxFramesLimit || (totalFrames > 0 && frames >= totalFrames))) || isEos) {
                                 // 触发 EOS 编码
                                 if (!eosSignaled) { encoder.signalEndOfInputStream(); eosSignaled = true; }
                                 break;
@@ -469,7 +533,7 @@ public class VideoProcessor {
                     }
                 }
 
-                if (decoderEos && frames > 0 && frames >= totalFrames - 1) {
+                if (decoderEos && frames > 0) {
                     if (!eosSignaled) { encoder.signalEndOfInputStream(); eosSignaled = true; }
                     // 再循环一轮排空剩余编码帧
                     while (!encoderDone) {

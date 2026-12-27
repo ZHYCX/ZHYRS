@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import CoreML
+import AVKit
 
 // MARK: - 模型与分辨率选项
 
@@ -54,10 +55,10 @@ struct DurationOption: Identifiable, Hashable {
     let title: String
     let seconds: Double
     static let all: [DurationOption] = [
+        DurationOption(id: "0", title: "完整视频", seconds: 0),
         DurationOption(id: "3", title: "前 3 秒", seconds: 3),
         DurationOption(id: "5", title: "前 5 秒", seconds: 5),
         DurationOption(id: "10", title: "前 10 秒", seconds: 10),
-        DurationOption(id: "0", title: "完整视频", seconds: 0),
     ]
 }
 
@@ -278,7 +279,15 @@ final class VideoSRViewModel: ObservableObject {
         if selectedModel.id == opt.id { selectedModel = SRModelOption.all[0] }
     }
     @Published var selectedDuration: DurationOption = DurationOption.all[0]
-    @Published var selectedRes: ResolutionOption = ResolutionOption.all[1]
+    @Published var shortEdge: Int = 1080 { didSet { UserDefaults.standard.set(shortEdge, forKey: "mac_short_edge_v124") } }
+    var selectedRes: ResolutionOption {
+        get {
+            if shortEdge == 0 { return ResolutionOption.all.first(where: { $0.id == "native" })! }
+            if let p = ResolutionOption.all.first(where: { $0.shortEdge == shortEdge && $0.id != "native" }) { return p }
+            return ResolutionOption(id: "custom_\(shortEdge)", title: "\(shortEdge)P", shortEdge: shortEdge)
+        }
+        set { shortEdge = newValue.shortEdge }
+    }
     @Published var sharpnessIdx: Int = (UserDefaults.standard.object(forKey: "mac_sharpness_idx") as? Int) ?? 1 {
         didSet { UserDefaults.standard.set(sharpnessIdx, forKey: "mac_sharpness_idx") }
     }
@@ -312,7 +321,7 @@ final class VideoSRViewModel: ObservableObject {
     @Published var cropOrigImage: NSImage? = nil
     @Published var cropSrImage: NSImage? = nil
     @Published var previewFrame: Int = 0
-    @Published var previewMode: Int = 0 // 0 = 整帧对比, 1 = 1:1 细节
+    @Published var previewMode: Int = 0 // 0 = 滑块对比, 1 = 1:1 细节, 2 = 双图并排, 3 = 视频预览
 
     @Published var logs: [String] = []
     @Published var statusBanner: String = ""
@@ -366,11 +375,20 @@ final class VideoSRViewModel: ObservableObject {
         if let mid = ud.string(forKey: "mac_last_model_id"), let m = allModels.first(where: { $0.id == mid }) {
             selectedModel = m
         }
-        if let rid = ud.string(forKey: "mac_last_res_id"), let r = ResolutionOption.all.first(where: { $0.id == rid }) {
-            selectedRes = r
+        if !ud.bool(forKey: "mac_defaults_v124") {
+            ud.set(true, forKey: "mac_defaults_v124")
+            shortEdge = 1080
+            selectedDuration = DurationOption.all.first(where: { $0.seconds == 0 })!
+            ud.set(0.0, forKey: "mac_last_dur_sec")
+        } else {
+            if ud.object(forKey: "mac_short_edge_v124") != nil {
+                shortEdge = ud.integer(forKey: "mac_short_edge_v124")
+            }
+            if ud.object(forKey: "mac_last_dur_sec") != nil {
+                let sec = ud.double(forKey: "mac_last_dur_sec")
+                if let d = DurationOption.all.first(where: { $0.seconds == sec }) { selectedDuration = d }
+            }
         }
-        let sec = ud.double(forKey: "mac_last_dur_sec")
-        if let d = DurationOption.all.first(where: { $0.seconds == sec }) { selectedDuration = d }
         if inputURL == nil, let p = ud.string(forKey: "mac_last_input_path"),
            FileManager.default.fileExists(atPath: p) {
             setInput(URL(fileURLWithPath: p))
@@ -507,7 +525,7 @@ final class VideoSRViewModel: ObservableObject {
         let prev = tmp.appendingPathComponent("preview")
         try? FileManager.default.createDirectory(at: prev, withIntermediateDirectories: true)
         let baseName = input.deletingPathExtension().lastPathComponent
-        lastResTag = selectedRes.shortEdge == 0 ? selectedModel.scaleLabel : selectedRes.title
+        lastResTag = selectedRes.shortEdge == 0 ? selectedModel.scaleLabel : "\(selectedRes.shortEdge)P"
         let rawOut = tmp.appendingPathComponent("\(baseName)_AI超分_\(lastResTag).mp4")
         tempDir = tmp
         workPreviewDir = prev
@@ -515,7 +533,7 @@ final class VideoSRViewModel: ObservableObject {
 
         stage = "正在加载模型…"
         UserDefaults.standard.set(selectedModel.id, forKey: "mac_last_model_id")
-        UserDefaults.standard.set(selectedRes.id, forKey: "mac_last_res_id")
+        UserDefaults.standard.set(shortEdge, forKey: "mac_short_edge_v124")
         UserDefaults.standard.set(selectedDuration.seconds, forKey: "mac_last_dur_sec")
         isRunning = true
         appendLog("========== 开始任务 ==========")
@@ -748,6 +766,7 @@ final class VideoSRViewModel: ObservableObject {
             let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path)
             let sizeMB = ((attrs?[.size] as? Double) ?? 0) / 1024.0 / 1024.0
             desktopOutputURL = dest
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { self.previewMode = 3 }
             stage = "完成 · 已放到桌面"
             showBanner("已拷贝到桌面：\(dest.lastPathComponent)（\(String(format: "%.1f", sizeMB)) MB）", isError: false)
             appendLog("任务成功！成品已复制到桌面：\(dest.path)")
@@ -936,11 +955,31 @@ struct ContentView: View {
                         Spacer()
                         Text(resHintText).font(.caption).foregroundColor(.secondary)
                     }
-                    Group {
-                        if #available(macOS 26.0, *) {
-                            GlassEffectContainer(spacing: 10) { resChipsRow }
-                        } else {
-                            resChipsRow
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(shortEdgeLabel).font(.subheadline.weight(.semibold)).monospacedDigit()
+                            Spacer()
+                            Button("重置 1080P") {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { vm.shortEdge = 1080 }
+                            }
+                            .buttonStyle(.link).font(.caption).disabled(vm.isRunning || vm.shortEdge == 1080)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(vm.shortEdge == 0 ? 1080 : vm.shortEdge) },
+                                set: { v in vm.shortEdge = (Int(v.rounded()) / 2) * 2 }
+                            ),
+                            in: 360...2160,
+                            step: 2
+                        )
+                        .disabled(vm.isRunning)
+                        .tint(.primary)
+                        Group {
+                            if #available(macOS 26.0, *) {
+                                GlassEffectContainer(spacing: 10) { resChipsRow }
+                            } else {
+                                resChipsRow
+                            }
                         }
                     }
                 }
@@ -1074,6 +1113,10 @@ struct ContentView: View {
                             Text("双图并排").font(.system(size: 12, weight: vm.previewMode == 2 ? .semibold : .regular))
                                 .foregroundColor(vm.previewMode == 2 ? .primary : .secondary)
                         }.buttonStyle(.plain)
+                        Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) { vm.previewMode = 3 } } label: {
+                            Text("视频预览").font(.system(size: 12, weight: vm.previewMode == 3 ? .semibold : .regular))
+                                .foregroundColor(vm.previewMode == 3 ? .primary : .secondary)
+                        }.buttonStyle(.plain)
                         Spacer()
                         if vm.desktopOutputURL != nil {
                             Button("在访达中显示") { vm.revealInFinder() }.buttonStyle(OutlineButtonStyle())
@@ -1081,18 +1124,33 @@ struct ContentView: View {
                         }
                     }
 
-                    if vm.previewMode == 0 {
-                        BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分",
-                                               height: 250, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
-                    } else if vm.previewMode == 1 {
-                        BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 细节 1:1",
-                                               height: 230, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
-                    } else {
-                        HStack(spacing: 12) {
-                            PreviewImageCard(title: "原图", image: vm.origImage, nearest: false)
-                            PreviewImageCard(title: "超分后（实时）", image: vm.srImage, isActive: vm.isRunning)
+                    Group {
+                        if vm.previewMode == 0 {
+                            BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分",
+                                                   height: 280, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
+                        } else if vm.previewMode == 1 {
+                            BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 细节 1:1",
+                                                   height: 280, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
+                        } else if vm.previewMode == 2 {
+                            HStack(spacing: 12) {
+                                PreviewImageCard(title: "原图", image: vm.origImage, nearest: false)
+                                PreviewImageCard(title: "超分后（实时）", image: vm.srImage, isActive: vm.isRunning)
+                            }
+                            .frame(minHeight: 280)
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(vm.desktopOutputURL != nil ? "超分成片实时预览（可拖动进度 / 声音播放）" : "原片视频预览（超分完成后自动切换为成片）")
+                                    .font(.caption).foregroundColor(.secondary)
+                                VideoPlayerRepresentable(url: vm.desktopOutputURL ?? vm.inputURL)
+                                    .frame(height: 300)
+                                    .background(Color.black)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
                         }
                     }
+                    .id(vm.previewMode)
+                    .transition(.opacity.combined(with: .scale(scale: 0.99)))
+                    .animation(.easeOut(duration: 0.22), value: vm.previewMode)
                 }
                 .padding(12)
                 .macGlassCard(cornerRadius: 18)
@@ -1181,9 +1239,13 @@ struct ContentView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .modifier(ResChipGlassModifier(selected: vm.selectedRes == opt, ns: resNS))
+                .modifier(ResChipGlassModifier(selected: opt.id == "native" ? vm.shortEdge == 0 : (opt.shortEdge != 0 && vm.shortEdge == opt.shortEdge), ns: resNS))
             }
         }
+    }
+
+    private var shortEdgeLabel: String {
+        vm.shortEdge == 0 ? "模型原生倍率" : "输出短边 \(vm.shortEdge)P"
     }
 
     private var resHintText: String {
@@ -1229,12 +1291,72 @@ struct ContentView: View {
                let opt = ResolutionOption.all.first(where: { $0.id == args[ri + 1] }) {
                 vm.selectedRes = opt
             }
+            if let si = args.firstIndex(of: "-shortEdge"), si + 1 < args.count, let se = Int(args[si + 1]) {
+                vm.shortEdge = max(0, se)
+            }
+            if let pi = args.firstIndex(of: "-previewMode"), pi + 1 < args.count, let pm = Int(args[pi + 1]) {
+                vm.previewMode = pm
+            }
             if let di = args.firstIndex(of: "-sec"), di + 1 < args.count, let sec = Double(args[di + 1]),
                let d = DurationOption.all.first(where: { $0.seconds == sec }) {
                 vm.selectedDuration = d
             }
             vm.setInput(url)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { vm.start() }
+        }
+    }
+}
+
+private struct VideoPlayerRepresentable: NSViewRepresentable {
+    let url: URL?
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let v = AVPlayerView()
+        v.controlsStyle = .default
+        v.videoGravity = .resizeAspect
+        v.wantsLayer = true
+        v.layer?.cornerRadius = 14
+        v.layer?.masksToBounds = true
+        v.layer?.backgroundColor = NSColor.black.cgColor
+        return v
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if context.coordinator.url != url {
+            context.coordinator.url = url
+            context.coordinator.player?.pause()
+            if let url = url {
+                let item = AVPlayerItem(url: url)
+                let p = AVPlayer(playerItem: item)
+                context.coordinator.player = p
+                nsView.player = p
+                context.coordinator.startLooping(p: p, item: item)
+                p.play()
+            } else {
+                nsView.player = nil
+            }
+        }
+    }
+
+    final class Coordinator {
+        var url: URL? = nil
+        var player: AVPlayer? = nil
+        private var observer: NSObjectProtocol? = nil
+
+        func startLooping(p: AVPlayer, item: AVPlayerItem) {
+            if let old = observer { NotificationCenter.default.removeObserver(old) }
+            observer = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+            ) { [weak p] _ in
+                p?.seek(to: .zero)
+                p?.play()
+            }
+        }
+
+        deinit {
+            if let o = observer { NotificationCenter.default.removeObserver(o) }
         }
     }
 }

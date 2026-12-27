@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 import AVFoundation
 import CoreMedia
 import CoreVideo
@@ -50,6 +51,64 @@ final class VideoEngine {
         lock.lock(); _cancelled = true; lock.unlock()
     }
 
+    /// 计算模型输入尺寸与最终输出尺寸：原生尺度映射（目标短边/模型倍率作为模型输入短边，模型原生输出即目标分辨率）
+    static func resolveSizing(sourceW: Int, sourceH: Int, scale: Int, targetShortEdge: Int) -> (inW: Int, inH: Int, outW: Int, outH: Int) {
+        let w = max(2, sourceW), h = max(2, sourceH), scale = max(1, scale)
+        if targetShortEdge > 0 {
+            var inSE = max(8, Int((Double(targetShortEdge) / Double(scale)).rounded()))
+            func computeDims(_ se: Int) -> (inW: Int, inH: Int, outW: Int, outH: Int) {
+                let idealInW: Int, idealInH: Int
+                if w >= h {
+                    idealInH = se
+                    idealInW = max(8, Int((Double(w) * Double(se) / Double(h)).rounded()))
+                } else {
+                    idealInW = se
+                    idealInH = max(8, Int((Double(h) * Double(se) / Double(w)).rounded()))
+                }
+                let iw = min(w, idealInW)
+                let ih = min(h, idealInH)
+                var ow = iw * scale, oh = ih * scale
+                if !(iw == idealInW && ih == idealInH) {
+                    let reqSE = Double(targetShortEdge)
+                    if w >= h {
+                        oh = max(2, Int(reqSE.rounded()) & ~1)
+                        ow = max(2, Int((Double(w) * Double(oh) / Double(h)).rounded()) & ~1)
+                    } else {
+                        ow = max(2, Int(reqSE.rounded()) & ~1)
+                        oh = max(2, Int((Double(h) * Double(ow) / Double(w)).rounded()) & ~1)
+                    }
+                }
+                return (iw, ih, ow & ~1, oh & ~1)
+            }
+            var d = computeDims(inSE)
+            var guardN = 0
+            while d.outW * d.outH > 16_000_000 && guardN < 60 {
+                inSE = max(8, Int(Double(inSE) * 0.95))
+                d = computeDims(inSE)
+                guardN += 1
+            }
+            return (d.inW, d.inH, max(2, d.outW & ~1), max(2, d.outH & ~1))
+        } else {
+            var se = min(min(w, h), 720)
+            func nativeDims(_ s: Int) -> (Int, Int) {
+                if w >= h { return (max(8, Int((Double(w) * Double(s) / Double(h)).rounded())), s) }
+                return (s, max(8, Int((Double(h) * Double(s) / Double(w)).rounded())))
+            }
+            var dd = nativeDims(se)
+            while dd.0 * dd.1 > 1_000_000 || (dd.0 * scale) * (dd.1 * scale) > 16_000_000 {
+                se = max(16, Int(Double(se) * 0.92))
+                dd = nativeDims(se)
+            }
+            var iw = min(w, dd.0), ih = min(h, dd.1)
+            var ow = (iw * scale) & ~1, oh = (ih * scale) & ~1
+            while ow * oh > 16_000_000 {
+                iw = max(8, Int(Double(iw) * 0.92)); ih = max(8, Int(Double(ih) * 0.92))
+                ow = (iw * scale) & ~1; oh = (ih * scale) & ~1
+            }
+            return (iw, ih, max(2, ow), max(2, oh))
+        }
+    }
+
     func run(
         input: URL,
         output: URL,
@@ -74,21 +133,16 @@ final class VideoEngine {
         let transform = try await vTrack.load(.preferredTransform)
         var fps = Double(try await vTrack.load(.nominalFrameRate))
         if fps <= 0 || fps > 240 { fps = 30 }
-        let duration = try await asset.load(.duration).seconds
+        let rawDuration = (try? await asset.load(.duration).seconds) ?? 0
+        let duration: Double = (rawDuration.isFinite && rawDuration > 0) ? rawDuration : 0
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
 
         // 保证宽高为偶数（H.264 要求）
         let w = max(2, Int(naturalSize.width) & ~1)
         let h = max(2, Int(naturalSize.height) & ~1)
-        let scale = spec.scale
-        var sw = w * scale
-        var sh = h * scale
-        if targetShortEdge > 0 {
-            let minSide = Double(max(1, min(w, h)))
-            let f = Double(targetShortEdge) / minSide
-            sw = Int((Double(w) * f).rounded()) & ~1
-            sh = Int((Double(h) * f).rounded()) & ~1
-        }
+        let scale = max(1, spec.scale)
+        let sizing = Self.resolveSizing(sourceW: w, sourceH: h, scale: scale, targetShortEdge: targetShortEdge)
+        let inW = sizing.inW, inH = sizing.inH, sw = sizing.outW, sh = sizing.outH
 
         var effDuration = duration
         if maxDuration > 0 && (effDuration <= 0 || maxDuration < effDuration) {
@@ -103,9 +157,12 @@ final class VideoEngine {
         }
         let availGB = Double(os_proc_available_memory()) / 1_000_000_000.0
         onLog(String(format: "[内存] 模型加载前当前可用内存约 %.2f GB", availGB))
-        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: w, height: h, targetW: sw, targetH: sh, tile: spec.tileSize, preferGPU: spec.preferGPU, forceCPU: forceCPU)
+        let tiler = try SRTiler(modelURL: modelURL, scale: scale, width: inW, height: inH, targetW: sw, targetH: sh, tile: spec.tileSize, preferGPU: spec.preferGPU, forceCPU: forceCPU)
         onLog(forceCPU ? "[推理模式] 已启用稳定 CPU 推理（规避 ANE/GPU 驱动异常）" : "[推理模式] 硬件加速模式")
-        onLog("[模型加载] \(spec.title) 已就绪（权重 \(spec.weightMB)），每帧切分为 \(tiler.tileCount) 个 \(tiler.tileSizeForLog)×\(tiler.tileSizeForLog) 瓦片推理")
+        onLog("[模型加载] \(spec.title) 已就绪（权重 \(spec.weightMB)），模型输入 \(inW)×\(inH) → 原生超分拼接 \(sw)×\(sh)，每帧 \(tiler.tileCount) 个 \(tiler.tileSizeForLog)×\(tiler.tileSizeForLog) 瓦片")
+        if inW != w || inH != h {
+            onLog("[原生尺度提速] 按目标分辨率等比设置模型输入 \(inW)×\(inH)，避免大分辨率无效重复推理，输出 \(maxDuration > 0 && maxDuration < duration ? "（片段）" : "（完整视频）")")
+        }
 
         let meta = EngineMeta(
             width: w, height: h, fps: fps, duration: duration,
@@ -116,10 +173,12 @@ final class VideoEngine {
         onMeta(meta)
         onLog("[初始化] 原始 \(w)×\(h) @ \(String(format: "%.2f", fps))fps，时长 \(String(format: "%.1f", duration)) 秒 → 输出 \(sw)×\(sh)")
 
-        // 输出目录
-        try? FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: output.path) {
-            try? FileManager.default.removeItem(at: output)
+        // 输出目录：先写同目录 .part 临时文件，完整成功后再原子改名到 output，失败自动清理绝不留下 0 字节文件
+        try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partURL = output.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).part.mp4")
+        defer { try? FileManager.default.removeItem(at: partURL) }
+        if FileManager.default.fileExists(atPath: partURL.path) {
+            try? FileManager.default.removeItem(at: partURL)
         }
 
         // 解码器
@@ -143,12 +202,17 @@ final class VideoEngine {
         var preferHEVC = (sw > 2560 || sh > 2560 || Double(sw * sh) > 5_500_000 || fps > 60.0)
         var audioFormatHint = audioHint
 
-        func setupWriter(hevc: Bool) -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
-            if FileManager.default.fileExists(atPath: output.path) { try? FileManager.default.removeItem(at: output) }
-            let w = try! AVAssetWriter(outputURL: output, fileType: .mp4)
+        func setupWriter(hevc: Bool) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
+            if FileManager.default.fileExists(atPath: partURL.path) { try? FileManager.default.removeItem(at: partURL) }
+            let w = try AVAssetWriter(outputURL: partURL, fileType: .mp4)
             let codec = hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264
             var comp: [String: Any] = [AVVideoAverageBitRateKey: bitrate]
-            if !hevc { comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
+            if !hevc {
+                comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+                // 关闭 B 帧重排前瞻：避免编码器缓冲约 2 秒帧才吐出码流导致的 isReadyForMoreMediaData 长周期反压（真机与模拟器均显著更顺畅）
+                comp[AVVideoAllowFrameReorderingKey] = false
+            }
+            comp[AVVideoMaxKeyFrameIntervalKey] = Int(min(120.0, max(24.0, (fps * 2.0).rounded())))
             let settings: [String: Any] = [
                 AVVideoCodecKey: codec,
                 AVVideoWidthKey: sw,
@@ -176,7 +240,9 @@ final class VideoEngine {
             return (w, vi, ad, ai)
         }
 
-        var (writer, vInput, adaptor, aInput) = setupWriter(hevc: preferHEVC)
+        var (writer, vInput, adaptor, aInput) = try setupWriter(hevc: preferHEVC)
+        var sessionStarted = false
+        var sessionStartPTS: CMTime? = nil
         onLog("[编码] 尝试使用 \(preferHEVC ? "HEVC (H.265)" : "H.264") 编码，目标分辨率 \(sw)×\(sh) @ \(Int(fps))fps")
         var startedOK = false
         let wGuardErr = ZHYRSRunGuarded("视频编码器初始化") { startedOK = writer.startWriting() }
@@ -186,7 +252,7 @@ final class VideoEngine {
             if !preferHEVC {
                 preferHEVC = true
                 onLog("[编码] H.264 启动失败（\(firstErr)），自动改用 HEVC 重试")
-                (writer, vInput, adaptor, aInput) = setupWriter(hevc: true)
+                (writer, vInput, adaptor, aInput) = try setupWriter(hevc: true)
             }
             guard writer.startWriting() else {
                 throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? firstErr)
@@ -194,6 +260,8 @@ final class VideoEngine {
         }
         audioFormatHint = nil
         writer.startSession(atSourceTime: .zero)
+        sessionStarted = true
+        sessionStartPTS = CMTime.zero
         guard reader.startReading() else {
             writer.cancelWriting()
             throw VideoSRError.writerFailed(reader.error?.localizedDescription ?? "无法开始解码")
@@ -204,40 +272,118 @@ final class VideoEngine {
 
         var idx = 0
         var lastPreview = -100
-        let previewInterval = 8
+        let previewInterval = 12
+
+        // 音轨与画面并发交错写入：MP4 复用器要求音视频时间戳交错推进，若等视频全写完再补音轨，
+        // 画面超过约 1.5~2 秒就会被编码输入反压卡死（真机与模拟器均会出现 isReadyForMoreMediaData 长时不可用）。
+        var audioTask: Task<Void, Never>? = nil
+        if let aIn = aInput, let aTrack = audioTracks.first {
+            let aReader = try AVAssetReader(asset: asset)
+            if maxDuration > 0 {
+                aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxDuration, preferredTimescale: 600))
+            }
+            let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
+            aReader.add(aOut)
+            if aReader.startReading() {
+                onLog("[音频] 并发复用原视频音轨（不重新编码，完整保留）")
+                audioTask = Task.detached(priority: .utility) { [weak self] in
+                    while aReader.status == .reading && !Task.isCancelled {
+                        if let self, self.isCancelled { break }
+                        if writer.status != .writing { break }
+                        guard let sBuf = aOut.copyNextSampleBuffer() else { break }
+                        var audioWaitUs = 0
+                        while !aIn.isReadyForMoreMediaData && writer.status == .writing && !Task.isCancelled {
+                            if let self, self.isCancelled { break }
+                            usleep(2000)
+                            audioWaitUs += 2000
+                            if audioWaitUs > 60_000_000 { break }
+                        }
+                        if Task.isCancelled || writer.status != .writing { break }
+                        if let self, self.isCancelled { break }
+                        var aOK = false
+                        let aErr = ZHYRSRunGuarded("音轨写入") { aOK = aIn.append(sBuf) }
+                        if aErr != nil || !aOK { break }
+                    }
+                    aReader.cancelReading()
+                }
+            }
+        }
 
         // 每帧在独立 autoreleasepool 中处理：解码器 CMSampleBuffer / CVPixelBuffer 即时释放，绝不跨帧堆积
+        var lastTilePush = Date.distantPast
+        var inBuf = [UInt8](repeating: 0, count: (inW != w || inH != h) ? inW * inH * 4 : 0)
+        let runTilePass: (UnsafePointer<UInt8>, Int) throws -> [UInt8] = { [weak self] feedPtr, bpr in
+            guard let self else { throw CancellationError() }
+            let curIdx = idx
+            let srBytes = try tiler.upscale(bgra: feedPtr, bytesPerRow: bpr, softening: softening,
+                isCancelled: { [weak self] in self?.isCancelled ?? false },
+                onLog: { line in onLog(line) },
+                onProgress: { ratio in
+                    let now = Date()
+                    if now.timeIntervalSince(lastTilePush) >= 0.3 || ratio >= 0.999 {
+                        lastTilePush = now
+                        let subPct = (Double(curIdx) + ratio) * 100.0 / Double(max(1, totalFrames))
+                        onProgress(SRProgress(frame: curIdx, total: totalFrames, fps: 0, frameMs: 0,
+                                              percent: min(99.5, subPct), eta: 0, elapsed: Date().timeIntervalSince(tStart)))
+                    }
+                })
+            if self.isCancelled { throw VideoSRError.cancelled }
+            return srBytes
+        }
+        do {
         while !isCancelled && reader.status == .reading {
             let shouldStop: Bool = try autoreleasepool {
                 guard let sample = videoOutput.copyNextSampleBuffer() else { return true }
                 guard let pb = CMSampleBufferGetImageBuffer(sample) else { return false }
-                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                var pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                if !pts.isValid || pts.seconds.isNaN { pts = CMTime(seconds: Double(idx) / max(1, fps), preferredTimescale: 600) }
+                if !sessionStarted {
+                    writer.startSession(atSourceTime: pts)
+                    sessionStarted = true
+                    sessionStartPTS = pts
+                }
                 let tFrame = Date()
 
                 CVPixelBufferLockBaseAddress(pb, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
                 guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else {
-                    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-                    return false
+                    throw VideoSRError.writerFailed("解码帧像素缓冲不可读")
                 }
-                let bpr = CVPixelBufferGetBytesPerRow(pb)
-                let srBytes = tiler.upscale(bgra: base, bytesPerRow: bpr, softening: softening)
+                let rawBpr = CVPixelBufferGetBytesPerRow(pb)
+                let srBytes: [UInt8]
+                if inW != w || inH != h {
+                    Self.downscaleBGRA(src: base, srcW: w, srcH: h, srcBpr: rawBpr, dst: &inBuf, dstW: inW, dstH: inH)
+                    srBytes = try inBuf.withUnsafeBufferPointer { ib -> [UInt8] in
+                        guard let ip = ib.baseAddress else { throw VideoSRError.writerFailed("推理缓冲为空") }
+                        return try runTilePass(ip, inW * 4)
+                    }
+                } else {
+                    srBytes = try runTilePass(base, rawBpr)
+                }
                 idx += 1
-
-                // 预览图（首帧 + 每 8 帧，直接采样小图生成，避免复制全尺寸大图）
                 if idx == 1 || idx - lastPreview >= previewInterval {
                     lastPreview = idx
-                    if let preview = Self.makePreviews(
-                        origBase: base, origW: w, origH: h, origBpr: bpr,
-                        srBytes: srBytes, srW: sw, srH: sh
-                    ) {
-                        onPreview(preview)
+                    if let pv = Self.makePreviews(origBase: base, origW: w, origH: h, origBpr: rawBpr,
+                                                  srBytes: srBytes, srW: sw, srH: sh,
+                                                  orientation: Self.uiOrientation(for: transform)) {
+                        onPreview(pv)
                     }
                 }
-                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
 
-                // 写入编码器
-                while !vInput.isReadyForMoreMediaData && writer.status == .writing {
+                // 写入编码器（带超时保护，避免极端异常下永久自旋）
+                let tEncWaitStart = Date()
+                var encodeWaitUs = 0
+                while !vInput.isReadyForMoreMediaData && writer.status == .writing && !isCancelled {
                     usleep(2000)
+                    encodeWaitUs += 2000
+                    if encodeWaitUs > 60_000_000 {
+                        audioTask?.cancel()
+                        throw VideoSRError.writerFailed("视频编码器持续繁忙超时")
+                    }
+                }
+                let encWaitMs = Date().timeIntervalSince(tEncWaitStart) * 1000
+                if encWaitMs > 2000 {
+                    NSLog("[VideoEngine] 编码反压等待 %.0fms（第 %d 帧）", encWaitMs, idx)
                 }
                 guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
                     throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器异常退出")
@@ -254,7 +400,7 @@ final class VideoEngine {
                         guard let sb = src.baseAddress else { return }
                         let rowBytes = min(sw * 4, dstBpr)
                         for r in 0..<sh {
-                            memcpy(dst + r * dstBpr, sb + r * rowBytes, rowBytes)
+                            memcpy(dst + r * dstBpr, sb + r * sw * 4, rowBytes)
                         }
                     }
                 }
@@ -262,7 +408,7 @@ final class VideoEngine {
                 var appendOK = false
                 let appErr = ZHYRSRunGuarded("视频编码帧写入") { appendOK = adaptor.append(opb, withPresentationTime: pts) }
                 if let appErr { throw VideoSRError.writerFailed("写入编码器被系统拒绝：\(appErr)") }
-                if !appendOK && writer.status != .writing {
+                if !appendOK {
                     throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器写入状态异常")
                 }
 
@@ -287,10 +433,17 @@ final class VideoEngine {
             }
             if shouldStop { break }
         }
+        } catch {
+            audioTask?.cancel()
+            reader.cancelReading()
+            writer.cancelWriting()
+            throw error
+        }
         let remainGB = Double(os_proc_available_memory()) / 1_000_000_000.0
         onLog(String(format: "[内存] 推理结束时进程剩余可用额度约 %.2f GB", remainGB))
 
         if isCancelled {
+            audioTask?.cancel()
             reader.cancelReading()
             writer.cancelWriting()
             throw VideoSRError.cancelled
@@ -298,24 +451,8 @@ final class VideoEngine {
 
         vInput.markAsFinished()
 
-        // 透传原音频
-        if let aIn = aInput, let aTrack = audioTracks.first {
-            onLog("[音频] 正在复用原视频音轨（不重新编码）")
-            let aReader = try AVAssetReader(asset: asset)
-            if maxDuration > 0 {
-                aReader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: maxDuration, preferredTimescale: 600))
-            }
-            let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
-            aReader.add(aOut)
-            aReader.startReading()
-            while aReader.status == .reading && !isCancelled {
-                guard let s = aOut.copyNextSampleBuffer() else { break }
-                while !aIn.isReadyForMoreMediaData && writer.status == .writing {
-                    usleep(2000)
-                }
-                aIn.append(s)
-            }
-            aReader.cancelReading()
+        if let audioTask {
+            await audioTask.value
         }
         aInput?.markAsFinished()
 
@@ -323,6 +460,13 @@ final class VideoEngine {
         guard writer.status == .completed else {
             throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "写入未完成")
         }
+        // 完整写入成功后再原子替换正式文件；任何中途失败/取消都不会留下 0 字节成品
+        if FileManager.default.fileExists(atPath: output.path) {
+            try? FileManager.default.removeItem(at: output)
+        }
+        try FileManager.default.moveItem(at: partURL, to: output)
+        let finalSize = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0
+        guard finalSize > 0 else { throw VideoSRError.writerFailed("输出文件为空") }
 
         onProgress(SRProgress(
             frame: idx, total: totalFrames, fps: 0, frameMs: 0,
@@ -331,42 +475,41 @@ final class VideoEngine {
         onLog("[完成] 已处理 \(idx) 帧，输出文件：\(output.lastPathComponent)（\(String(format: "%.1f", Date().timeIntervalSince(tStart))) 秒）")
     }
 
-    // MARK: - 预览图生成（直接从像素采样缩略图，零全尺寸大图副本）
+    // MARK: - 预览图生成（vImage SIMD 缩放，直接生成正向小图，零全尺寸大图副本）
+
+    private static func uiOrientation(for t: CGAffineTransform) -> UIImage.Orientation {
+        if abs(t.b) > 0.5 { return t.b > 0 ? .right : .left }
+        if t.a < 0 { return .down }
+        return .up
+    }
+
+    private static func uprightUIImage(_ cg: CGImage, orientation: UIImage.Orientation) -> UIImage {
+        guard orientation != .up else { return UIImage(cgImage: cg) }
+        let oriented = UIImage(cgImage: cg, scale: 1, orientation: orientation)
+        let sz = oriented.size
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        fmt.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: sz, format: fmt).image { _ in
+            oriented.draw(in: CGRect(origin: .zero, size: sz))
+        }
+        return rendered
+    }
 
     private static func makeSampledImage(
         base: UnsafePointer<UInt8>, bpr: Int, sx: Int, sy: Int, sw: Int, sh: Int, outW: Int, outH: Int
     ) -> CGImage? {
         guard outW > 0, outH > 0, sw > 0, sh > 0 else { return nil }
-        var pixels = [UInt8](repeating: 255, count: outW * outH * 4)
-        let stepX = Double(sw) / Double(outW)
-        let stepY = Double(sh) / Double(outH)
-        pixels.withUnsafeMutableBufferPointer { buf in
-            let dst = buf.baseAddress!
-            for y in 0..<outH {
-                let fy = Double(sy) + (Double(y) + 0.5) * stepY - 0.5
-                let y0 = max(0, min(sy + sh - 1, Int(floor(fy))))
-                let y1 = min(sy + sh - 1, y0 + 1)
-                let wy = max(0, min(1, fy - Double(y0)))
-                let r0 = base + y0 * bpr, r1 = base + y1 * bpr
-                for x in 0..<outW {
-                    let fx = Double(sx) + (Double(x) + 0.5) * stepX - 0.5
-                    let x0 = max(0, min(sx + sw - 1, Int(floor(fx))))
-                    let x1 = min(sx + sw - 1, x0 + 1)
-                    let wx = max(0, min(1, fx - Double(x0)))
-                    let p00 = r0 + x0 * 4, p01 = r0 + x1 * 4
-                    let p10 = r1 + x0 * 4, p11 = r1 + x1 * 4
-                    let di = (y * outW + x) * 4
-                    for c in 0..<3 {
-                        let top = Double(p00[c]) * (1 - wx) + Double(p01[c]) * wx
-                        let bot = Double(p10[c]) * (1 - wx) + Double(p11[c]) * wx
-                        let v = top * (1 - wy) + bot * wy
-                        dst[di + c] = UInt8(max(0, min(255, v + 0.5)))
-                    }
-                    dst[di + 3] = 255
-                }
-            }
-        }
-        let data = Data(pixels)
+        let count = outW * outH * 4
+        let raw = UnsafeMutablePointer<UInt8>.allocate(capacity: count)
+        raw.initialize(repeating: 255, count: count)
+        var srcV = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: base + sy * bpr + sx * 4), height: vImagePixelCount(sh), width: vImagePixelCount(sw), rowBytes: bpr)
+        var dstV = vImage_Buffer(data: raw, height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: outW * 4)
+        let err = vImageScale_ARGB8888(&srcV, &dstV, nil, vImage_Flags(kvImageDoNotTile))
+        guard err == kvImageNoError else { raw.deallocate(); return nil }
+        let data = Data(bytesNoCopy: raw, count: count, deallocator: .custom { ptr, _ in
+            ptr.assumingMemoryBound(to: UInt8.self).deallocate()
+        })
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         return CGImage(
@@ -377,12 +520,54 @@ final class VideoEngine {
         )
     }
 
+    /// 多核并行双线性缩小 BGRA 帧（预计算列采样表，内层零除法零 floor）
+    static func downscaleBGRA(src: UnsafePointer<UInt8>, srcW: Int, srcH: Int, srcBpr: Int,
+                                      dst: inout [UInt8], dstW: Int, dstH: Int) {
+        guard dstW > 0, dstH > 0 else { return }
+        var x0Tab = [Int](repeating: 0, count: dstW)
+        var x1Tab = [Int](repeating: 0, count: dstW)
+        var wxTab = [Float](repeating: 0, count: dstW)
+        for x in 0..<dstW {
+            let fx = (Float(x) + 0.5) * Float(srcW) / Float(dstW) - 0.5
+            let ix = Int(floor(fx))
+            x0Tab[x] = max(0, min(srcW - 1, ix)) * 4
+            x1Tab[x] = max(0, min(srcW - 1, ix + 1)) * 4
+            wxTab[x] = max(0, min(1, fx - Float(ix)))
+        }
+        dst.withUnsafeMutableBufferPointer { dstPtr in
+            guard let dBase = dstPtr.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: dstH) { y in
+                let fy = (Float(y) + 0.5) * Float(srcH) / Float(dstH) - 0.5
+                let iy = Int(floor(fy))
+                let y0 = max(0, min(srcH - 1, iy))
+                let y1 = max(0, min(srcH - 1, iy + 1))
+                let wy = max(0, min(1, fy - Float(iy)))
+                let invY = 1 - wy
+                let row0 = src + y0 * srcBpr
+                let row1 = src + y1 * srcBpr
+                let outRow = dBase + y * dstW * 4
+                for x in 0..<dstW {
+                    let ix0 = x0Tab[x], ix1 = x1Tab[x]
+                    let wx = wxTab[x], invX = 1 - wx
+                    let w00 = invX * invY, w01 = wx * invY, w10 = invX * wy, w11 = wx * wy
+                    let p00 = row0 + ix0, p01 = row0 + ix1, p10 = row1 + ix0, p11 = row1 + ix1
+                    let o = x * 4
+                    outRow[o] = UInt8(max(0, min(255, Float(p00[0]) * w00 + Float(p01[0]) * w01 + Float(p10[0]) * w10 + Float(p11[0]) * w11)))
+                    outRow[o + 1] = UInt8(max(0, min(255, Float(p00[1]) * w00 + Float(p01[1]) * w01 + Float(p10[1]) * w10 + Float(p11[1]) * w11)))
+                    outRow[o + 2] = UInt8(max(0, min(255, Float(p00[2]) * w00 + Float(p01[2]) * w01 + Float(p10[2]) * w10 + Float(p11[2]) * w11)))
+                    outRow[o + 3] = 255
+                }
+            }
+        }
+    }
+
     private static func makePreviews(
         origBase: UnsafePointer<UInt8>, origW: Int, origH: Int, origBpr: Int,
-        srBytes: [UInt8], srW: Int, srH: Int
+        srBytes: [UInt8], srW: Int, srH: Int, orientation: UIImage.Orientation = .up
     ) -> PreviewImages? {
         autoreleasepool {
-            let thumbW = 560
+            // 更高的 720p 缩略图分辨率，在大屏上查看细节不发虚
+            let thumbW = min(720, max(320, origW))
             let thumbH = max(2, Int(Double(origH) * Double(thumbW) / Double(origW)))
             guard let origThumb = makeSampledImage(base: origBase, bpr: origBpr, sx: 0, sy: 0, sw: origW, sh: origH, outW: thumbW, outH: thumbH) else { return nil }
 
@@ -390,14 +575,14 @@ final class VideoEngine {
                 guard let sb = sbuf.baseAddress else { return nil }
                 guard let srThumb = makeSampledImage(base: sb, bpr: srW * 4, sx: 0, sy: 0, sw: srW, sh: srH, outW: thumbW, outH: thumbH) else { return nil }
 
-                // 1:1 细节裁切：左右两张生成完全相同的尺寸，滑块对比严丝合缝
-                let cw = max(32, min(200, origW / 2))
-                let ch = max(32, min(160, origH / 2))
+                // 局部细节同步裁切：按输出超分比例裁取同一视野，输出等大高清小图
+                let cw = max(32, min(280, origW / 2))
+                let ch = max(32, min(200, origH / 2))
                 let cx = (origW - cw) / 2
                 let cy = max(0, (origH - ch) / 2 - origH / 10)
                 let rw = Double(srW) / Double(origW), rh = Double(srH) / Double(origH)
-                let outCW = max(64, min(360, cw))
-                let outCH = max(64, min(270, ch))
+                let outCW = 420
+                let outCH = max(120, Int((Double(outCW) * Double(ch) / Double(cw)).rounded()))
                 let sCropW = max(16, min(srW, Int(Double(cw) * rw)))
                 let sCropH = max(16, min(srH, Int(Double(ch) * rh)))
                 let sx = max(0, min(srW - sCropW, Int(Double(cx) * rw)))
@@ -406,11 +591,13 @@ final class VideoEngine {
                 let co = makeSampledImage(base: origBase, bpr: origBpr, sx: cx, sy: cy, sw: cw, sh: ch, outW: outCW, outH: outCH)
                 let cs = makeSampledImage(base: sb, bpr: srW * 4, sx: sx, sy: sy, sw: sCropW, sh: sCropH, outW: outCW, outH: outCH)
 
+                let oFull = uprightUIImage(origThumb, orientation: orientation)
+                let sFull = uprightUIImage(srThumb, orientation: orientation)
                 return PreviewImages(
-                    origFull: UIImage(cgImage: origThumb),
-                    srFull: UIImage(cgImage: srThumb),
-                    cropOrig: co.map(UIImage.init) ?? UIImage(cgImage: origThumb),
-                    cropSr: cs.map(UIImage.init) ?? UIImage(cgImage: srThumb)
+                    origFull: oFull,
+                    srFull: sFull,
+                    cropOrig: co.map { uprightUIImage($0, orientation: orientation) } ?? oFull,
+                    cropSr: cs.map { uprightUIImage($0, orientation: orientation) } ?? sFull
                 )
             }
         }

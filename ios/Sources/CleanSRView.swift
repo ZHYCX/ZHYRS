@@ -5,10 +5,11 @@ import UniformTypeIdentifiers
 /// 统一轻量按压反馈（只变换 transform/opacity，不触发大面积毛玻璃重采样）
 struct CleanPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
+        // 轻量缩放+透明度变换（不使用 .interactive() 玻璃形变，不会双重形变）
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.965 : 1)
-            .opacity(configuration.isPressed ? 0.86 : 1)
-            .animation(VSRAnim.snappy, value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.975 : 1)
+            .opacity(configuration.isPressed ? 0.92 : 1)
+            .animation(VSRAnim.press, value: configuration.isPressed)
     }
 }
 
@@ -45,7 +46,7 @@ private struct CleanLiquidButtonMod: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *), !lowPowerUI {
-            content.glassEffect(.regular.tint(Color.primary.opacity(0.05)).interactive(), in: Capsule())
+            content.glassEffect(.regular.tint(Color.primary.opacity(0.06)), in: Capsule())
         } else {
             content
                 .background(Capsule().fill(Color.primary.opacity(0.08)))
@@ -58,101 +59,111 @@ extension View {
     func cleanLiquidButton() -> some View { modifier(CleanLiquidButtonMod()) }
 }
 
-/// 带滑动选中胶囊的分段选项：iOS 26+ 用 GlassEffectContainer + glassEffectID 做液态形变滑动（同底部 TabView 透镜原理）
-struct CleanChipGroup: View {
-    let options: [CleanChipOption]
-    @Binding var selection: String
+/// 主上传入口按钮组：高对比主按钮（上传照片/更换照片、上传视频/更换视频）+ 次按钮（文件）
+struct UploadMediaButtons: View {
+    let kind: AlbumMediaKind
+    let hasInput: Bool
+    let isImporting: Bool
+    let isDisabled: Bool
+    let albumAction: () -> Void
+    let fileAction: () -> Void
     @Environment(\.colorScheme) private var cs
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
-    @Namespace private var pillNS
 
-    private var liquidGlassEnabled: Bool {
-        if #available(iOS 26.0, *) { return !lowPowerUI }
-        return false
+    private var primaryTitle: String {
+        if isImporting { return kind == .image ? "正在读取照片…" : "正在读取视频…" }
+        if kind == .image { return hasInput ? "更换照片" : "上传照片" }
+        return hasInput ? "更换视频" : "上传视频"
+    }
+
+    private var primaryIcon: String {
+        if kind == .image { return hasInput ? "arrow.triangle.2.circlepath" : "photo.badge.plus" }
+        return hasInput ? "arrow.triangle.2.circlepath" : "video.badge.plus"
     }
 
     var body: some View {
-        Group {
-            if liquidGlassEnabled {
-                if #available(iOS 26.0, *) {
-                    GlassEffectContainer(spacing: 8) { chipRow }
-                } else {
-                    chipRow
+        HStack(spacing: 10) {
+            Button(action: albumAction) {
+                HStack(spacing: 7) {
+                    if isImporting {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(cs == .dark ? Color.black : Color.white)
+                    } else {
+                        Image(systemName: primaryIcon)
+                            .font(.system(size: 14, weight: .semibold))
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    Text(primaryTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
-            } else {
-                chipRow
+                .foregroundColor(cs == .dark ? Color.black : Color.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(Capsule().fill(cs == .dark ? Color.white : Color.black))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: Color.black.opacity(cs == .dark ? 0.25 : 0.12), radius: 6, x: 0, y: 2)
+                .contentShape(Capsule())
             }
+            .buttonStyle(CleanPressStyle())
+            .disabled(isDisabled)
+            .animation(.easeInOut(duration: 0.2), value: isImporting)
+            .animation(VSRAnim.snappy, value: hasInput)
+
+            Button(action: fileAction) {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder").font(.system(size: 13, weight: .medium))
+                    Text("文件").font(.subheadline.weight(.semibold))
+                }
+                .frame(width: 94)
+                .padding(.vertical, 13)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(CleanPressStyle())
+            .cleanLiquidButton()
+            .disabled(isDisabled)
         }
     }
+}
 
-    private var chipRow: some View {
-        HStack(spacing: 5) {
+
+/// 分段选项：单一选中胶囊通过 matchedGeometryEffect 连续滑动，文字色统一避免滑移途中黑白跳变
+struct CleanChipGroup: View {
+    let options: [CleanChipOption]
+    @Binding var selection: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var pillNS
+
+    var body: some View {
+        HStack(spacing: 4) {
             ForEach(options) { opt in
                 let isSelected = selection == opt.id
                 Button {
-                    withAnimation(reduceMotion ? nil : VSRAnim.snappy) {
+                    withAnimation(reduceMotion ? Animation.easeOut(duration: 0.15) : VSRAnim.morph) {
                         selection = opt.id
                     }
                 } label: {
                     Text(opt.title)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(textColor(isSelected: isSelected))
+                        .foregroundColor(isSelected ? .primary : .primary.opacity(0.72))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .contentShape(Capsule())
-                        .modifier(ChipSelectionMod(isSelected: isSelected, liquid: liquidGlassEnabled, cs: cs, ns: pillNS))
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.15))
+                                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
+                                    .matchedGeometryEffect(id: "activeChipPill", in: pillNS)
+                            }
+                        }
                 }
                 .buttonStyle(CleanPressStyle())
             }
         }
-        .background {
-            if !liquidGlassEnabled {
-                Capsule().fill(Color.primary.opacity(0.04))
-            }
-        }
-    }
-
-    private func textColor(isSelected: Bool) -> Color {
-        if !isSelected { return .primary }
-        return liquidGlassEnabled ? .primary : (cs == .dark ? .black : .white)
-    }
-}
-
-/// 直接作用在标签上的选中背景：液态玻璃必须挂在内容视图本身，文字才不会被玻璃层盖住
-private struct ChipSelectionMod: ViewModifier {
-    let isSelected: Bool
-    let liquid: Bool
-    let cs: ColorScheme
-    let ns: Namespace.ID
-
-    func body(content: Content) -> some View {
-        if liquid {
-            if #available(iOS 26.0, *) {
-                if isSelected {
-                    content
-                        .glassEffect(.regular.tint(Color.primary.opacity(0.14)).interactive(), in: Capsule())
-                        .glassEffectID("activePill", in: ns)
-                } else {
-                    content.background(Capsule().fill(Color.primary.opacity(0.045)))
-                }
-            } else {
-                legacy(content)
-            }
-        } else {
-            legacy(content)
-        }
-    }
-
-    @ViewBuilder
-    private func legacy(_ content: Content) -> some View {
-        if isSelected {
-            content
-                .background(Capsule().fill(cs == .dark ? Color.white : Color.black))
-                .matchedGeometryEffect(id: "activePill", in: ns)
-        } else {
-            content.background(Capsule().fill(Color.primary.opacity(0.05)))
-        }
+        .padding(3)
+        .background(Capsule().fill(Color.primary.opacity(0.045)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5))
     }
 }
 
@@ -180,14 +191,18 @@ extension View { func cleanCard() -> some View { self.modifier(CleanCardMod()) }
 
 struct CleanSRView: View {
     @Environment(\.colorScheme) private var cs
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var vm: VideoSRViewModel
     @ObservedObject private var lifecycle = TaskLifecycleCenter.shared
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
 
-    @State private var photoItem: PhotosPickerItem?
     @State private var showFilePicker = false
     @State private var showModelSheet = false
     @State private var showPreviewSheet = false
+    @State private var showFullPreview = false
+    @State private var showAlbumPicker = false
+    @State private var albumLoadStarted = false
+    @Namespace private var previewSegNS
 
     @AppStorage("vsr_sharpness_style") private var sharpnessRaw: String = "balanced"
     private let sharpnessOptions = [
@@ -196,41 +211,21 @@ struct CleanSRView: View {
         CleanChipOption(id: "sharp", title: "高锐")
     ]
 
-    private let resOptions = [
-        CleanChipOption(id: "720", title: "720P"),
-        CleanChipOption(id: "1080", title: "1080P"),
-        CleanChipOption(id: "2k", title: "2K"),
-        CleanChipOption(id: "4k", title: "4K"),
-        CleanChipOption(id: "native", title: "原生")
+    private let quickResOptions: [(title: String, value: Int?, native: Bool)] = [
+        ("720P", 720, false),
+        ("1080P", 1080, false),
+        ("2K", 1440, false),
+        ("4K", 2160, false),
+        ("原生", nil, true)
     ]
-    private let scaleOptions = [
-        CleanChipOption(id: "auto", title: "自动"),
-        CleanChipOption(id: "1", title: "1×"),
-        CleanChipOption(id: "2", title: "2×"),
-        CleanChipOption(id: "4", title: "4×"),
-        CleanChipOption(id: "native", title: "原生")
-    ]
+
+    // 完整视频放在第一位并作为默认选中项：直接读取并输出完整视频
     private let durOptions = [
+        CleanChipOption(id: "3", title: "完整"),
         CleanChipOption(id: "0", title: "3秒"),
         CleanChipOption(id: "1", title: "5秒"),
-        CleanChipOption(id: "2", title: "10秒"),
-        CleanChipOption(id: "3", title: "完整")
+        CleanChipOption(id: "2", title: "10秒")
     ]
-
-    private var resBinding: Binding<String> {
-        Binding(
-            get: { vm.scaleChoice == "auto" ? vm.selectedRes.id : "" },
-            set: { id in
-                if let r = ResPreset.all.first(where: { $0.id == id }) { vm.selectedRes = r }
-                vm.overrideTargetShortEdge = nil
-                vm.scaleChoice = "auto"
-            }
-        )
-    }
-
-    private var scaleBinding: Binding<String> {
-        Binding(get: { vm.scaleChoice }, set: { vm.scaleChoice = $0 })
-    }
 
     private var durBinding: Binding<String> {
         Binding(
@@ -240,223 +235,288 @@ struct CleanSRView: View {
     }
 
     private var otherTaskRunning: Bool { lifecycle.isBusy && !vm.isRunning }
+    private var uiSpring: Animation { reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.snappy }
+
+    /// 根据素材横竖屏比例自适应预览框高度，避免固定 205pt 导致竖屏被压得又小又窄
+    private var previewBoxHeight: CGFloat {
+        let innerW = UIScreen.main.bounds.width - 52
+        let aspect = CGFloat(max(1, vm.srcW)) / CGFloat(max(1, vm.srcH))
+        if aspect >= 1.3 { return min(230, max(178, innerW / aspect)) }
+        if aspect >= 0.9 { return min(270, max(210, innerW / aspect)) }
+        return 280
+    }
+
+    private var currentVideoPreviewURL: URL? {
+        vm.outputURL ?? vm.inputURL
+    }
+
+    private var currentVideoBadge: String {
+        if vm.outputURL != nil { return "AI 超分成片 · \(vm.estOutputSize.0)×\(vm.estOutputSize.1)" }
+        return vm.inputURL != nil ? "原始素材预览" : "视频预览"
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("ZHYRS").font(.system(size: 25, weight: .bold, design: .rounded))
-                            Spacer()
-                            Text("超分辨率").font(.subheadline).foregroundColor(.secondary)
-                        }
-
-                        // 1. 素材卡片
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) {
-                                if let img = vm.origImage {
-                                    Button { showPreviewSheet = true } label: {
-                                        Image(uiImage: img).resizable().scaledToFill()
-                                            .frame(width: 68, height: 52).clipped()
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    }.buttonStyle(CleanPressStyle())
-                                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                                } else if vm.isImportingMedia {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(Color.primary.opacity(0.06))
-                                        .frame(width: 68, height: 52)
-                                        .overlay(ProgressView().scaleEffect(0.85))
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(vm.inputURL != nil ? vm.inputTitle : (vm.isImportingMedia ? "正在导入视频…" : "未选择视频"))
-                                        .font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    Text(vm.inputURL != nil ? vm.inputDetail : (vm.mediaImportStatus.isEmpty ? "从相册或文件添加视频素材" : vm.mediaImportStatus))
-                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .animation(VSRAnim.snappy, value: vm.origImage != nil)
-                            .animation(VSRAnim.snappy, value: vm.isImportingMedia)
-
-                            HStack(spacing: 8) {
-                                PhotosPicker(selection: $photoItem, matching: .videos) {
-                                    Text("相册").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }
-                                .buttonStyle(CleanPressStyle())
-                                .cleanLiquidButton()
-                                .disabled(vm.isRunning || vm.isImportingMedia)
-
-                                Button { showFilePicker = true } label: {
-                                    Text("文件").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                }
-                                .buttonStyle(CleanPressStyle())
-                                .cleanLiquidButton()
-                                .disabled(vm.isRunning || vm.isImportingMedia)
-                            }
-                            if vm.isImportingMedia {
-                                HStack(spacing: 8) {
-                                    ProgressView().scaleEffect(0.75)
-                                    Text(vm.mediaImportStatus).font(.caption2).foregroundColor(.secondary).lineLimit(1)
-                                    Spacer()
-                                    Button("取消") { vm.cancelMediaImport() }.font(.caption2).buttonStyle(.plain)
-                                }
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-                        }
-                        .cleanCard()
-
-                        if vm.showResumeBanner {
-                            Text("上次任务未完成：素材与参数已恢复（保留原推理设置，不会自动重跑），点击「开始超分」继续")
-                                .font(.caption2).foregroundColor(.secondary).padding(.horizontal, 4)
-                                .transition(.opacity)
-                        }
-
-                        // 2. 四行精简参数
-                        VStack(alignment: .leading, spacing: 10) {
-                            paramRow("分辨率") {
-                                CleanChipGroup(options: resOptions, selection: resBinding)
-                            }
-                            paramRow("模型") {
-                                HStack(spacing: 8) {
-                                    Menu {
-                                        ForEach(vm.allModels) { m in
-                                            Button {
-                                                vm.selectedModel = m
-                                            } label: {
-                                                Label("\(m.title)（\(m.scale)×）", systemImage: vm.selectedModel.id == m.id ? "checkmark" : "circle")
-                                            }
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Text(vm.selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1)
-                                            Spacer()
-                                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
-                                        }
-                                        .padding(.horizontal, 10).padding(.vertical, 8)
-                                        .cleanLiquidButton()
-                                    }
-                                    .disabled(vm.isRunning)
-                                    Button { showModelSheet = true } label: {
-                                        Text("管理").font(.caption).foregroundColor(.secondary)
-                                    }.disabled(vm.isRunning)
-                                }
-                            }
-                            paramRow("倍率") {
-                                CleanChipGroup(options: scaleOptions, selection: scaleBinding)
-                            }
-                            paramRow("范围") {
-                                CleanChipGroup(options: durOptions, selection: durBinding)
-                            }
-                            paramRow("锐度") {
-                                CleanChipGroup(options: sharpnessOptions, selection: $sharpnessRaw)
-                            }
-                        }
-                        .cleanCard()
-                        .disabled(vm.isRunning)
-                        .opacity(vm.isRunning ? 0.78 : 1)
-                        .animation(VSRAnim.snappy, value: vm.isRunning)
-
-                        // 3. 开始/停止合一主按钮
-                        Button {
-                            if vm.isRunning { vm.stop() } else { vm.start() }
-                        } label: {
-                            Text(vm.isRunning ? "停止超分" : (otherTaskRunning ? "其他任务进行中…" : "开始超分"))
-                                .font(.subheadline.weight(.bold))
-                                .frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .foregroundColor(vm.inputURL == nil && !vm.isRunning ? .secondary : (vm.isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
-                                .background(Capsule().fill(vm.isRunning ? Color.primary.opacity(0.12) : ((vm.inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
-                        }
-                        .buttonStyle(CleanPressStyle())
-                        .disabled((vm.inputURL == nil || otherTaskRunning) && !vm.isRunning)
-                        .animation(VSRAnim.snappy, value: vm.isRunning)
-                        .animation(VSRAnim.snappy, value: otherTaskRunning)
-
-                        // 4. 进度与拉杆对比
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Spacer()
-                                Text("\(Int(vm.percent.rounded()))%")
-                                    .font(.subheadline.weight(.bold)).monospacedDigit()
-                                    .contentTransition(.numericText())
-                                    .animation(VSRAnim.snappy, value: Int(vm.percent.rounded()))
-                            }
-                            ProgressView(value: min(100, max(0, vm.percent)), total: 100)
-                                .tint(.primary)
-                                .animation(VSRAnim.gentle, value: vm.percent)
-                            Text(vm.statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(1)
-
-                            HStack {
-                                Button { withAnimation(VSRAnim.snappy) { vm.previewMode = 0 } } label: {
-                                    Text("滑块对比").font(.caption.weight(vm.previewMode == 0 ? .bold : .regular))
-                                        .foregroundColor(vm.previewMode == 0 ? .primary : .secondary)
-                                }.buttonStyle(.plain)
-                                Button { withAnimation(VSRAnim.snappy) { vm.previewMode = 1 } } label: {
-                                    Text("1:1 细节").font(.caption.weight(vm.previewMode == 1 ? .bold : .regular))
-                                        .foregroundColor(vm.previewMode == 1 ? .primary : .secondary)
-                                }.buttonStyle(.plain)
-                                Spacer()
-                                Text(vm.estOutputText).font(.caption2).foregroundColor(.secondary)
-                            }
-
-                            Group {
-                                if vm.previewMode == 1 {
-                                    BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 1:1", height: 195)
-                                        .transition(.opacity)
-                                } else {
-                                    BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分", height: 205)
-                                        .transition(.opacity)
-                                }
-                            }
-                            .frame(height: 205)
-                            .animation(VSRAnim.snappy, value: vm.previewMode)
-
-                            if let out = vm.outputURL, !vm.isRunning {
-                                HStack(spacing: 8) {
-                                    Button { vm.saveToPhotos() } label: {
-                                        Text(vm.savedToPhotos ? "已保存相册" : "保存到相册")
-                                            .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                    }.buttonStyle(CleanPressStyle())
-                                    .cleanLiquidButton()
-                                    ShareLink(item: out) {
-                                        Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                            .cleanLiquidButton()
-                                    }
-                                }
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                            }
-
-                            Button { withAnimation(VSRAnim.snappy) { vm.showLogs.toggle() } } label: {
-                                Text(vm.showLogs ? "收起日志 ▴" : "运行日志 ▾").font(.caption2).foregroundColor(.secondary)
-                            }.buttonStyle(.plain)
-                            if vm.showLogs {
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(Array(vm.logs.suffix(40).enumerated()), id: \.offset) { _, l in
-                                            Text(l).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary)
-                                        }
-                                    }
-                                }
-                                .frame(height: 110)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-                        }
-                        .cleanCard()
-                        .animation(VSRAnim.snappy, value: vm.outputURL != nil)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("ZHYRS").font(.system(size: 25, weight: .bold, design: .rounded))
+                        Spacer()
+                        Text("超分辨率").font(.subheadline).foregroundColor(.secondary)
                     }
-                    .padding(14)
-                    .padding(.bottom, 96)
+
+                    // 1. 素材卡片
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            if let img = vm.origImage {
+                                Button { showPreviewSheet = true } label: {
+                                    Image(uiImage: img).resizable().scaledToFill()
+                                        .frame(width: 68, height: 52).clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }.buttonStyle(CleanPressStyle())
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            } else if vm.isImportingMedia {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.primary.opacity(0.06))
+                                    .frame(width: 68, height: 52)
+                                    .overlay(ProgressView().scaleEffect(0.85))
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(vm.inputURL != nil ? vm.inputTitle : (vm.isImportingMedia ? "正在导入视频…" : "未选择视频"))
+                                    .font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Text(vm.inputURL != nil ? vm.inputDetail : (vm.mediaImportStatus.isEmpty ? "从相册或文件添加视频素材" : vm.mediaImportStatus))
+                                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !vm.isRunning {
+                                    albumLoadStarted = false
+                                    showAlbumPicker = true
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .animation(reduceMotion ? .easeOut(duration: 0.12) : VSRAnim.snappy, value: vm.isImportingMedia)
+
+                        UploadMediaButtons(
+                            kind: .video,
+                            hasInput: vm.inputURL != nil,
+                            isImporting: vm.isImportingMedia,
+                            isDisabled: vm.isRunning,
+                            albumAction: {
+                                albumLoadStarted = false
+                                showAlbumPicker = true
+                            },
+                            fileAction: { showFilePicker = true }
+                        )
+                        if vm.isImportingMedia {
+                            HStack(spacing: 8) {
+                                ProgressView().scaleEffect(0.75)
+                                Text(vm.mediaImportStatus).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                Spacer()
+                                Button("取消") { vm.cancelMediaImport() }.font(.caption2).buttonStyle(.plain)
+                            }
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
+                    .cleanCard()
+
+                    if vm.showResumeBanner {
+                        Text("上次任务未完成：素材与参数已恢复（保留原推理设置，不会自动重跑），点击「开始超分」继续")
+                            .font(.caption2).foregroundColor(.secondary).padding(.horizontal, 4)
+                            .transition(.opacity)
+                    }
+
+                    // 2. 参数卡片：分辨率改为滑块连续调节，范围默认「完整」
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                Text("分辨率").font(.caption).foregroundColor(.secondary)
+                                Spacer()
+                                Text(vm.scaleChoice == "native" ? ("模型原生 ×" + String(vm.selectedModel.scale)) : ("短边 " + String(vm.targetShortEdgeValue) + "P"))
+                                    .font(.caption.weight(.semibold)).monospacedDigit()
+                                    .foregroundColor(.primary)
+                            }
+
+                            Slider(
+                                value: Binding(
+                                    get: { Double(vm.targetShortEdgeValue) },
+                                    set: { vm.setTargetShortEdge(Int($0.rounded())) }
+                                ),
+                                in: 360...2160,
+                                step: 2
+                            )
+                            .tint(.primary)
+                            .accessibilityLabel("输出分辨率滑块")
+
+                            HStack(spacing: 6) {
+                                ForEach(Array(quickResOptions.enumerated()), id: \.offset) { _, item in
+                                    quickPresetChip(title: item.title, value: item.value, native: item.native)
+                                }
+                            }
+
+                            HStack {
+                                Text(vm.estOutputText).font(.caption2).foregroundColor(.secondary)
+                                Spacer()
+                                Text("360P – 4K").font(.caption2).foregroundColor(.secondary)
+                            }
+                        }
+
+                        paramRow("模型") {
+                            HStack(spacing: 8) {
+                                Menu {
+                                    ForEach(vm.allModels) { m in
+                                        Button {
+                                            withAnimation(uiSpring) { vm.selectedModel = m }
+                                        } label: {
+                                            Label("\(m.title)（\(m.scale)×）", systemImage: vm.selectedModel.id == m.id ? "checkmark" : "circle")
+                                        }
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(vm.selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
+                                    }
+                                    .padding(.horizontal, 10).padding(.vertical, 8)
+                                    .cleanLiquidButton()
+                                }
+                                .disabled(vm.isRunning)
+                                Button { showModelSheet = true } label: {
+                                    Text("管理").font(.caption).foregroundColor(.secondary)
+                                }.disabled(vm.isRunning)
+                            }
+                        }
+
+                        paramRow("范围") {
+                            CleanChipGroup(options: durOptions, selection: durBinding)
+                        }
+                        paramRow("锐度") {
+                            CleanChipGroup(options: sharpnessOptions, selection: $sharpnessRaw)
+                        }
+
+                        Text(vm.durationIndex == 3 && vm.overrideMaxDuration == nil
+                             ? "直接读取完整视频并输出完整音轨 · 原生尺度推理提速"
+                             : "当前仅输出视频前段片段 · 切回「完整」即可处理整段视频")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                    .cleanCard()
+                    .disabled(vm.isRunning)
+                    .opacity(vm.isRunning ? 0.78 : 1)
+                    .animation(uiSpring, value: vm.isRunning)
+
+                    // 3. 开始/停止合一主按钮
+                    Button {
+                        if vm.isRunning { vm.stop() } else { vm.start() }
+                    } label: {
+                        Text(vm.isRunning ? "停止超分" : (otherTaskRunning ? "其他任务进行中…" : "开始超分"))
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity).padding(.vertical, 13)
+                            .foregroundColor(vm.inputURL == nil && !vm.isRunning ? .secondary : (vm.isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
+                            .background(Capsule().fill(vm.isRunning ? Color.primary.opacity(0.12) : ((vm.inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
+                    }
+                    .buttonStyle(CleanPressStyle())
+                    .disabled((vm.inputURL == nil || otherTaskRunning) && !vm.isRunning)
+                    .animation(uiSpring, value: vm.isRunning)
+                    .animation(uiSpring, value: otherTaskRunning)
+
+                    // 4. 进度与预览框
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack {
+                            Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Spacer()
+                            Text("\(Int(vm.percent.rounded()))%")
+                                .font(.subheadline.weight(.semibold)).monospacedDigit()
+                        }
+                        ProgressView(value: min(100, max(0, vm.percent)), total: 100)
+                            .tint(.primary)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: vm.percent)
+                        Text(vm.statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+
+                        HStack(spacing: 8) {
+                            previewSegmented
+                            Button { showFullPreview = true } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                    .frame(width: 34, height: 32)
+                                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(CleanPressStyle())
+                            .accessibilityLabel("全屏预览")
+                        }
+
+                        previewContainer
+                            .frame(height: previewBoxHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .animation(uiSpring, value: previewBoxHeight)
+                            .animation(reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.2), value: vm.previewMode)
+
+                        HStack {
+                            Text(previewHint).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+
+                        if let out = vm.outputURL, !vm.isRunning {
+                            HStack(spacing: 8) {
+                                Button { vm.saveToPhotos() } label: {
+                                    Text(vm.savedToPhotos ? "已保存相册" : "保存到相册")
+                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                                }.buttonStyle(CleanPressStyle())
+                                .cleanLiquidButton()
+
+                                if vm.previewMode != 2 {
+                                    Button {
+                                        withAnimation(uiSpring) { vm.previewMode = 2 }
+                                    } label: {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .frame(width: 42)
+                                            .padding(.vertical, 9)
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(CleanPressStyle())
+                                    .cleanLiquidButton()
+                                    .accessibilityLabel("播放超分成片")
+                                }
+
+                                ShareLink(item: out) {
+                                    Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                                        .cleanLiquidButton()
+                                }
+                            }
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        Button {
+                            withAnimation(reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.snappy) { vm.showLogs.toggle() }
+                        } label: {
+                            Text(vm.showLogs ? "收起日志 ▴" : "运行日志 ▾").font(.caption2).foregroundColor(.secondary)
+                        }.buttonStyle(.plain)
+
+                        if vm.showLogs {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(vm.logs.suffix(40).enumerated()), id: \.offset) { _, l in
+                                        Text(l).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                            .frame(height: 110)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
+                    .cleanCard()
+                    .animation(.easeOut(duration: 0.2), value: vm.outputURL != nil)
+                }
+                .padding(14)
+                .padding(.bottom, 96)
             }
             .background(GlassBackdrop(isRunning: vm.isRunning || otherTaskRunning))
             .navigationBarTitleDisplayMode(.inline)
             .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [UTType.movie, UTType.video], allowsMultipleSelection: false) { res in
                 if case .success(let urls) = res, let u = urls.first { vm.importExternalVideo(u) }
-            }
-            .onChange(of: photoItem) { _, item in
-                guard let item = item else { return }
-                // 立即清空 selection，保证下次重选同一张/同一条素材仍会触发 onChange
-                photoItem = nil
-                vm.importPickedVideo(item)
             }
             .sheet(isPresented: $showModelSheet) {
                 ModelManagerSheet(vm: vm)
@@ -464,7 +524,136 @@ struct CleanSRView: View {
             .sheet(isPresented: $showPreviewSheet) {
                 MaterialZoomSheet(image: vm.origImage, title: vm.inputTitle)
             }
+            .sheet(isPresented: $showFullPreview) {
+                PreviewFullScreenSheet(
+                    mode: vm.previewMode,
+                    videoURL: currentVideoPreviewURL,
+                    videoBadge: currentVideoBadge,
+                    orig: vm.previewMode == 1 ? vm.cropOrigImage : vm.origImage,
+                    sr: vm.previewMode == 1 ? vm.cropSrImage : vm.srImage,
+                    leftTitle: "原图",
+                    rightTitle: "AI 超分",
+                    title: vm.previewMode == 2 ? currentVideoBadge : (vm.previewMode == 1 ? "局部细节对比" : "滑块对比")
+                )
+            }
+            .onChange(of: vm.outputURL) { _, newURL in
+                // 成片生成后自动切到视频预览，直接在预览框里播放结果
+                if newURL != nil, !vm.isRunning {
+                    withAnimation(uiSpring) { vm.previewMode = 2 }
+                }
+            }
+            .sheet(isPresented: $showAlbumPicker, onDismiss: {
+                if !albumLoadStarted {
+                    vm.finishPickedVideoImport(.failure(CancellationError()))
+                }
+            }) {
+                AlbumPickerSheet(
+                    kind: .video,
+                    isPresented: $showAlbumPicker,
+                    onStart: {
+                        albumLoadStarted = true
+                        vm.startPickedVideoImport()
+                    },
+                    onProgress: { vm.updatePickedVideoImportProgress($0) },
+                    onNote: { vm.updatePickedVideoImportNote($0) },
+                    onResult: { res in
+                        albumLoadStarted = false
+                        vm.finishPickedVideoImport(res)
+                    }
+                )
+            }
         }
+    }
+
+    // MARK: - 预览框子组件
+
+    private var previewSegmented: some View {
+        HStack(spacing: 2) {
+            ForEach(Array([(0, "滑块对比"), (1, "局部细节"), (2, "视频预览")].enumerated()), id: \.offset) { _, item in
+                let selected = vm.previewMode == item.0
+                Button {
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.morph) {
+                        vm.previewMode = item.0
+                    }
+                } label: {
+                    Text(item.1)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(selected ? .primary : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .contentShape(Capsule())
+                        .background {
+                            if selected {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.14))
+                                    .matchedGeometryEffect(id: "previewSegActive", in: previewSegNS)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Color.primary.opacity(0.05)))
+    }
+
+    @ViewBuilder
+    private var previewContainer: some View {
+        Group {
+            if vm.previewMode == 1 {
+                BeforeAfterCompareView(
+                    orig: vm.cropOrigImage, sr: vm.cropSrImage,
+                    leftTitle: "原图局部", rightTitle: "AI 局部",
+                    height: previewBoxHeight
+                )
+            } else if vm.previewMode == 2 {
+                VideoPreviewPanel(
+                    url: currentVideoPreviewURL,
+                    badge: currentVideoBadge,
+                    height: previewBoxHeight,
+                    onExpand: { showFullPreview = true }
+                )
+            } else {
+                BeforeAfterCompareView(
+                    orig: vm.origImage, sr: vm.srImage,
+                    leftTitle: "原图", rightTitle: "AI 超分",
+                    height: previewBoxHeight
+                )
+            }
+        }
+        .id(vm.previewMode)
+        .transition(.opacity)
+    }
+
+    private var previewHint: String {
+        switch vm.previewMode {
+        case 1: return "同一画面区域放大对比 · 拖动滑块查看两侧细节"
+        case 2: return vm.outputURL != nil ? "可直接播放超分成片，点击右上角按钮全屏" : "尚未生成成片，当前可预览原始视频"
+        default: return "拖动分隔线对比，双指缩放或点右下角放大细节"
+        }
+    }
+
+    @ViewBuilder
+    private func quickPresetChip(title: String, value: Int?, native: Bool) -> some View {
+        let selected: Bool = native
+            ? (vm.scaleChoice == "native")
+            : (vm.scaleChoice == "auto" && value != nil && abs(vm.targetShortEdgeValue - (value ?? -100)) <= 4)
+        Button {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.snappy) {
+                if native { vm.useNativeModelScale() }
+                else if let value = value { vm.setTargetShortEdge(value) }
+            }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(selected ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(selected ? Color.primary.opacity(0.14) : Color.primary.opacity(0.05)))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(selected ? 0.16 : 0.04), lineWidth: 0.6))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(CleanPressStyle())
     }
 
     private func paramRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

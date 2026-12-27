@@ -118,12 +118,16 @@ def read_exact_fast(stream, n: int):
 
 
 class TiledSuperRes:
-    """将任意尺寸帧切分为固定尺寸瓦片送 CoreML(ANE/GPU) 推理，再带羽化权重无缝拼贴"""
+    """原生尺度模型输入 + 最少瓦片非重叠内部直写：模型输入短边≈目标短边/倍率，
+    模型原生输出直接切分对应目标区间，无需整幅原生大图、无浮点重叠累加。"""
 
-    def __init__(self, model_path: str, scale: int, w: int, h: int, tile: int = 256, stride: int = 224, use_gpu: bool = False, in_key: str = "", out_key: str = ""):
+    def __init__(self, model_path: str, scale: int, w: int, h: int, tile: int = 256, stride: int = 224,
+                 use_gpu: bool = False, in_key: str = "", out_key: str = "",
+                 target_w: int = 0, target_h: int = 0):
         self.scale = scale
         self.T = tile
         self.w, self.h = w, h
+        self.tw, self.th = (target_w or w * scale), (target_h or h * scale)
         s = scale
         self.is_proxy = model_path.endswith(".mlmodelc")
         if self.is_proxy:
@@ -138,7 +142,8 @@ class TiledSuperRes:
                 use_gpu = True
             self.state = self.proxy.newState()
             self.in_key = in_key or "input"
-            self.out_key = out_key or "output"
+            self.out_key = out_key or ""
+            tile = self.T
         else:
             if use_gpu:
                 self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_AND_GPU)
@@ -156,31 +161,34 @@ class TiledSuperRes:
             arr_shape = list(multi_in[0].type.multiArrayType.shape)
             if len(arr_shape) == 4 and arr_shape[2] > 0 and arr_shape[3] > 0:
                 tile = int(arr_shape[2])
-                stride = max(16, int(tile * 0.875))
+                self.T = tile
 
-        def positions(length):
-            if length <= tile:
-                return [0]
-            xs = list(range(0, length - tile + 1, stride))
-            if xs[-1] != length - tile:
-                xs.append(length - tile)
-            return xs
+        # 将输入轴均分为 n 段（每段宽度 <= T），窗口以段中心居中放置，保证段完全落在窗口内
+        def axis_plan(length, out_len):
+            T = self.T
+            n = max(1, (length + T - 1) // T)
+            bounds = [int(round(i * length / n)) for i in range(n + 1)]
+            bounds[0], bounds[-1] = 0, length
+            obounds = [int(round(i * out_len / n)) for i in range(n + 1)]
+            obounds[0], obounds[-1] = 0, out_len
+            segs = []
+            for i in range(n):
+                b0, b1 = bounds[i], bounds[i + 1]
+                ob0, ob1 = obounds[i], obounds[i + 1]
+                if ob1 <= ob0:
+                    continue
+                seg_c = (b0 + b1) / 2.0
+                x0 = int(round(seg_c - T / 2.0))
+                x0 = max(0, min(max(0, length - T), x0))
+                segs.append((x0, b0, b1, ob0, ob1))
+            return segs
 
-        xs = positions(w)
-        ys = positions(h)
-        self.coords = [(x, y) for y in ys for x in xs]
+        self.xsegs = axis_plan(w, self.tw)
+        self.ysegs = axis_plan(h, self.th)
         self.pad_w = max(0, tile - w)
         self.pad_h = max(0, tile - h)
-
-        oh, ow = tile * s, tile * s
-        ov = max(1, (tile - stride) * s)
-        wx = np.ones(ow, dtype=np.float32)
-        wx[:ov] = np.linspace(0.05, 1.0, ov, dtype=np.float32)
-        wx[-ov:] = np.linspace(1.0, 0.05, ov, dtype=np.float32)
-        self.win = (wx[None, :] * wx[:, None])[..., None].astype(np.float32)
-        self.oh, self.ow = oh, ow
-        self.acc = np.zeros((h * s, w * s, 3), dtype=np.float32)
-        self.wsum = np.zeros((h * s, w * s, 1), dtype=np.float32)
+        self.coords = [(xs[0], ys[0]) for ys in self.ysegs for xs in self.xsegs]
+        self.tile_count = len(self.coords)
 
     def upscale_rgb_bytes(self, raw: bytes):
         h, w, s = self.h, self.w, self.scale
@@ -189,31 +197,38 @@ class TiledSuperRes:
         if self.pad_w > 0 or self.pad_h > 0:
             chw = np.pad(chw, ((0, 0), (0, self.pad_h), (0, self.pad_w)), mode="reflect")
 
-        self.acc.fill(0)
-        self.wsum.fill(0)
-        tiles_total = len(self.coords)
-        for i, (x, y) in enumerate(self.coords):
-            t = np.ascontiguousarray(chw[:, y:y + self.T, x:x + self.T][None, ...])
-            if self.is_proxy:
-                pred = self.proxy.predict({self.in_key: t}, self.state)
-                out_val = pred[self.out_key] if self.out_key in pred else next(iter(pred.values()))
-                res = np.asarray(out_val)[0].transpose(1, 2, 0).astype(np.float32)
-            else:
-                res = self.m.predict({self.in_key: t})[self.out_key][0].transpose(1, 2, 0).astype(np.float32)
-            yy, xx = y * s, x * s
-            rh = min(res.shape[0], self.acc.shape[0] - yy)
-            rw = min(res.shape[1], self.acc.shape[1] - xx)
-            if rh <= 0 or rw <= 0:
-                continue
-            res = res[:rh, :rw, :3]
-            win = self.win[:rh, :rw, :]
-            self.acc[yy:yy + rh, xx:xx + rw] += np.nan_to_num(res, nan=0.0, posinf=1.0, neginf=0.0) * win
-            self.wsum[yy:yy + rh, xx:xx + rw] += win
-
-        acc = np.nan_to_num(self.acc, nan=0.0, posinf=1.0, neginf=0.0)
-        wsum = np.nan_to_num(self.wsum, nan=0.0, posinf=1.0, neginf=0.0)
-        out = np.clip(acc / np.maximum(wsum, 1e-6), 0.0, 1.0)
-        out_u8 = (out * 255.0 + 0.5).astype(np.uint8)
+        out_u8 = np.empty((self.th, self.tw, 3), dtype=np.uint8)
+        tiles_total = self.tile_count
+        for ys in self.ysegs:
+            y, sy0, sy1, oy0, oy1 = ys
+            for xs in self.xsegs:
+                x, sx0, sx1, ox0, ox1 = xs
+                t = np.ascontiguousarray(chw[:, y:y + self.T, x:x + self.T][None, ...])
+                if self.is_proxy:
+                    pred = self.proxy.predict({self.in_key: t}, self.state)
+                    out_val = pred[self.out_key] if (self.out_key and self.out_key in pred) else next(iter(pred.values()))
+                    res = np.asarray(out_val)
+                else:
+                    res = np.asarray(self.m.predict({self.in_key: t})[self.out_key])
+                if res.ndim == 4:
+                    res = res[0].transpose(1, 2, 0)
+                res = np.clip(np.nan_to_num(res, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+                rh_full, rw_full = res.shape[0], res.shape[1]
+                kx, ky = rw_full / float(self.T), rh_full / float(self.T)
+                # 源段在模型输出图中的像素范围
+                cx0 = max(0, min(rw_full, int(round((sx0 - x) * kx))))
+                cx1 = max(cx0 + 1, min(rw_full, int(round((sx1 - x) * kx))))
+                cy0 = max(0, min(rh_full, int(round((sy0 - y) * ky))))
+                cy1 = max(cy0 + 1, min(rh_full, int(round((sy1 - y) * ky))))
+                cx1, cy1 = min(cx1, rw_full), min(cy1, rh_full)
+                sub = res[cy0:cy1, cx0:cx1, :3]
+                tw_seg, th_seg = ox1 - ox0, oy1 - oy0
+                if sub.shape[0] != th_seg or sub.shape[1] != tw_seg:
+                    sub_u8 = Image.fromarray((sub * 255.0 + 0.5).astype(np.uint8)).resize((tw_seg, th_seg), Image.Resampling.BILINEAR)
+                    sub_out = np.asarray(sub_u8, dtype=np.uint8)
+                else:
+                    sub_out = (sub * 255.0 + 0.5).astype(np.uint8)
+                out_u8[oy0:oy1, ox0:ox1, :] = sub_out
         return out_u8.tobytes(), tiles_total, tiles_total
 
 
@@ -308,8 +323,15 @@ def main():
         f = args.out_short_edge / max(1, min(w, h))
         sw = (int(round(w * f)) & ~1)
         sh = (int(round(h * f)) & ~1)
+        # 原生尺度映射：模型输入短边 = 目标短边 / 模型倍率，不超过源片短边（不浪费像素推理大图）
+        ideal_in_se = max(32, int(round(args.out_short_edge / float(scale))))
+        in_se = min(min(w, h), ideal_in_se)
+        fi = in_se / float(max(1, min(w, h)))
+        mw = max(2, (int(round(w * fi)) & ~1))
+        mh = max(2, (int(round(h * fi)) & ~1))
     else:
         sw, sh = nsw, nsh
+        mw, mh = w, h
     eff_duration = info["duration"]
     if args.max_duration > 0 and (eff_duration <= 0 or args.max_duration < eff_duration):
         eff_duration = args.max_duration
@@ -326,8 +348,8 @@ def main():
 
     use_gpu = bool(mconf.get("gpu", False))
     log("[模型加载] 正在加载 CoreML 模型到 " + ("Metal GPU ..." if use_gpu else "苹果神经网络引擎 (ANE) ..."))
-    tiler = TiledSuperRes(str(model_path), scale, w, h, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key)
-    log(f"[模型加载] CoreML 模型已就绪（输入 {tiler.in_key} / 输出 {tiler.out_key}），每帧切分为 {len(tiler.coords)} 个 {tiler.T}×{tiler.T} 瓦片推理")
+    tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key, target_w=sw, target_h=sh)
+    log(f"[模型加载] CoreML 模型已就绪（输入 {tiler.in_key} / 输出 {tiler.out_key}），模型输入 {mw}×{mh}，每帧仅 {tiler.tile_count} 个 {tiler.T}×{tiler.T} 瓦片直写目标 {sw}×{sh}")
 
     dec_cmd = [FFMPEG, "-v", "error"]
     if args.max_duration > 0:
@@ -362,16 +384,18 @@ def main():
             if not raw or len(raw) < frame_bytes:
                 break
             t_f0 = time.time()
-            native_rgb, t_done, t_tot = tiler.upscale_rgb_bytes(raw)
-            if (nsw, nsh) != (sw, sh):
-                sr_full_img = Image.frombytes("RGB", (nsw, nsh), native_rgb).resize((sw, sh), Image.Resampling.LANCZOS)
+            frame_img = Image.frombytes("RGB", (w, h), raw)
+            if (mw, mh) != (w, h):
+                model_img = frame_img.resize((mw, mh), Image.Resampling.BILINEAR)
             else:
-                sr_full_img = Image.frombytes("RGB", (sw, sh), native_rgb)
+                model_img = frame_img
+            model_rgb, t_done, t_tot = tiler.upscale_rgb_bytes(model_img.tobytes())
+            sr_full_img = Image.frombytes("RGB", (sw, sh), model_rgb)
             s_soft = min(0.85, max(0.0, args.softening))
             if s_soft > 0.001:
                 # 高斯去边缘白边 + 原图双线性参考回混，消除 Real-ESRGAN 锐化过冲
                 blur_img = sr_full_img.filter(ImageFilter.GaussianBlur(radius=1.05))
-                src_up = Image.frombytes("RGB", (w, h), raw).resize((sw, sh), Image.Resampling.BILINEAR)
+                src_up = frame_img.resize((sw, sh), Image.Resampling.BILINEAR)
                 wb, wo = 0.8 * s_soft, 0.35 * s_soft
                 mix_aux = Image.blend(blur_img, src_up, wo / (wb + wo))
                 out_img = Image.blend(mix_aux, sr_full_img, 1.0 - (wb + wo))

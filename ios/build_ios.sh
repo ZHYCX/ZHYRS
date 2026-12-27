@@ -72,8 +72,8 @@ cat > "$APP/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRS</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.2</string>
-    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleShortVersionString</key><string>1.2.4</string>
+    <key>CFBundleVersion</key><string>7</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -129,7 +129,7 @@ xcrun --sdk "$PLATFORM_DIR" swiftc -O -swift-version 5 -parse-as-library \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libSwiftUIMacros.dylib" \
   -Xfrontend -load-plugin-library -Xfrontend "$PLUGDIR/libObservationMacros.dylib" \
   -framework SwiftUI -framework UIKit -framework Foundation -framework AVFoundation \
-  -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreML \
+  -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreML -framework Accelerate -framework AVKit \
   -framework PhotosUI -framework Photos -framework UniformTypeIdentifiers -framework ActivityKit -framework BackgroundTasks \
   "$ROOT"/Sources/*.swift "$BUILD/ObjCGuard.o" \
   -o "$APP/VideoSRiOS"
@@ -159,8 +159,8 @@ cat > "$EXT_DIR/Info.plist" <<EXPLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRSActivityExtension</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleShortVersionString</key><string>1.2</string>
-    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleShortVersionString</key><string>1.2.4</string>
+    <key>CFBundleVersion</key><string>7</string>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM_NAME</string></array>
     <key>DTPlatformName</key><string>$PLATFORM_DIR</string>
