@@ -103,11 +103,11 @@ struct MaterialZoomSheet: View {
 private struct MainTabLiquidGlassMod: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            content.glassEffect(.regular, in: Capsule())
         } else {
             content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8))
         }
     }
 }
@@ -126,143 +126,76 @@ struct MainTabView: View {
     @Namespace private var mainTabNS
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
     @State private var barDragCenterX: CGFloat? = nil
-    @available(iOS 26.0, *)
-    private var liquidTabBarHStack: some View {
+    @State private var tabLensDragging = false
+    @State private var tabDragX: CGFloat = 0
+    @State private var tabLensStretch: CGFloat = 0
+    @Environment(\.colorScheme) private var tabBarCS
+
+    private var tabLensSpring: Animation { .interpolatingSpring(mass: 0.86, stiffness: 340, damping: 24, initialVelocity: 0) }
+
+    private var tabBarBody: some View {
         GeometryReader { geo in
-            let w = max(1, geo.size.width - 28)
-            let stride = (w - 8) / 5 + 4
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 4) {
+            let innerW = max(1, geo.size.width)
+            let slotW = innerW / 5
+            let lensW = max(24, slotW - 4)
+            let selectedCenter = slotW * (CGFloat(selectedTab) + 0.5)
+            let centerX = tabLensDragging ? tabDragX : selectedCenter
+            ZStack(alignment: .topLeading) {
+                GlassLensView()
+                    .modifier(LiquidStretchLens(x: centerX, y: 26, w: lensW, h: 46, stretchCap: 0.24, stretch: tabLensStretch))
+                    .allowsHitTesting(false)
+                    .animation(tabLensDragging ? nil : tabLensSpring, value: centerX)
+
+                HStack(spacing: 0) {
                     ForEach(0..<5, id: \.self) { idx in
                         let sel = selectedTab == idx
                         Button {
-                            withAnimation(.spring(response: 0.44, dampingFraction: 0.68)) { selectedTab = idx }
+                            withAnimation(tabLensSpring) { selectedTab = idx }
                         } label: {
                             VStack(spacing: 2) {
                                 Image(systemName: tabSpecs[idx].1)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: 17, weight: .semibold))
                                 Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
                             }
                             .foregroundColor(sel ? Color.primary : Color.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .padding(.horizontal, 2)
+                            .onChange(of: selectedTab) { _, _ in
+                    withAnimation(.easeOut(duration: 0.12)) { tabLensStretch = 0.14 }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { tabLensStretch = 0 } }
+                }
+                .frame(width: slotW, height: 52)
                             .contentShape(Capsule())
                         }
                         .buttonStyle(CleanPressStyle())
-                        .modifier(IOSLiquidLensMod(selected: sel && barDragCenterX == nil, ns: mainTabNS, lensID: "iosBottomLiquidLens"))
                     }
                 }
             }
-            .overlay(alignment: .topLeading) {
-                if let dx = barDragCenterX {
-                    GlassLensView()
-                        .frame(width: stride - 6, height: 52)
-                        .offset(x: dx - (stride - 6) / 2, y: 5)
-                        .allowsHitTesting(false)
-                }
-            }
-            .simultaneousGesture(bottomLongPressDrag(stride: stride))
-            .highPriorityGesture(bottomDirectDrag(stride: stride))
-        }
-        .frame(height: 68)
-        .padding(5)
-        .modifier(MainTabLiquidGlassMod())
-        .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
-        .padding(.horizontal, 14)
-        .padding(.bottom, 4)
-    }
-
-    private var tabBarBody: some View {
-        Group {
-            if #available(iOS 26.0, *), !lowPowerUI {
-                liquidTabBarHStack
-            } else {
-                tabBarHStack
-            }
-        }
-    }
-
-    private var tabBarHStack: some View {
-        GeometryReader { geo in
-            let w = max(1, geo.size.width - 28)
-            let stride = (w - 12) / 5 + 4
-            HStack(spacing: 4) {
-                ForEach(0..<5, id: \.self) { idx in
-                    let sel = selectedTab == idx
-                    Button {
-                        withAnimation(VSRAnim.bouncy) { selectedTab = idx }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: tabSpecs[idx].1)
-                                .font(.system(size: 16, weight: .semibold))
-                            Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundColor(sel ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .contentShape(Capsule())
+            .frame(width: innerW, height: 52)
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+                    .onChanged { g in
+                        let minX = slotW * 0.5
+                        let maxX = max(minX, innerW - slotW * 0.5)
+                        tabLensDragging = true
+                        tabDragX = min(maxX, max(minX, g.location.x))
+                        let idx = max(0, min(4, Int(g.location.x / max(1, slotW))))
+                        if idx != selectedTab { selectedTab = idx }
                     }
-                    .buttonStyle(CleanPressStyle())
-                }
-            }
-            .overlay(alignment: .topLeading) {
-                if let dx = barDragCenterX {
-                    GlassLensView()
-                        .frame(width: stride - 4, height: 54)
-                        .offset(x: dx - (stride - 4) / 2, y: 6)
-                        .allowsHitTesting(false)
-                } else {
-                    GlassLensView()
-                        .frame(width: stride - 4, height: 54)
-                        .offset(x: 6 + CGFloat(selectedTab) * stride, y: 6)
-                        .allowsHitTesting(false)
-                        .animation(VSRAnim.bouncy, value: selectedTab)
-                }
-            }
-            .simultaneousGesture(bottomLongPressDrag(stride: stride))
-            .highPriorityGesture(bottomDirectDrag(stride: stride))
+                    .onEnded { _ in
+                        withAnimation(tabLensSpring) { tabLensDragging = false }
+                    }
+            )
         }
-        .frame(height: 68)
-        .padding(6)
-        .modifier(MainTabLiquidGlassMod())
-        .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
+        .frame(height: 52)
+        .padding(4)
+        .background(
+            Capsule()
+                .fill(tabBarCS == .dark ? Color(white: 0.10) : Color(white: 0.955))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8))
+        )
+        .shadow(color: Color.black.opacity(tabBarCS == .dark ? 0.4 : 0.08), radius: 18, x: 0, y: 6)
         .padding(.horizontal, 14)
         .padding(.bottom, 4)
-    }
-
-    private func updateBottomDrag(x: CGFloat, stride: CGFloat) {
-        let cx0 = 6 + (stride - 4) / 2
-        barDragCenterX = max(cx0, min(cx0 + 4 * stride, x))
-        let idx = max(0, min(4, Int(((x - 6) / max(1, stride)).rounded(.down))))
-        if idx != selectedTab {
-            withAnimation(VSRAnim.bouncy) { selectedTab = idx }
-        }
-    }
-
-    private func finishBottomDrag() {
-        guard barDragCenterX != nil else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            withAnimation(VSRAnim.bouncy) { barDragCenterX = nil }
-        }
-    }
-
-    private func bottomLongPressDrag(stride: CGFloat) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.2).sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
-            .onChanged { val in
-                if case .second(true, let opt) = val, let d = opt {
-                    updateBottomDrag(x: d.location.x, stride: stride)
-                }
-            }
-            .onEnded { _ in finishBottomDrag() }
-    }
-
-    private func bottomDirectDrag(stride: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .onChanged { g in
-                if abs(g.translation.width) > 8 { updateBottomDrag(x: g.location.x, stride: stride) }
-            }
-            .onEnded { _ in finishBottomDrag() }
     }
 
     private let tabSpecs: [(String, String)] = [
@@ -273,12 +206,9 @@ struct MainTabView: View {
         let active = selectedTab == tag
         content()
             .opacity(active ? 1 : 0)
-            .scaleEffect(active ? 1.0 : 0.93)
-            .offset(y: active ? 0 : 22)
             .allowsHitTesting(active)
             .accessibilityHidden(!active)
-            .zIndex(active ? 1 : 0)
-            .animation(VSRAnim.tabSwitch, value: selectedTab)
+            .animation(.easeOut(duration: 0.18), value: selectedTab)
     }
 
     var body: some View {
@@ -400,7 +330,6 @@ struct InterpolationTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
-                            Text("补帧").font(.subheadline).foregroundColor(.secondary)
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -483,7 +412,7 @@ struct InterpolationTabView: View {
                                     Button("极致光流模型（最慢）") { flowModelId = "ultra" }
                                 } label: {
                                     HStack {
-                                        Text(flowModelTitle).font(.caption.weight(.semibold)).lineLimit(1)
+                                        Text(flowModelTitle).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
                                         Spacer()
                                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
                                     }.padding(.horizontal, 10).padding(.vertical, 7).cleanLiquidButton()
@@ -513,10 +442,11 @@ struct InterpolationTabView: View {
                         Button {
                             if isRunning { interp?.cancel(); lifecycle.cancelCurrent() } else { startInterp() }
                         } label: {
+                            let canStart = inputURL != nil && !otherTaskRunning
                             Text(isRunning ? "停止补帧" : (otherTaskRunning ? "其他任务进行中…" : "开始补帧"))
-                                .font(.subheadline.weight(.bold)).frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
-                                .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : ((inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
+                                .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 48)
+                                .contentShape(Capsule())
+                                .vsrApplePrimaryGlass(enabled: canStart)
                         }
                         .buttonStyle(CleanPressStyle()).disabled((inputURL == nil || otherTaskRunning) && !isRunning)
 
@@ -553,7 +483,8 @@ struct InterpolationTabView: View {
                     .padding(14).padding(.bottom, 96)
             }
             .background(GlassBackdrop(isRunning: isRunning || otherTaskRunning))
-            .navigationBarTitleDisplayMode(.inline)
+            .vsrBottomSoftEdge()
+            .navigationBarHidden(true)
             .sheet(isPresented: $showAlbumPicker, onDismiss: {
                 if !albumLoadStarted {
                     isImportingVideo = false
@@ -901,7 +832,6 @@ struct ImageUpscaleTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
-                            Text("图片超分").font(.subheadline).foregroundColor(.secondary)
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -998,7 +928,7 @@ struct ImageUpscaleTabView: View {
                                     ForEach(models) { m in Button(m.title) { modelId = m.id } }
                                 } label: {
                                     HStack {
-                                        Text(models.first(where: { $0.id == modelId })?.title ?? "选择模型").font(.caption.weight(.semibold)).lineLimit(1)
+                                        Text(models.first(where: { $0.id == modelId })?.title ?? "选择模型").font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
                                         Spacer()
                                         Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
                                     }.padding(.horizontal, 10).padding(.vertical, 7).cleanLiquidButton()
@@ -1008,10 +938,11 @@ struct ImageUpscaleTabView: View {
                         .disabled(isRunning)
 
                         Button { if isRunning { cancelToken?.cancel(); lifecycle.cancelCurrent() } else { startImageUpscale() } } label: {
+                            let canStart = inputURL != nil && !otherTaskRunning && !isImportingImage
                             Text(isRunning ? "停止超分" : (otherTaskRunning ? "其他任务进行中…" : "开始图片超分"))
-                                .font(.subheadline.weight(.bold)).frame(maxWidth: .infinity).padding(.vertical, 13)
-                                .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
-                                .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : ((inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
+                                .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 48)
+                                .contentShape(Capsule())
+                                .vsrApplePrimaryGlass(enabled: canStart)
                         }
                         .buttonStyle(CleanPressStyle())
                         .disabled((inputURL == nil || isImportingImage || otherTaskRunning) && !isRunning)
@@ -1047,7 +978,8 @@ struct ImageUpscaleTabView: View {
                     .padding(14).padding(.bottom, 96)
             }
             .background(GlassBackdrop(isRunning: isRunning || otherTaskRunning))
-            .navigationBarTitleDisplayMode(.inline)
+            .vsrBottomSoftEdge()
+            .navigationBarHidden(true)
             .sheet(isPresented: $showAlbumPicker, onDismiss: {
                 if !albumLoadStarted {
                     isImportingImage = false
@@ -1266,7 +1198,6 @@ struct SettingsTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
-                            Text("设置").font(.subheadline).foregroundColor(.secondary)
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -1277,9 +1208,9 @@ struct SettingsTabView: View {
                             } label: {
                                 Text(proUnlocked ? "已解锁 Pro ✨" : "解锁 Pro")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(proUnlocked ? .primary : .white)
-                                    .frame(maxWidth: .infinity).frame(height: 36)
-                                    .background(proUnlocked ? Color.primary.opacity(0.08) : Color.primary, in: RoundedRectangle(cornerRadius: 18))
+                                    .frame(maxWidth: .infinity).frame(height: 44)
+                                    .contentShape(Capsule())
+                                    .vsrApplePrimaryGlass(enabled: true)
                             }
                             .buttonStyle(.plain)
                         }
@@ -1330,7 +1261,8 @@ struct SettingsTabView: View {
                     .padding(14).padding(.bottom, 96)
             }
             .background(GlassBackdrop(isRunning: sharedVM.isRunning))
-            .navigationBarTitleDisplayMode(.inline)
+            .vsrBottomSoftEdge()
+            .navigationBarHidden(true)
             .sheet(isPresented: $showMatPreview) { MaterialZoomSheet(image: sharedVM.origImage, title: sharedVM.inputTitle) }
         }
     }

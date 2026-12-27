@@ -68,11 +68,10 @@ struct ComboTabView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         ZhyrsBrandText()
                         Spacer()
-                        Text("补帧超分").font(.subheadline).foregroundColor(.secondary)
                     }
 
                     // 素材卡
@@ -109,7 +108,7 @@ struct ComboTabView: View {
                     }.cleanCard()
 
                     // 超分参数卡
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                             Menu {
@@ -118,12 +117,12 @@ struct ComboTabView: View {
                                 }
                             } label: {
                                 HStack {
-                                    Text(selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1)
+                                    Text(selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
                                     Spacer()
                                     Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
                                 }
                                 .padding(.horizontal, 10).padding(.vertical, 8)
-                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                .cleanLiquidButton()
                             }.buttonStyle(.plain).disabled(isRunning)
                         }
                         HStack(spacing: 8) {
@@ -141,7 +140,7 @@ struct ComboTabView: View {
                     }.cleanCard()
 
                     // 补帧参数卡
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Text("方式").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                             CleanChipGroup(options: [CleanChipOption(id: "mult", title: "按倍率"), CleanChipOption(id: "fps", title: "定帧率")],
@@ -184,13 +183,15 @@ struct ComboTabView: View {
                     }.cleanCard()
 
                     // 执行按钮与进度卡
-                    Button(isRunning ? "停止任务" : (inputURL == nil ? "开始补帧超分（先选视频）" : "开始一键补帧超分")) {
+                    Button {
                         if isRunning { cancelCombo() } else { startCombo() }
+                    } label: {
+                        Text(isRunning ? "停止任务" : (inputURL == nil ? "开始补帧超分（先选视频）" : "开始一键补帧超分"))
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity).frame(height: 48)
+                            .contentShape(Capsule())
+                            .vsrApplePrimaryGlass(enabled: inputURL != nil)
                     }
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.primary)
-                    .frame(maxWidth: .infinity).padding(.vertical, 14)
-                    .background(Capsule().fill(Color.primary.opacity(isRunning || inputURL != nil ? 0.16 : 0.07)))
                     .buttonStyle(CleanPressStyle())
                     .disabled(inputURL == nil && !isRunning)
 
@@ -203,7 +204,7 @@ struct ComboTabView: View {
                         GeometryReader { g in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.primary.opacity(0.08))
-                                Capsule().fill(Color.primary.opacity(0.85)).frame(width: max(0, g.size.width * CGFloat(min(100, max(0, percent))) / 100))
+                                Capsule().fill(Color.primary).frame(width: max(0, g.size.width * CGFloat(min(100, max(0, percent))) / 100))
                             }
                         }.frame(height: 4)
                         Text(statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(2)
@@ -223,8 +224,10 @@ struct ComboTabView: View {
                         }
                     }.cleanCard()
                 }
-                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 18)
+                .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 32)
             }
+            .background(GlassBackdrop(isRunning: isRunning || sharedVM.isRunning))
+            .vsrBottomSoftEdge()
             .navigationBarHidden(true)
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [UTType.movie, UTType.video], allowsMultipleSelection: false) { res in
                 if case .success(let urls) = res, let u = urls.first { importExternalVideo(u) }

@@ -3,6 +3,22 @@ import AppKit
 import UniformTypeIdentifiers
 import ImageIO
 
+/// 速度驱动液态透镜形变（横向拉伸 + 纵向微压，随弹簧插值回弹）
+struct MacLiquidStretchLens: ViewModifier {
+    var x: CGFloat
+    var y: CGFloat
+    var w: CGFloat
+    var h: CGFloat
+    var stretch: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: w, height: h)
+            .scaleEffect(x: 1 + min(0.22, stretch), y: max(0.86, 1 - stretch * 0.45), anchor: .center)
+            .position(x: x, y: y)
+    }
+}
+
 // MARK: - 跨页共享的玻璃基础组件（macOS 26 原生玻璃 + 低版本材质回退）
 
 struct MacBrandText: View {
@@ -52,7 +68,7 @@ struct MacLensCapsule: View {
                     lineWidth: 1.2
                 )
             )
-            .shadow(color: Color.black.opacity(cs == .dark ? 0.38 : 0.13), radius: 6, x: 0, y: 2.5)
+            .shadow(color: Color.black.opacity(cs == .dark ? 0.30 : 0.085), radius: 4.5, x: 0, y: 1.8)
     }
 }
 
@@ -66,8 +82,9 @@ struct MacLiquidLensMod: ViewModifier {
         if #available(macOS 26.0, *) {
             if selected {
                 content
-                    .glassEffect(.regular.tint(Color.primary.opacity(0.12)).interactive(), in: Capsule())
+                    .glassEffect(.regular.interactive(), in: Capsule())
                     .glassEffectID(lensID, in: ns)
+                    .glassEffectTransition(.matchedGeometry)
             } else {
                 content
             }
@@ -81,65 +98,89 @@ struct MacLiquidLensMod: ViewModifier {
 struct MacGlassSegBar<T: Hashable>: View {
     let options: [MacSegOption<T>]
     @Binding var selection: T
-    var minHeight: CGFloat = 30
+    var minHeight: CGFloat = 32
     var fontSize: CGFloat = 12.5
 
-    private var activeIdx: Int { options.firstIndex(where: { $0.value == selection }) ?? -1 }
     @AppStorage("mac_low_power_ui") private var lowPowerUI: Bool = false
-    @Namespace private var liquidNS
-    private var liquidSpring: Animation { .spring(response: 0.44, dampingFraction: 0.68) }
+    @Environment(\.colorScheme) private var cs
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var draggingLens = false
+    @State private var dragX: CGFloat = 0
+    @State private var lensStretch: CGFloat = 0
 
-    var body: some View {
-        Group {
-            if #available(macOS 26.0, *), !lowPowerUI {
-                liquidBody
-            } else {
-                fallbackBody
-            }
+    private var lensSpring: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .interpolatingSpring(mass: 0.86, stiffness: 330, damping: 23, initialVelocity: 0)
+    }
+
+    private func pulseLensStretch() {
+        guard !reduceMotion else { return }
+        withAnimation(.easeOut(duration: 0.12)) { lensStretch = 0.15 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+            withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { lensStretch = 0 }
         }
     }
 
-    @available(macOS 26.0, *)
-    private var liquidBody: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 4) {
-                ForEach(options) { opt in
-                    let sel = selection == opt.value
-                    Button {
-                        withAnimation(liquidSpring) { selection = opt.value }
-                    } label: {
-                        Text(opt.title)
-                            .font(.system(size: fontSize, weight: sel ? .semibold : .medium))
-                            .foregroundColor(sel ? Color.primary : Color.primary.opacity(0.78))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, minHeight: minHeight)
-                            .padding(.horizontal, 6)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .modifier(MacLiquidLensMod(selected: sel, ns: liquidNS, lensID: "segLiquid_\(String(describing: liquidNS))"))
-                }
-            }
-            .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { g in
-                        guard !options.isEmpty, g.location.x > -20 else { return }
-                        let approxW = max(120, CGFloat(options.count) * 110)
-                        let idx = min(options.count - 1, max(0, Int((g.location.x / (approxW / CGFloat(options.count))).rounded(.down))))
-                        if options[idx].value != selection {
-                            withAnimation(liquidSpring) { selection = options[idx].value }
+    var body: some View {
+        GeometryReader { geo in
+            let n = max(1, options.count)
+            let pad: CGFloat = 3
+            let spacing: CGFloat = 2
+            let innerW = max(1, geo.size.width - pad * 2)
+            let slotW = max(16, (innerW - CGFloat(n - 1) * spacing) / CGFloat(n))
+            let strideW = slotW + spacing
+            let selIdx = max(0, options.firstIndex(where: { $0.value == selection }) ?? 0)
+            let slotCenter = pad + slotW * 0.5 + CGFloat(selIdx) * strideW
+            let h = minHeight
+            let centerX = draggingLens ? dragX : slotCenter
+
+            ZStack(alignment: .topLeading) {
+                MacLensCapsule()
+                    .modifier(MacLiquidStretchLens(x: centerX, y: (h + 6) * 0.5, w: max(16, slotW), h: h - 2, stretch: lensStretch))
+                    .allowsHitTesting(false)
+                    .opacity(options.isEmpty ? 0 : 1)
+                    .animation(draggingLens ? nil : lensSpring, value: centerX)
+
+                HStack(spacing: spacing) {
+                    ForEach(options) { opt in
+                        let sel = selection == opt.value
+                        Button {
+                            withAnimation(lensSpring) { selection = opt.value }
+                        } label: {
+                            Text(opt.title)
+                                .font(.system(size: fontSize, weight: sel ? .semibold : .medium))
+                                .foregroundColor(sel ? Color.primary : Color.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .frame(maxWidth: .infinity, minHeight: h)
+                                .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, pad)
+            }
+            .frame(width: geo.size.width, height: h + 6)
+            .contentShape(Capsule())
+            .onChange(of: selection) { _, _ in pulseLensStretch() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+                    .onChanged { g in
+                        guard abs(g.translation.width) >= abs(g.translation.height), !options.isEmpty else { return }
+                        let minX = pad + slotW * 0.5
+                        let maxX = max(minX, geo.size.width - pad - slotW * 0.5)
+                        draggingLens = true
+                        dragX = min(maxX, max(minX, g.location.x))
+                        let rawIdx = Int(((g.location.x - pad - slotW * 0.5) / max(1, strideW)).rounded())
+                        let idx = min(options.count - 1, max(0, rawIdx))
+                        if options[idx].value != selection { selection = options[idx].value }
+                    }
+                    .onEnded { _ in
+                        withAnimation(lensSpring) { draggingLens = false }
                     }
             )
         }
-        .padding(4)
-        .background(
-            Capsule()
-                .fill(.ultraThinMaterial)
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.8))
-        )
-        .frame(minHeight: minHeight + 8)
+        .frame(height: minHeight + 6)
+        .background(Capsule().fill(Color.primary.opacity(cs == .dark ? 0.13 : 0.065)))
         .onAppear { startMorphDemoIfNeeded() }
     }
 
@@ -151,68 +192,9 @@ struct MacGlassSegBar<T: Hashable>: View {
             DispatchQueue.main.async {
                 guard let cur = options.firstIndex(where: { $0.value == selection }) else { return }
                 let next = (cur + 1) % options.count
-                withAnimation(liquidSpring) { selection = options[next].value }
+                withAnimation(lensSpring) { selection = options[next].value }
             }
         }
-    }
-
-    private var fallbackBody: some View {
-        GeometryReader { geo in
-            let trackW = max(1, geo.size.width)
-            let stepW = options.isEmpty ? trackW : (trackW - 8) / CGFloat(options.count)
-            ZStack(alignment: .topLeading) {
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.8))
-                    .frame(width: trackW, height: minHeight + 8)
-
-                if activeIdx >= 0 && !options.isEmpty {
-                    MacLensCapsule()
-                        .frame(width: max(8, stepW - 6), height: minHeight)
-                        .offset(x: 4 + stepW * CGFloat(activeIdx) + 3, y: 4)
-                        .allowsHitTesting(false)
-                        .animation(.spring(response: 0.34, dampingFraction: 0.74), value: selection)
-                        .animation(.spring(response: 0.34, dampingFraction: 0.74), value: trackW)
-                }
-
-                HStack(spacing: 0) {
-                    ForEach(options) { opt in
-                        let sel = selection == opt.value
-                        Button {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.74)) {
-                                selection = opt.value
-                            }
-                        } label: {
-                            Text(opt.title)
-                                .font(.system(size: fontSize, weight: sel ? .semibold : .medium))
-                                .foregroundColor(sel ? Color.primary : Color.primary.opacity(0.72))
-                                .lineLimit(1)
-                                .frame(width: stepW, height: minHeight)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .frame(width: max(1, trackW - 8), height: minHeight, alignment: .leading)
-                .offset(x: 4, y: 4)
-            }
-            .frame(width: trackW, height: minHeight + 8)
-            .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { g in
-                        guard !options.isEmpty else { return }
-                        let raw = (g.location.x - 4) / max(1, stepW)
-                        let idx = min(options.count - 1, max(0, Int(raw.rounded(.down))))
-                        if options[idx].value != selection {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.74)) {
-                                selection = options[idx].value
-                            }
-                        }
-                    }
-            )
-        }
-        .frame(height: minHeight + 8)
     }
 }
 
@@ -225,6 +207,7 @@ struct GlassRangeSlider: View {
 
     @Environment(\.colorScheme) private var cs
     @Environment(\.isEnabled) private var isEnabled
+    @AppStorage("mac_low_power_ui") private var lowPowerUI: Bool = false
 
     private var fraction: CGFloat {
         let span = max(0.0001, range.upperBound - range.lowerBound)
@@ -234,37 +217,21 @@ struct GlassRangeSlider: View {
     var body: some View {
         GeometryReader { geo in
             let w = max(1, geo.size.width)
-            let inset: CGFloat = 13
+            let inset: CGFloat = 14
             let usable = max(1, w - inset * 2)
             let cx = inset + usable * fraction
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(.ultraThinMaterial)
-                    .frame(height: 14)
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(cs == .dark ? 0.22 : 0.13), lineWidth: 0.8))
-                    .shadow(color: Color.black.opacity(cs == .dark ? 0.3 : 0.10), radius: 2, x: 0, y: 1)
+                    .fill(Color.primary.opacity(cs == .dark ? 0.22 : 0.12))
+                    .frame(height: 5)
 
                 Capsule()
-                    .fill(Color.primary.opacity(cs == .dark ? 0.34 : 0.20))
-                    .frame(width: max(14, cx), height: 14)
-                    .mask(Capsule().frame(height: 14))
+                    .fill(Color.primary)
+                    .frame(width: max(3, cx), height: 5)
 
-                ZStack {
-                    Circle().fill(.ultraThinMaterial)
-                    Circle().fill(
-                        LinearGradient(colors: [Color.white.opacity(cs == .dark ? 0.72 : 0.94), Color.white.opacity(cs == .dark ? 0.22 : 0.40), Color.white.opacity(cs == .dark ? 0.10 : 0.18)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
-                    Circle().strokeBorder(
-                        LinearGradient(colors: [Color.white.opacity(0.95), Color.white.opacity(0.25), Color.white.opacity(0.75)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        lineWidth: 1.2
-                    )
-                    Circle().fill(Color.white.opacity(0.92)).frame(width: 4.5, height: 4.5).offset(x: -5, y: -5)
-                }
-                .frame(width: 24, height: 24)
-                .shadow(color: Color.black.opacity(cs == .dark ? 0.45 : 0.24), radius: 3, x: 0, y: 2)
-                .offset(x: cx - 12)
+                sliderThumb
+                    .frame(width: 26, height: 26)
+                    .offset(x: cx - 13)
             }
             .frame(height: 32, alignment: .center)
             .contentShape(Rectangle())
@@ -285,26 +252,35 @@ struct GlassRangeSlider: View {
             )
         }
         .frame(height: 32)
-        .opacity(isEnabled ? 1 : 0.5)
-        .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.8), value: value)
+        .opacity(isEnabled ? 1 : 0.45)
+    }
+
+    @ViewBuilder
+    private var sliderThumb: some View {
+        if #available(macOS 26.0, *), !lowPowerUI {
+            Circle()
+                .fill(Color.white.opacity(0.001))
+                .glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            ZStack {
+                Circle().fill(.ultraThinMaterial)
+                Circle().fill(Color.white.opacity(cs == .dark ? 0.28 : 0.55))
+                Circle().strokeBorder(Color.white.opacity(0.85), lineWidth: 1)
+            }
+            .shadow(color: Color.black.opacity(cs == .dark ? 0.4 : 0.16), radius: 4, x: 0, y: 2)
+        }
     }
 }
 
 struct MacGlassCardMod: ViewModifier {
     @AppStorage("mac_low_power_ui") private var lowPower: Bool = false
-    var cornerRadius: CGFloat = 18
+    @Environment(\.colorScheme) private var cs
+    var cornerRadius: CGFloat = 22
     func body(content: Content) -> some View {
         content
-            .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(lowPower ? Color(NSColor.textBackgroundColor) : Color(NSColor.textBackgroundColor).opacity(0.62))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
-            )
-            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 3)
+            .padding(18)
+            .background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(cs == .dark ? Color.black : Color.white))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(cs == .dark ? 0.14 : 0.09), lineWidth: 1))
     }
 }
 
@@ -314,19 +290,31 @@ extension View {
 
 struct MacGlassBtnMod: ViewModifier {
     @AppStorage("mac_low_power_ui") private var lowPower: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var cs
     var prominent: Bool = false
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), !lowPower {
-            content
-                .padding(.horizontal, 16).padding(.vertical, 9)
-                .background(Capsule().fill(prominent ? Color.primary : Color.primary.opacity(0.001)))
-                .foregroundColor(prominent ? Color(NSColor.windowBackgroundColor) : Color.primary)
-                .glassEffect(prominent ? .regular.tint(Color.primary).interactive() : .regular.interactive(), in: Capsule())
+        if prominent {
+            let fg: Color = cs == .dark ? Color.black : Color.white
+            Group {
+                if #available(macOS 26.0, *), !lowPower {
+                    content
+                        .foregroundColor(fg)
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .glassEffect(Glass.regular.tint(cs == .dark ? Color.white : Color.black).interactive(), in: Capsule())
+                } else {
+                    content
+                        .foregroundColor(fg)
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .background(Capsule().fill(cs == .dark ? Color.white : Color.black))
+                }
+            }
+            .opacity(isEnabled ? 1 : 0.36)
         } else {
             content
+                .foregroundColor(isEnabled ? Color.primary : Color.secondary)
                 .padding(.horizontal, 16).padding(.vertical, 9)
-                .background(Capsule().fill(prominent ? Color.primary : Color.primary.opacity(0.08)))
-                .foregroundColor(prominent ? Color(NSColor.windowBackgroundColor) : Color.primary)
+                .background(Capsule().fill(Color.primary.opacity(isEnabled ? 0.065 : 0.04)))
         }
     }
 }
@@ -336,11 +324,9 @@ extension View {
 }
 
 struct MacPageBackground: View {
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        Color(NSColor.windowBackgroundColor)
-            .overlay(
-                RadialGradient(colors: [Color.primary.opacity(0.04), Color.clear], center: .topLeading, startRadius: 0, endRadius: 700)
-            )
+        (scheme == .dark ? Color.black : Color.white)
             .ignoresSafeArea()
     }
 }

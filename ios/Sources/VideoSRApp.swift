@@ -262,11 +262,7 @@ final class VideoSRViewModel: ObservableObject {
     }
 
     private func scaledShortEdge(mult: Double) -> Int {
-        var w = Double(srcW) * mult, h = Double(srcH) * mult
-        if w * h > 16_000_000 {
-            let k = (16_000_000.0 / (w * h)).squareRoot()
-            w *= k; h *= k
-        }
+        let w = Double(srcW) * mult, h = Double(srcH) * mult
         let shortEdge = Int((min(w, h)).rounded()) & ~1
         return max(2, shortEdge)
     }
@@ -857,20 +853,11 @@ private struct VSRCardGlassMod: ViewModifier {
     let cornerRadius: CGFloat
     let tint: Color?
     let liteCard: Bool
-    @Environment(\.vsrGlassLite) private var lowPower
+    @Environment(\.colorScheme) private var cs
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), !lowPower, !liteCard {
-            if let tint = tint {
-                content.glassEffect(.regular.tint(tint), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            } else {
-                content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            }
-        } else {
-            // 省电/轻量模式：无实时背景折射采样，GPU 开销极低
-            content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.8))
-        }
+        content
+            .background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(cs == .dark ? Color.black : Color.white))
+            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.primary.opacity(cs == .dark ? 0.14 : 0.09), lineWidth: 1))
     }
 }
 
@@ -878,16 +865,12 @@ private struct VSRCapsuleGlassMod: ViewModifier {
     let tint: Color?
     @Environment(\.vsrGlassLite) private var lowPower
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), !lowPower {
-            if let tint = tint {
-                content.glassEffect(.regular.tint(tint).interactive(), in: Capsule())
-            } else {
-                content.glassEffect(.regular.interactive(), in: Capsule())
-            }
+        if let _ = tint, #available(iOS 26.0, *), !lowPower {
+            content.glassEffect(Glass.regular.tint(Color.primary).interactive(), in: Capsule())
+        } else if tint != nil {
+            content.background(Capsule().fill(Color.primary))
         } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8))
+            content.background(Capsule().fill(Color.primary.opacity(0.07)))
         }
     }
 }
@@ -933,18 +916,16 @@ private struct ResolutionCapsuleModifier: ViewModifier {
         if #available(iOS 26.0, *) {
             if isSelected {
                 content
-                    .glassEffect(.regular.tint(Color.primary).interactive(), in: Capsule())
+                    .glassEffect(.regular.interactive(), in: Capsule())
                     .glassEffectID("vsr.activeResolution", in: namespace)
+                    .glassEffectTransition(.matchedGeometry)
             } else {
                 content
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .glassEffectTransition(.materialize)
             }
         } else {
             content
-                .background(Capsule().fill(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial)))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(isSelected ? 0 : 0.08), lineWidth: 0.5))
-                .scaleEffect(isSelected ? 1.03 : 1)
+                .background(Capsule().fill(isSelected ? AnyShapeStyle(Color(.systemBackground)) : AnyShapeStyle(.ultraThinMaterial)))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(isSelected ? 0.12 : 0.08), lineWidth: 0.5))
         }
     }
 }
@@ -955,8 +936,9 @@ private struct DurationThumbModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular.tint(Color.primary).interactive(), in: Capsule())
+                .glassEffect(.regular.interactive(), in: Capsule())
                 .glassEffectID("vsr.activeDuration", in: namespace)
+                .glassEffectTransition(.matchedGeometry)
         } else {
             content
                 .background(Capsule().fill(Color(.systemBackground)))
@@ -967,22 +949,11 @@ private struct DurationThumbModifier: ViewModifier {
 
 private struct ModelCardGlassModifier: ViewModifier {
     let isSelected: Bool
+    @Environment(\.colorScheme) private var cs
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            if isSelected {
-                content
-                    .glassEffect(.regular.tint(Color.primary.opacity(0.14)).interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            } else {
-                content
-                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            }
-        } else {
-            content
-                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial))
-                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(isSelected ? Color.primary.opacity(0.06) : Color.clear))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(isSelected ? Color.primary.opacity(0.85) : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.5 : 0.6))
-                .scaleEffect(isSelected ? 1.0 : 0.995)
-        }
+        content
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(isSelected ? Color.primary.opacity(0.06) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(isSelected ? Color.primary.opacity(0.75) : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.2 : 0.8))
     }
 }
 
@@ -999,54 +970,10 @@ struct GlassBackdrop: View {
     private var animating: Bool { drift && !reduceMotion && bgAnimEnabled && !lowPowerUI && !isRunning && scenePhase == .active }
 
     var body: some View {
-        ZStack {
-            (scheme == .dark ? Color.black : Color(white: 0.955))
-                .ignoresSafeArea()
-
-            if !lowPowerUI {
-            // 左上珍珠高光
-            RadialGradient(
-                colors: scheme == .dark
-                    ? [Color(white: 0.32, opacity: 0.42), Color.clear]
-                    : [Color.white, Color.clear],
-                center: .center, startRadius: 0, endRadius: 260
-            )
-            .frame(width: 540, height: 540)
-            .offset(x: animating ? -90 : -130, y: animating ? -260 : -310)
-            .scaleEffect(animating ? 1.08 : 0.96)
-
-            // 中右银灰雾带
-            RadialGradient(
-                colors: scheme == .dark
-                    ? [Color(white: 0.26, opacity: 0.34), Color.clear]
-                    : [Color(white: 0.80, opacity: 0.50), Color.clear],
-                center: .center, startRadius: 0, endRadius: 240
-            )
-            .frame(width: 480, height: 620)
-            .offset(x: animating ? 125 : 90, y: animating ? 40 : 120)
-            .scaleEffect(animating ? 0.95 : 1.06)
-
-            // 下方柔光斑
-            RadialGradient(
-                colors: scheme == .dark
-                    ? [Color(white: 0.30, opacity: 0.28), Color.clear]
-                    : [Color.white.opacity(0.95), Color.clear],
-                center: .center, startRadius: 0, endRadius: 250
-            )
-            .frame(width: 500, height: 520)
-            .offset(x: animating ? -70 : -30, y: animating ? 320 : 370)
-            .scaleEffect(animating ? 1.05 : 0.94)
-            }
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .animation(
-            animating
-                ? .easeInOut(duration: isRunning ? 20 : 12).repeatForever(autoreverses: true)
-                : .easeOut(duration: 0.6),
-            value: animating
-        )
-        .onAppear { drift = true }
+        (scheme == .dark ? Color.black : Color.white)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .onAppear { drift = true }
     }
 }
 
@@ -1057,14 +984,11 @@ private struct GlassProgressBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.10))
                 Capsule()
-                    .fill(LinearGradient(
-                        colors: [Color.primary.opacity(0.95), Color.primary.opacity(0.72)],
-                        startPoint: .leading, endPoint: .trailing
-                    ))
+                    .fill(LiquidGlassTheme.accent)
                     .frame(width: max(0, min(1, percent / 100)) * geo.size.width)
             }
         }
-        .frame(height: 8)
+        .frame(height: 6)
         .animation(VSRAnim.gentle, value: percent)
     }
 }
@@ -1384,7 +1308,7 @@ struct ContentView: View {
         } label: {
             Text(opt.title)
                 .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                .foregroundColor(isSelected ? Color(.systemBackground) : .primary)
+                .foregroundColor(isSelected ? Color.primary : .secondary)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
@@ -1602,7 +1526,7 @@ struct ContentView: View {
                         }
                     }
                     .padding(4)
-                    .glassEffect(.regular, in: Capsule())
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
             } else {
                 HStack(spacing: 4) {
@@ -1626,7 +1550,7 @@ struct ContentView: View {
         } label: {
             Text(vm.durationTitles[i])
                 .font(.subheadline.weight(selected ? .semibold : .medium))
-                .foregroundColor(selected ? Color(.systemBackground) : .primary)
+                .foregroundColor(selected ? Color.primary : .secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)
                 .contentShape(Capsule())
@@ -1883,7 +1807,7 @@ struct ContentView: View {
 private struct PillBadgeStyle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(Color.primary.opacity(0.06)), in: Capsule())
+            content.glassEffect(.regular, in: Capsule())
         } else {
             content.background(Capsule().fill(Color.primary.opacity(0.07)))
         }
@@ -1895,7 +1819,7 @@ private struct SourceChipStyle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             if tinted {
-                content.glassEffect(.regular.tint(Color.primary.opacity(0.10)).interactive(), in: Capsule())
+                content.background(Capsule().fill(Color.primary.opacity(0.08)))
             } else {
                 content.glassEffect(.regular.interactive(), in: Capsule())
             }
@@ -1951,7 +1875,7 @@ private struct PillGlassIfSelected: ViewModifier {
                     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8))
             } else {
             if #available(iOS 26.0, *) {
-                content.glassEffect(.regular.tint(Color.primary.opacity(0.12)), in: Capsule()).glassEffectID(id, in: ns)
+                content.glassEffect(.regular.interactive(), in: Capsule()).glassEffectID(id, in: ns)
             } else {
                 content.background(Capsule().fill(Color.primary.opacity(0.08)))
             }

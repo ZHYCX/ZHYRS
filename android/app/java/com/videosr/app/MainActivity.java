@@ -166,15 +166,15 @@ public class MainActivity extends Activity {
         int nightFlag = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         isNight = appMode == 1 ? false : (appMode == 2 ? true : (nightFlag == Configuration.UI_MODE_NIGHT_YES));
         if (isNight) {
-            BG = Color.parseColor("#111113"); CARD = Color.parseColor("#1C1C1E");
-            TEXT = Color.parseColor("#F2F2F4"); SUB = Color.parseColor("#9A9AA0");
-            CHIP_BG = Color.parseColor("#2A2A2E"); BORDER = Color.parseColor("#2C2C30");
-            PRIMARY_BG = Color.WHITE; PRIMARY_TEXT = Color.BLACK;
+            BG = Color.parseColor("#000000"); CARD = Color.parseColor("#000000");
+            TEXT = Color.parseColor("#FFFFFF"); SUB = Color.parseColor("#8E8E93");
+            CHIP_BG = Color.parseColor("#1A1A1E"); BORDER = Color.parseColor("#2EFFFFFF");
+            PRIMARY_BG = Color.parseColor("#FFFFFF"); PRIMARY_TEXT = Color.BLACK;
         } else {
-            BG = Color.parseColor("#F3F3F5"); CARD = Color.parseColor("#FFFFFF");
-            TEXT = Color.parseColor("#141416"); SUB = Color.parseColor("#7A7A80");
-            CHIP_BG = Color.parseColor("#F0F0F2"); BORDER = Color.parseColor("#E4E4E8");
-            PRIMARY_BG = Color.BLACK; PRIMARY_TEXT = Color.WHITE;
+            BG = Color.parseColor("#FFFFFF"); CARD = Color.parseColor("#FFFFFF");
+            TEXT = Color.parseColor("#111111"); SUB = Color.parseColor("#6E6E73");
+            CHIP_BG = Color.parseColor("#F2F2F7"); BORDER = Color.parseColor("#1A000000");
+            PRIMARY_BG = Color.parseColor("#111111"); PRIMARY_TEXT = Color.WHITE;
         }
         VideoProcessor.forceCpu = prefs.getBoolean("force_cpu", VideoProcessor.hadUncleanRun(this));
 
@@ -188,17 +188,17 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+        root.setBackground(new GlassDrawable.AmbientBackgroundDrawable(isNight));
 
         pageContainer = new FrameLayout(this);
         root.addView(pageContainer, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        // 底部四菜单：图标+文字圆角悬浮底栏 + Q 弹滑动高亮胶囊（与 iOS 底栏观感同步）
+        // 悬浮通透玻璃底栏 + 官方无色玻璃透镜（Q 弹拖尾保留）
         FrameLayout tabFrame = new FrameLayout(this);
         tabFrame.setBackground(new GlassWidgets.GlassTrackBgDrawable(isNight));
-        tabFrame.setElevation(dp(10));
-        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(-1, dp(66));
-        tbLp.setMargins(dp(12), dp(4), dp(12), dp(10));
+        tabFrame.setElevation(dp(4));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(-1, dp(68));
+        tbLp.setMargins(dp(12), dp(4), dp(12), dp(12));
         tabFrame.setLayoutParams(tbLp);
         tabBarFrame = tabFrame;
 
@@ -253,6 +253,10 @@ public class MainActivity extends Activity {
 
         // 恢复上次选择的素材与设置
         restoreSavedState();
+        styleMainBtn(srStartBtn, srVideoUri != null || srDirectFile != null, false);
+        styleMainBtn(intStartBtn, intVideoUri != null || intDirectFile != null, false);
+        styleMainBtn(comboStartBtn, comboVideoUri != null || comboDirectFile != null, false);
+        styleMainBtn(imgStartBtn, imgUri != null && imgOrigP != null, false);
 
         int startTab = getIntent() != null ? getIntent().getIntExtra("tab", 0) : 0;
         switchTab(startTab);
@@ -279,7 +283,16 @@ public class MainActivity extends Activity {
     }
 
     private GradientDrawable chipBg(boolean selected) {
-        return bg(selected ? PRIMARY_BG : (isNight ? 0x1AFFFFFF : 0x0F000000), 18, 0);
+        return bg(selected ? PRIMARY_BG : (isNight ? 0x20FFFFFF : 0x44FFFFFF), 20, selected ? 0 : BORDER);
+    }
+
+    private int glassMode() { return prefs != null ? prefs.getInt("glass_mode", 0) : 0; }
+
+    private android.graphics.drawable.Drawable chipDrawable(boolean selected) {
+        int mode = glassMode();
+        if (mode == 2) return chipBg(selected);
+        if (selected) return new GlassDrawable(isNight, false, true, 0, 20f);
+        return new GlassDrawable(isNight, false, false, mode, 20f);
     }
 
     private TextView tv(String text, float sp, int color, boolean bold) {
@@ -294,10 +307,11 @@ public class MainActivity extends Activity {
     private LinearLayout cleanCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(12), dp(11), dp(12), dp(11));
-        card.setBackground(bg(CARD, 20, BORDER));
+        card.setPadding(dp(14), dp(13), dp(14), dp(13));
+        int mode = glassMode();
+        card.setBackground(mode == 2 ? bg(isNight ? 0xFF000000 : 0xFFFFFFFF, 22, isNight ? 0x2EFFFFFF : 0x1A000000) : new GlassDrawable(isNight, true, false, mode, 22f));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(dp(14), 0, dp(14), dp(9));
+        lp.setMargins(dp(14), 0, dp(14), dp(11));
         card.setLayoutParams(lp);
         return card;
     }
@@ -328,10 +342,10 @@ public class MainActivity extends Activity {
     }
 
     private TextView cleanChip(String label, boolean sel, View.OnClickListener l) {
-        TextView t = tv(label, 12, sel ? PRIMARY_TEXT : TEXT, sel);
+        TextView t = tv(label, 12, TEXT, sel);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(2), 0, dp(2), 0);
-        t.setBackground(chipBg(sel));
+        t.setBackground(chipDrawable(sel));
         GlassWidgets.markChip(t, sel);
         t.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 1f));
         t.setOnClickListener(l);
@@ -349,14 +363,12 @@ public class MainActivity extends Activity {
         Object prev = t.getTag();
         boolean changed = (prev instanceof Boolean) && ((Boolean) prev) != sel;
         t.setTag(sel);
-        t.setBackground(chipBg(sel));
-        t.setTextColor(sel ? PRIMARY_TEXT : TEXT);
+        t.setBackground(chipDrawable(sel));
+        t.setTextColor(TEXT);
         t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         t.animate().cancel();
         if (sel && changed) {
-            t.setScaleX(0.85f); t.setScaleY(0.85f);
-            t.animate().scaleX(1f).scaleY(1f).setDuration(520)
-                    .setInterpolator(Q_SPRING).start();
+            t.setScaleX(1f); t.setScaleY(1f);
         } else {
             t.setScaleX(1f); t.setScaleY(1f);
         }
@@ -367,24 +379,33 @@ public class MainActivity extends Activity {
             int action = event.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 view.animate().cancel();
-                view.animate().scaleX(0.92f).scaleY(0.92f).setDuration(110).start();
+                view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(100).setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
             } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
                 view.animate().cancel();
-                view.animate().scaleX(1f).scaleY(1f).setDuration(520)
-                        .setInterpolator(Q_SPRING).start();
+                view.animate().scaleX(1f).scaleY(1f).setDuration(240)
+                        .setInterpolator(new android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start();
             }
             return false; // 不拦截点击事件
         });
     }
 
     private void styleMainBtn(Button b, boolean enabled, boolean runningState) {
+        b.setElevation(0);
         if (runningState) {
-            b.setTextColor(TEXT); b.setBackground(bg(isNight ? 0x22FFFFFF : 0x14000000, 24, 0));
+            b.setTextColor(0xFFFF3B30);
+            b.setBackground(bg(isNight ? 0xFF1A1A1E : 0xFFF2F2F7, 24, isNight ? 0x2EFFFFFF : 0x14000000));
         } else if (enabled) {
-            b.setTextColor(PRIMARY_TEXT); b.setBackground(bg(PRIMARY_BG, 24, 0));
+            b.setTextColor(isNight ? 0xFF111111 : Color.WHITE);
+            GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    isNight ? new int[]{0xFFFFFFFF, 0xFFEDEDF0} : new int[]{0xFF262628, 0xFF111113});
+            g.setCornerRadius(dp(24));
+            g.setStroke(dp(1), isNight ? 0x4DFFFFFF : 0x26000000);
+            b.setBackground(g);
         } else {
-            b.setTextColor(SUB); b.setBackground(bg(isNight ? 0x14FFFFFF : 0x0A000000, 24, 0));
+            b.setTextColor(SUB);
+            b.setBackground(bg(isNight ? 0xFF16161A : 0xFFF2F2F7, 24, isNight ? 0x1FFFFFFF : 0x0D000000));
         }
+        b.invalidate();
     }
 
     private Button mainBtn(String label) {
@@ -394,8 +415,8 @@ public class MainActivity extends Activity {
         b.setAllCaps(false);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setPadding(0, 0, 0, 0);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(46));
-        lp.setMargins(dp(14), dp(1), dp(14), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(50));
+        lp.setMargins(dp(14), dp(4), dp(14), dp(12));
         b.setLayoutParams(lp);
         styleMainBtn(b, true, false);
         attachPressAnim(b);
@@ -406,15 +427,14 @@ public class MainActivity extends Activity {
         LinearLayout h = new LinearLayout(this);
         h.setOrientation(LinearLayout.HORIZONTAL);
         h.setGravity(Gravity.CENTER_VERTICAL);
-        TextView t = tv(prefs.getBoolean("pro_unlocked", false) ? "ZHYRsPro" : "ZHYRS", 24, TEXT, true);
+        TextView t = tv(prefs.getBoolean("pro_unlocked", false) ? "ZHYRsPro" : "ZHYRS", 28, TEXT, true);
+        t.setTypeface(Typeface.create("sans-serif-rounded", Typeface.BOLD));
         brandTvs.add(t);
         h.addView(t);
-        TextView r = tv(rightText, 13, SUB, false);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, -2, 1f);
-        r.setGravity(Gravity.RIGHT);
-        h.addView(r, rlp);
+        View spacer = new View(this);
+        h.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(dp(16), dp(8), dp(16), dp(10));
+        lp.setMargins(dp(14), dp(6), dp(14), dp(12));
         h.setLayoutParams(lp);
         root.addView(h);
     }
@@ -432,25 +452,26 @@ public class MainActivity extends Activity {
         currentTab = Math.max(0, Math.min(TAB_COUNT - 1, idx));
         for (int i = 0; i < TAB_COUNT; i++) {
             boolean show = i == currentTab;
-            pages[i].setVisibility(show ? View.VISIBLE : View.GONE);
             styleTabItem(i, show);
             pages[i].animate().cancel();
+            pages[i].setTranslationY(0f);
+            pages[i].setScaleX(1f);
+            pages[i].setScaleY(1f);
             if (!show) {
-                pages[i].setAlpha(1f); pages[i].setTranslationY(0f); pages[i].setScaleX(1f); pages[i].setScaleY(1f);
+                pages[i].setAlpha(1f);
+                pages[i].setVisibility(View.GONE);
             } else if (i != prev && pageContainer.getWindowToken() != null) {
                 pages[i].setAlpha(0f);
-                pages[i].setTranslationY(dp(34));
-                pages[i].setScaleX(0.92f);
-                pages[i].setScaleY(0.92f);
-                pages[i].animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setDuration(540)
-                        .setInterpolator(Q_SPRING).start();
+                pages[i].setVisibility(View.VISIBLE);
+                pages[i].bringToFront();
+                pages[i].animate().alpha(1f).setDuration(180)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
             } else {
                 pages[i].setAlpha(1f);
-                pages[i].setTranslationY(0f);
-                pages[i].setScaleX(1f);
-                pages[i].setScaleY(1f);
+                pages[i].setVisibility(View.VISIBLE);
             }
         }
+        if (tabBarFrame != null) tabBarFrame.bringToFront();
         if (tabRow != null && tabPill != null) {
             int single = (tabRow.getWidth() - dp(12)) / TAB_COUNT;
             if (single > 0) {
@@ -459,15 +480,15 @@ public class MainActivity extends Activity {
                 if (tabStretchAnim != null) tabStretchAnim.cancel();
                 tabPill.setPivotX(tabPill.getWidth() * 0.5f);
                 tabPill.setPivotY(tabPill.getHeight() * 0.5f);
-                tabPill.animate().translationX(toX).setDuration(520).setInterpolator(Q_SPRING).start();
+                tabPill.animate().translationX(toX).setDuration(300).setInterpolator(new android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start();
                 android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(0f, 1f);
-                va.setDuration(540);
+                va.setDuration(300);
                 va.setInterpolator(Q_SPRING);
                 va.addUpdateListener(animation -> {
                     float f = (float) animation.getAnimatedValue();
                     float env = (float) Math.sin(Math.min(1.0, Math.max(0.0, f)) * Math.PI);
-                    float sx = 1f + 0.34f * env;
-                    float sy = 1f - 0.07f * env;
+                    float sx = 1f + 0.18f * env;
+                    float sy = 1f - 0.04f * env;
                     tabPill.setScaleX(sx);
                     tabPill.setScaleY(sy);
                 });
@@ -709,7 +730,7 @@ public class MainActivity extends Activity {
         srModelTv = tv(modelItems.get(0)[2], 12, TEXT, true);
         srModelTv.setGravity(Gravity.CENTER_VERTICAL);
         srModelTv.setPadding(dp(10), 0, dp(10), 0);
-        srModelTv.setBackground(chipBg(false));
+        srModelTv.setBackground(chipDrawable(false));
         srModelTv.setOnClickListener(v -> { if (!running) showModelSelectDialog(false); });
         mRow.addView(srModelTv, new LinearLayout.LayoutParams(0, dp(34), 1f));
         TextView manageTv = tv("管理", 12, SUB, false);
@@ -957,7 +978,7 @@ public class MainActivity extends Activity {
 
     private int scaledSE(double mult) {
         double w = srSrcW * mult, h = srSrcH * mult;
-        if (w * h > 16_000_000.0) { double k = Math.sqrt(16_000_000.0 / (w * h)); w *= k; h *= k; }
+        // 铁律：只做分辨率提示，绝不自动缩小目标尺寸
         return Math.max(2, ((int) Math.round(Math.min(w, h))) & ~1);
     }
 
@@ -986,8 +1007,9 @@ public class MainActivity extends Activity {
         b.setTextSize(12);
         b.setAllCaps(false);
         b.setTextColor(TEXT);
-        b.setBackground(bg(isNight ? 0x14FFFFFF : 0x0F000000, 18, 0));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(34));
+        b.setElevation(0);
+        b.setBackground(glassMode() == 2 ? bg(isNight ? 0x14FFFFFF : 0x0F000000, 19, 0) : new GlassDrawable(isNight, false, false, glassMode(), 19f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(36));
         b.setLayoutParams(lp);
         b.setOnClickListener(l);
         attachPressAnim(b);
@@ -1728,7 +1750,7 @@ public class MainActivity extends Activity {
         imgModelTv = tv(BUILTIN_MODELS[0][2], 12, TEXT, true);
         imgModelTv.setGravity(Gravity.CENTER_VERTICAL);
         imgModelTv.setPadding(dp(10), 0, dp(10), 0);
-        imgModelTv.setBackground(chipBg(false));
+        imgModelTv.setBackground(chipDrawable(false));
         imgModelTv.setOnClickListener(v -> { if (!imgRunning) showModelSelectDialog(true); });
         mRow.addView(imgModelTv, new LinearLayout.LayoutParams(-1, dp(32)));
         addParamRow(pc, "模型", mRow);
@@ -1808,6 +1830,11 @@ public class MainActivity extends Activity {
     private void applyGlassSeeks(View v) {
         if (v instanceof android.widget.SeekBar) {
             GlassWidgets.styleSeekBar((android.widget.SeekBar) v, isNight);
+        } else if (v instanceof android.widget.ProgressBar) {
+            android.widget.ProgressBar pb = (android.widget.ProgressBar) v;
+            pb.setProgressTintList(android.content.res.ColorStateList.valueOf(PRIMARY_BG));
+            pb.setSecondaryProgressTintList(android.content.res.ColorStateList.valueOf(PRIMARY_BG));
+            pb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(isNight ? 0x26FFFFFF : 0x18000000));
         } else if (v instanceof android.view.ViewGroup) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) applyGlassSeeks(g.getChildAt(i));
@@ -2008,7 +2035,7 @@ public class MainActivity extends Activity {
         proBtn = new Button(this);
         proBtn.setAllCaps(false);
         proBtn.setText(prefs.getBoolean("pro_unlocked", false) ? "已解锁 Pro ✨" : "解锁 Pro");
-        styleMainBtn(proBtn, true, prefs.getBoolean("pro_unlocked", false));
+        styleMainBtn(proBtn, true, false);
         attachPressAnim(proBtn);
         proBtn.setOnClickListener(v -> showProPrank());
         pcPro.addView(proBtn, new LinearLayout.LayoutParams(-1, dp(46)));
@@ -2425,7 +2452,7 @@ public class MainActivity extends Activity {
     private void unlockProNow() {
         prefs.edit().putBoolean("pro_unlocked", true).apply();
         for (TextView tv : brandTvs) tv.setText("ZHYRsPro");
-        if (proBtn != null) { proBtn.setText("已解锁 Pro ✨"); styleMainBtn(proBtn, true, true); }
+        if (proBtn != null) { proBtn.setText("已解锁 Pro ✨"); styleMainBtn(proBtn, true, false); }
         if (proSubTv != null) proSubTv.setText("已永久解锁 · 朋友内部价 ¥0（免费）");
         toast("已自动解锁 Pro，软件名变为 ZHYRsPro");
     }
@@ -2438,7 +2465,7 @@ public class MainActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(12), dp(4), dp(8), dp(4));
-        bar.setBackground(chipBg(false));
+        bar.setBackground(chipDrawable(false));
 
         TextView lbl = tv("对比", 11, SUB, true);
         bar.addView(lbl, new LinearLayout.LayoutParams(dp(30), dp(30)));
@@ -2665,7 +2692,7 @@ public class MainActivity extends Activity {
         comboModelTv = tv(comboModelTitle, 12, TEXT, true);
         comboModelTv.setGravity(Gravity.CENTER_VERTICAL);
         comboModelTv.setPadding(dp(10), 0, dp(10), 0);
-        comboModelTv.setBackground(chipBg(false));
+        comboModelTv.setBackground(chipDrawable(false));
         comboModelTv.setOnClickListener(v -> { if (!comboRunning) showComboModelDialog(); });
         addParamRow(pc, "模型", comboModelTv);
 
@@ -2763,6 +2790,12 @@ public class MainActivity extends Activity {
         });
         addParamRow(pc, "帧率", comboFpsWrap);
         comboFpsRowOuter = (View) comboFpsWrap.getParent();
+        if (comboFpsRowOuter instanceof LinearLayout) {
+            LinearLayout fpsOuter = (LinearLayout) comboFpsRowOuter;
+            fpsOuter.setGravity(Gravity.TOP);
+            View fpsLabel = fpsOuter.getChildAt(0);
+            if (fpsLabel instanceof TextView) fpsLabel.setPadding(0, dp(7), 0, 0);
+        }
 
         LinearLayout mvRow = new LinearLayout(this); mvRow.setGravity(Gravity.CENTER_VERTICAL);
         comboMotionSeek = new android.widget.SeekBar(this);
