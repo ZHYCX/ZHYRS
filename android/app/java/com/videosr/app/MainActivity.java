@@ -121,9 +121,17 @@ public class MainActivity extends Activity {
     private double intSourceFps = 30.0;
     private boolean intRunning = false;
     private LinearLayout intFactorRow, intDurRow, intDoneRow, intModelRow;
-    private TextView intNameTv, intInfoTv, intFpsTv, intStageTv, intPctTv, intStatsTv, intShareBtn, intPlayBtn;
+    private String intFpsMode = "mult";
+    private int intTargetFps = 120, intShortEdge = 0;
+    private LinearLayout intModeRow, intFpsRow, intShortRow, intFpsSeekRow;
+    private LinearLayout intFactorWrap, intFpsWrap, intFpsSeekWrap;
+    private final java.util.List<TextView> brandTvs = new java.util.ArrayList<>();
+    private Button proBtn;
+    private TextView proSubTv;
+    private TextView intNameTv, intInfoTv, intFpsTv, intStageTv, intPctTv, intStatsTv, intShareBtn, intPlayBtn, intFpsSeekTv;
     private Button intStartBtn;
     private ProgressBar intProgress;
+    private android.widget.SeekBar intFpsSeek;
     private ImageView intPreviewIv;
     private Bitmap intThumb = null, intPreviewBmp = null;
     private Uri intOutputUri = null;
@@ -381,7 +389,8 @@ public class MainActivity extends Activity {
         LinearLayout h = new LinearLayout(this);
         h.setOrientation(LinearLayout.HORIZONTAL);
         h.setGravity(Gravity.CENTER_VERTICAL);
-        TextView t = tv("ZHYRS", 24, TEXT, true);
+        TextView t = tv(prefs.getBoolean("pro_unlocked", false) ? "ZHYRsPro" : "ZHYRS", 24, TEXT, true);
+        brandTvs.add(t);
         h.addView(t);
         TextView r = tv(rightText, 13, SUB, false);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -1253,7 +1262,60 @@ public class MainActivity extends Activity {
             @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
             @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
         });
-        addParamRow(pc, "倍率", intFactorRow);
+        intFpsMode = prefs.getString("int_fps_mode", "mult");
+        intTargetFps = prefs.getInt("int_target_fps", 120);
+        intShortEdge = prefs.getInt("int_short_edge", 0);
+
+        intModeRow = new LinearLayout(this); intModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] mLabels = {"按倍率", "定帧率"};
+        for (int i = 0; i < 2; i++) {
+            final String mv = i == 0 ? "mult" : "fps";
+            TextView c = cleanChip(mLabels[i], mv.equals(intFpsMode), v -> {
+                intFpsMode = mv; prefs.edit().putString("int_fps_mode", intFpsMode).apply();
+                refreshIntChips(); updateIntFpsLabel();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            intModeRow.addView(c, lp);
+        }
+
+        intFpsRow = new LinearLayout(this); intFpsRow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] fpsOpts = {60, 90, 120, 144, 240};
+        for (int i = 0; i < fpsOpts.length; i++) {
+            final int fv = fpsOpts[i];
+            TextView c = cleanChip(String.valueOf(fv), Math.abs(intTargetFps - fv) < 1, v -> {
+                intTargetFps = fv; prefs.edit().putInt("int_target_fps", fv).apply();
+                intFpsSeek.setProgress(fv - 24);
+                refreshIntChips(); updateIntFpsLabel();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(4), 0, 0, 0);
+            intFpsRow.addView(c, lp);
+        }
+
+        intFpsSeekRow = new LinearLayout(this); intFpsSeekRow.setGravity(Gravity.CENTER_VERTICAL);
+        intFpsSeek = new android.widget.SeekBar(this);
+        intFpsSeek.setMax(216); // 24..240 fps
+        intFpsSeek.setProgress(intTargetFps - 24);
+        intFpsSeekRow.addView(intFpsSeek, new LinearLayout.LayoutParams(0, -2, 1f));
+        intFpsSeekTv = tv(intTargetFps + "fps", 12, TEXT, true);
+        intFpsSeekTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        intFpsSeekRow.addView(intFpsSeekTv, new LinearLayout.LayoutParams(dp(52), -2));
+        intFpsSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                intTargetFps = progress + 24;
+                intFpsSeekTv.setText(intTargetFps + "fps");
+                refreshIntChips();
+                if (fromUser) { prefs.edit().putInt("int_target_fps", intTargetFps).apply(); updateIntFpsLabel(); }
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
+
+        LinearLayout modeWrap = rowWithLabel("方式", intModeRow); addRowWrap(pc, modeWrap);
+        intFactorWrap = rowWithLabel("倍率", intFactorRow); addRowWrap(pc, intFactorWrap);
+        intFpsWrap = rowWithLabel("帧率", intFpsRow); addRowWrap(pc, intFpsWrap);
+        intFpsSeekWrap = rowWithLabel("微调", intFpsSeekRow); addRowWrap(pc, intFpsSeekWrap);
 
         intDurRow = new LinearLayout(this);
         intDurRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1266,6 +1328,20 @@ public class MainActivity extends Activity {
         }
         addParamRow(pc, "范围", intDurRow);
 
+        intShortRow = new LinearLayout(this); intShortRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] sLabels = {"原生", "1080P", "720P"}; int[] sVals = {0, 1080, 720};
+        for (int i = 0; i < 3; i++) {
+            final int shortVal = sVals[i];
+            TextView c = cleanChip(sLabels[i], intShortEdge == shortVal, v -> {
+                intShortEdge = shortVal; prefs.edit().putInt("int_short_edge", shortVal).apply(); refreshIntChips();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
+            intShortRow.addView(c, lp);
+        }
+        addParamRow(pc, "画质", intShortRow);
+        TextView tipTv = tv("支持 24–240fps 任意目标帧率；大尺寸视频选 1080P 更流畅", 10, SUB, false);
+        tipTv.setPadding(dp(40), 0, 0, 0); pc.addView(tipTv);
         intFpsTv = tv("目标帧率 60.0 fps", 11, SUB, false);
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-1, -2);
         flp.setMargins(0, dp(8), 0, 0);
@@ -1293,7 +1369,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, dp(4));
         pLp.setMargins(0, dp(6), 0, dp(6));
         rc.addView(intProgress, pLp);
-        intStatsTv = tv("支持 1–4 倍帧率补帧", 11, SUB, false);
+        intStatsTv = tv("支持 1–4× 倍率或 24–240fps 定帧率补帧", 11, SUB, false);
         rc.addView(intStatsTv);
         intPreviewIv = new ImageView(this);
         intPreviewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -1322,13 +1398,26 @@ public class MainActivity extends Activity {
         intDoneRow.addView(intPlayBtn); intDoneRow.addView(intShareBtn);
         rc.addView(intDoneRow);
         root.addView(rc);
+        refreshIntFpsVisibility();
         updateIntFpsLabel();
         return sv;
     }
 
+    private void addRowWrap(LinearLayout card, LinearLayout wrap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        if (card.getChildCount() > 0) lp.setMargins(0, dp(8), 0, 0);
+        wrap.setLayoutParams(lp); card.addView(wrap);
+    }
+
     private void refreshIntChips() {
-        for (int i = 0; i < 4; i++) {
+        boolean multMode = !"fps".equals(intFpsMode);
+        if (intFactorWrap != null) intFactorWrap.setVisibility(multMode ? View.VISIBLE : View.GONE);
+        if (intFpsWrap != null) intFpsWrap.setVisibility(multMode ? View.GONE : View.VISIBLE);
+        if (intFpsSeekWrap != null) intFpsSeekWrap.setVisibility(multMode ? View.GONE : View.VISIBLE);
+        if (intFactorRow != null) for (int i = 0; i < intFactorRow.getChildCount(); i++) {
             styleChip((TextView) intFactorRow.getChildAt(i), intFactor == i + 1);
+        }
+        if (intDurRow != null) for (int i = 0; i < intDurRow.getChildCount(); i++) {
             styleChip((TextView) intDurRow.getChildAt(i), intDurIdx == i);
         }
         if (intModelRow != null) {
@@ -1336,11 +1425,36 @@ public class MainActivity extends Activity {
                 styleChip((TextView) intModelRow.getChildAt(i), intModelIdx == i);
             }
         }
+        if (intModeRow != null) {
+            styleChip((TextView) intModeRow.getChildAt(0), multMode);
+            styleChip((TextView) intModeRow.getChildAt(1), !multMode);
+        }
+        if (intFpsRow != null) {
+            int[] opts = {60, 90, 120, 144, 240};
+            for (int i = 0; i < intFpsRow.getChildCount() && i < opts.length; i++) {
+                styleChip((TextView) intFpsRow.getChildAt(i), intTargetFps == opts[i]);
+            }
+        }
+        if (intShortRow != null) {
+            int[] vals = {0, 1080, 720};
+            for (int i = 0; i < intShortRow.getChildCount() && i < vals.length; i++) {
+                styleChip((TextView) intShortRow.getChildAt(i), intShortEdge == vals[i]);
+            }
+        }
+        refreshIntFpsVisibility();
+    }
+
+    private void refreshIntFpsVisibility() {
+        boolean multMode = !"fps".equals(intFpsMode);
+        if (intFactorWrap != null) intFactorWrap.setVisibility(multMode ? View.VISIBLE : View.GONE);
+        if (intFpsWrap != null) intFpsWrap.setVisibility(multMode ? View.GONE : View.VISIBLE);
+        if (intFpsSeekWrap != null) intFpsSeekWrap.setVisibility(multMode ? View.GONE : View.VISIBLE);
     }
 
     private void updateIntFpsLabel() {
-        double target = intFactor == 1 ? intSourceFps : Math.min(120, intSourceFps * intFactor);
-        intFpsTv.setText(String.format(Locale.US, "目标帧率 %.1f fps（原 %.1f fps）", target, intSourceFps));
+        double target = "fps".equals(intFpsMode) ? (double) intTargetFps : (intFactor == 1 ? intSourceFps : Math.min(240, intSourceFps * intFactor));
+        if (intFpsTv != null) intFpsTv.setText(String.format(Locale.US, "目标帧率 %.1f fps（原 %.1f fps）", target, intSourceFps));
+        if (intFpsSeekTv != null) intFpsSeekTv.setText(intTargetFps + "fps");
     }
 
     private void adoptInterpUri(final Uri uri) {
@@ -1434,11 +1548,13 @@ public class MainActivity extends Activity {
         final int factor = intFactor;
         final int modelProfile = intModelIdx;
         final int motionPct = (int) Math.round(intMotionStrength * 100);
+        final double fpsOverride = "fps".equals(intFpsMode) ? (double) intTargetFps : 0.0;
+        final int shortEdgeSel = intShortEdge;
         new Thread(() -> {
             try {
                 final File f = intDirectFile != null ? intDirectFile : new File(VideoProcessor.findVideoPath(this, intVideoUri));
                 final String base = intDirectFile != null ? f.getName().replaceAll("\\.[^.]+$", "") : intBaseName;
-                FrameInterpProcessor.run(this, f, base, factor, maxDur, modelProfile, motionPct, new VideoProcessor.Callback() {
+                FrameInterpProcessor.run(this, f, base, factor, maxDur, modelProfile, motionPct, fpsOverride, shortEdgeSel, new VideoProcessor.Callback() {
                     @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
                     @Override public void onProgress(double pct, int done, int total, double fps, double eta, long el, String stg) {
                         runOnUiThread(() -> {
@@ -1763,6 +1879,21 @@ public class MainActivity extends Activity {
         sv.addView(root);
         headerRow(root, "设置");
 
+        // ZHYRS Pro（彩蛋解锁）
+        LinearLayout pcPro = cleanCard();
+        pcPro.addView(cardLabel("ZHYRS Pro"));
+        proSubTv = tv(prefs.getBoolean("pro_unlocked", false) ? "已永久解锁 · 朋友内部价 ¥0（免费）" : "专业画质加速 · 至尊会员专属特权（大概）", 12, SUB, false);
+        proSubTv.setPadding(0, 0, 0, dp(10));
+        pcPro.addView(proSubTv);
+        proBtn = new Button(this);
+        proBtn.setAllCaps(false);
+        proBtn.setText(prefs.getBoolean("pro_unlocked", false) ? "已解锁 Pro ✨" : "解锁 Pro");
+        styleMainBtn(proBtn, true, prefs.getBoolean("pro_unlocked", false));
+        attachPressAnim(proBtn);
+        proBtn.setOnClickListener(v -> showProPrank());
+        pcPro.addView(proBtn, new LinearLayout.LayoutParams(-1, dp(46)));
+        root.addView(pcPro);
+
         // 推理模式
         LinearLayout c1 = cleanCard();
         c1.addView(cardLabel("推理模式"));
@@ -2068,8 +2199,17 @@ public class MainActivity extends Activity {
         }
         String intPath = intent.getStringExtra("testInterpPath");
         if (intPath != null) {
+            if (intent.hasExtra("intMode")) intFpsMode = intent.getStringExtra("intMode");
+            if (intent.hasExtra("intTargetFps")) intTargetFps = intent.getIntExtra("intTargetFps", 120);
+            if (intent.hasExtra("intShortEdge")) intShortEdge = intent.getIntExtra("intShortEdge", 0);
+            refreshIntFpsVisibility();
+            updateIntFpsLabel();
+            if (intent.hasExtra("intMode")) { intFpsMode = intent.getStringExtra("intMode"); prefs.edit().putString("int_fps_mode", intFpsMode).apply(); }
+            if (intent.hasExtra("intTargetFps")) { intTargetFps = intent.getIntExtra("intTargetFps", 120); prefs.edit().putInt("int_target_fps", intTargetFps).apply(); }
+            if (intent.hasExtra("intShortEdge")) { intShortEdge = intent.getIntExtra("intShortEdge", 0); prefs.edit().putInt("int_short_edge", intShortEdge).apply(); }
+            if (intent.hasExtra("intDurIdx")) { intDurIdx = intent.getIntExtra("intDurIdx", 1); prefs.edit().putInt("int_dur_idx", intDurIdx).apply(); }
             adoptInterpDirectFile(new File(intPath));
-            intFactor = intent.getIntExtra("factor", 2); refreshIntChips();
+            intFactor = intent.getIntExtra("factor", 2); refreshIntChips(); updateIntFpsLabel();
             switchTab(1);
             new android.os.Handler(getMainLooper()).postDelayed(this::startInterpTask, 600);
         }
@@ -2084,6 +2224,65 @@ public class MainActivity extends Activity {
                 new android.os.Handler(getMainLooper()).postDelayed(this::startImgTask, 600);
             }
         }
+    }
+
+    private void showProPrank() {
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                .setTitle("开通 ZHYRS Pro")
+                .setMessage("至尊特权：\n· 超分画质肉眼可见地变强\n· 补帧丝滑到隔壁小孩馋哭\n· 专属尊贵感（心理作用为主）\n\n原价 ¥648.00/年，今日老板不在限时特价 ¥0.00！")
+                .setNegativeButton("再看看", null)
+                .setPositiveButton("立即开通（¥0）", (d, w) -> runProCheckoutAnimation()).create();
+        dlg.show();
+    }
+
+    private void runProCheckoutAnimation() {
+        final android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("正在安全支付…");
+        b.setCancelable(false);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(8), dp(22), dp(4));
+        final TextView st = tv("正在连接收银台…", 14, TEXT, false);
+        st.setPadding(0, 0, 0, dp(14));
+        final ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100); pb.setProgress(5);
+        box.addView(st); box.addView(pb, new LinearLayout.LayoutParams(-1, dp(8)));
+        b.setView(box);
+        b.setPositiveButton("关闭", null);
+        final android.app.AlertDialog pd = b.create();
+        pd.show();
+        if (pd.getButton(android.app.AlertDialog.BUTTON_POSITIVE) != null) pd.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setVisibility(View.GONE);
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        final int[] step = {0};
+        final String[] msgs = {"正在连接收银台…", "正在核对你的钱包余额…", "余额查询结果：¥0.00", "正在尝试刷老板的脸…", "刷脸失败，老板正在开会…"};
+        Runnable tick = new Runnable() {
+            @Override public void run() {
+                if (step[0] < msgs.length) {
+                    st.setText(msgs[step[0]]);
+                    pb.setProgress(15 + step[0] * 20);
+                    step[0]++;
+                    h.postDelayed(this, 460);
+                } else {
+                    // 揭晓玩笑并立即自动解锁
+                    unlockProNow();
+                    pd.dismiss();
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setTitle("😜 哈哈，骗你的！")
+                            .setMessage("其实根本不用付钱，PRO 已经悄悄帮你自动解锁啦！\n\n软件名也已升级为 ZHYRsPro，尽情白嫖吧 ✨")
+                            .setPositiveButton("老板大气！", null)
+                            .show();
+                }
+            }
+        };
+        h.postDelayed(tick, 200);
+    }
+
+    private void unlockProNow() {
+        prefs.edit().putBoolean("pro_unlocked", true).apply();
+        for (TextView tv : brandTvs) tv.setText("ZHYRsPro");
+        if (proBtn != null) { proBtn.setText("已解锁 Pro ✨"); styleMainBtn(proBtn, true, true); }
+        if (proSubTv != null) proSubTv.setText("已永久解锁 · 朋友内部价 ¥0（免费）");
+        toast("已自动解锁 Pro，软件名变为 ZHYRsPro");
     }
 
 }

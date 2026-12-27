@@ -31,12 +31,13 @@ public class FrameInterpProcessor {
 
     public static void run(final Context ctx, final File inputFile, final String displayBaseName,
                            final int factor, final double maxDurationSec, final int modelProfile, final int motionPct,
+                           final double targetFpsOverride, final int targetShortEdge,
                            final VideoProcessor.Callback cb) {
         cancelFlag = false;
         final int f = Math.max(1, Math.min(4, factor));
         final int mp = Math.max(0, Math.min(2, modelProfile));
         final int mpct = Math.max(0, Math.min(150, motionPct));
-        new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, mp, mpct, cb)).start();
+        new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, mp, mpct, targetFpsOverride, targetShortEdge, cb)).start();
     }
 
     /** 封装器状态管理（单实例维护 started / track / 结束标记，绝不错乱） */
@@ -87,7 +88,7 @@ public class FrameInterpProcessor {
         }
     }
 
-    private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, int modelProfile, int motionPct, VideoProcessor.Callback cb) {
+    private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, int modelProfile, int motionPct, double targetFpsOverride, int targetShortEdge, VideoProcessor.Callback cb) {
         long tStart = System.currentTimeMillis();
         final int mvBlock = modelProfile == 0 ? 24 : (modelProfile == 2 ? 12 : 16);
         final int mvSearch = modelProfile == 0 ? 10 : (modelProfile == 2 ? 18 : 12);
@@ -120,23 +121,26 @@ public class FrameInterpProcessor {
             try { fpsF = vFmt.getFloat(MediaFormat.KEY_FRAME_RATE); }
             catch (Exception e1) { try { fpsF = vFmt.getInteger(MediaFormat.KEY_FRAME_RATE); } catch (Exception ignored) {} }
             double srcFps = fpsF >= 1 ? fpsF : 30.0;
-            double outFps = factor == 1 ? srcFps : Math.min(120.0, srcFps * factor);
+            double outFps = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride)) : (factor == 1 ? srcFps : Math.min(240.0, srcFps * factor));
+            final boolean isPass = (targetFpsOverride <= 0 && factor == 1) || Math.abs(outFps - srcFps) < 0.4;
             int codedW = vFmt.getInteger(MediaFormat.KEY_WIDTH) & ~1;
             int codedH = vFmt.getInteger(MediaFormat.KEY_HEIGHT) & ~1;
             boolean r90 = (rot % 180) != 0;
-            final int outW = (r90 ? codedH : codedW) & ~1;
-            final int outH = (r90 ? codedW : codedH) & ~1;
-            if (outW * outH > 8_800_000) throw new Exception("补帧源视频分辨率过大，请先用较低分辨率素材");
+            final int rw0 = (r90 ? codedH : codedW) & ~1, rh0 = (r90 ? codedW : codedH) & ~1;
+            final double sOut = (targetShortEdge > 0 && Math.min(rw0, rh0) > targetShortEdge) ? (double) targetShortEdge / Math.min(rw0, rh0) : 1.0;
+            final int outW = Math.max(2, ((int) Math.round(rw0 * sOut)) & ~1);
+            final int outH = Math.max(2, ((int) Math.round(rh0 * sOut)) & ~1);
+            if (outW * outH > 8_800_000) throw new Exception("补帧源视频分辨率过大，请改用较低画质档输出");
 
             long durUs = vFmt.containsKey(MediaFormat.KEY_DURATION) ? vFmt.getLong(MediaFormat.KEY_DURATION) : 0;
             long maxUs = maxDurationSec > 0 ? (long) (maxDurationSec * 1_000_000L) : Long.MAX_VALUE;
             long effDurUs = durUs > 0 ? Math.min(durUs, maxUs) : maxUs;
             int estTotal = effDurUs != Long.MAX_VALUE ? (int) Math.ceil(effDurUs * outFps / 1_000_000.0) : 0;
 
-            cb.onLog(String.format(Locale.US, "补帧参数：%d×%d 原 %.1f fps → 目标 %.1f fps（%d×）", outW, outH, srcFps, outFps, factor));
+            cb.onLog(String.format(Locale.US, "补帧参数：%d×%d 原 %.1f fps → 目标 %.1f fps%s", outW, outH, srcFps, outFps, isPass ? "（原帧直通）" : "（按时间戳插值）"));
 
             outFile = new File(ctx.getCacheDir(), "interp_" + System.currentTimeMillis() + ".mp4");
-            int encFpsInt = Math.max(15, Math.min(120, (int) Math.round(outFps)));
+            int encFpsInt = Math.max(15, Math.min(120, (int) Math.round(outFps))); // 编码器提示上限120，成片帧率由真实PTS驱动
             int bitrate = (int) Math.min(45_000_000L, Math.max(6_000_000L, (long) (outW * (double) outH * encFpsInt * 0.14)));
             MediaFormat ef = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH);
             ef.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
@@ -159,6 +163,8 @@ public class FrameInterpProcessor {
             long firstPtsUs = -1, prevPtsUs = -1, lastPtsUs = -1;
             byte[] prevRgb = null;
             int outFrames = 0, lastPrevCb = -100;
+            double nextT = 0;
+            long lastDrawnNs = -1, lastDrawnPtsUs = 0;
             long eosSentAtMs = 0;
 
             while (!pump.finished) {
@@ -195,40 +201,60 @@ public class FrameInterpProcessor {
                         Image img = null;
                         for (int r = 0; r < 20 && img == null; r++) { img = reader.acquireLatestImage(); if (img == null) Thread.sleep(5); }
                         if (img != null) {
-                            byte[] full = yuvToRgb(img);
-                            int iw = img.getWidth(), ih = img.getHeight();
+                            byte[] rgb = yuvToOutRgb(img, outW, outH, rot);
                             img.close();
-                            byte[] rgb = cropRotate(full, iw, ih, outW, outH, rot);
                             long ptsUs = decInfo.presentationTimeUs;
                             if (firstPtsUs < 0) firstPtsUs = ptsUs;
 
                             if (prevRgb != null) {
-                                double dtSec = (ptsUs > prevPtsUs) ? (ptsUs - prevPtsUs) / 1_000_000.0 : 1.0 / srcFps;
-                                if (dtSec <= 0 || dtSec > 1.0) dtSec = 1.0 / srcFps;
-                                long baseNs = (long) ((prevPtsUs - firstPtsUs) * 1000L);
-                                int[] mvs = factor > 1 ? estimateMotion(prevRgb, outW, outH, mvBlock, mvSearch) : null;
+                                double relA = (prevPtsUs - firstPtsUs) / 1_000_000.0;
+                                double relB = (ptsUs - firstPtsUs) / 1_000_000.0;
+                                if (relB <= relA) relB = relA + 1.0 / srcFps;
+                                double spanSec = Math.min(1.0, Math.max(1e-4, relB - relA));
 
-                                for (int k = 0; k < factor; k++) {
-                                    if (cancelFlag) { cb.onError("已取消补帧"); return; }
-                                    byte[] outFrame;
-                                    if (k == 0) {
-                                        outFrame = prevRgb;
-                                    } else {
-                                        outFrame = blendMotion(prevRgb, rgb, outW, outH, (double) k / factor, mvs, mvBlock, motionPct / 100.0);
-                                    }
-                                    gl.drawFrame(outFrame, baseNs + (long) (k * dtSec / factor * 1_000_000_000L));
+                                if (isPass) {
+                                    long ptsNs = (long) Math.round(relA * 1_000_000_000L);
+                                    if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + 100_000L;
+                                    lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
+                                    gl.drawFrame(prevRgb, ptsNs);
                                     outFrames++;
                                     pump.pump(false);
-                                    if (outFrames % 4 == 0) {
-                                        double el = (System.currentTimeMillis() - tStart) / 1000.0;
-                                        double fpsO = el > 0 ? outFrames / el : 0;
-                                        double pct = estTotal > 0 ? Math.min(99.0, outFrames * 100.0 / estTotal) : 0;
-                                        cb.onProgress(pct, outFrames, estTotal, fpsO, 0, (long) el, "光流补偿插帧中");
+                                } else {
+                                    int[] mvs = null;
+                                    boolean mvReady = false;
+                                    while (nextT < relB - 1e-6) {
+                                        if (cancelFlag) { cb.onError("已取消补帧"); return; }
+                                        if (maxDurationSec > 0 && nextT >= maxDurationSec + 1e-6) break;
+                                        double alpha = Math.max(0.0, Math.min(1.0, (nextT - relA) / spanSec));
+                                        byte[] outFrame;
+                                        if (alpha <= 0.001) outFrame = prevRgb;
+                                        else if (alpha >= 0.999) outFrame = rgb;
+                                        else {
+                                            if (!mvReady) {
+                                                mvReady = true;
+                                                mvs = tinyMeanDiff(prevRgb, rgb, outW, outH) < 1.5f ? null : estimateMotion(prevRgb, outW, outH, mvBlock, mvSearch);
+                                            }
+                                            outFrame = blendMotion(prevRgb, rgb, outW, outH, alpha, mvs, mvBlock, motionPct / 100.0);
+                                        }
+                                        long ptsNs = (long) Math.round(nextT * 1_000_000_000L);
+                                        if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + (long) (1e9 / Math.max(1.0, outFps) / 2.0);
+                                        lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
+                                        gl.drawFrame(outFrame, ptsNs);
+                                        outFrames++;
+                                        pump.pump(false);
+                                        nextT += 1.0 / outFps;
+                                        if (outFrames % 4 == 0) {
+                                            double el = (System.currentTimeMillis() - tStart) / 1000.0;
+                                            double fpsO = el > 0 ? outFrames / el : 0;
+                                            double pct = estTotal > 0 ? Math.min(99.0, outFrames * 100.0 / estTotal) : 0;
+                                            cb.onProgress(pct, outFrames, estTotal, fpsO, 0, (long) el, "目标帧率插值计算中");
+                                        }
+                                        if (outFrames - lastPrevCb >= 8) {
+                                            lastPrevCb = outFrames;
+                                            cb.onPreview(makeThumb(outFrame, outW, outH, 640), null, null, null, outFrames, outW, outH);
+                                        }
                                     }
-                                    if (outFrames - lastPrevCb >= 8) {
-                                        lastPrevCb = outFrames;
-                                        cb.onPreview(makeThumb(outFrame, outW, outH, 640), null, null, null, outFrames, outW, outH);
-                                    }
+                                    if (isPass || outFrames == 0) continue;
                                 }
                             }
                             prevRgb = rgb;
@@ -246,7 +272,10 @@ public class FrameInterpProcessor {
                 if (decoderEos && !eosSent) {
                     if (prevRgb != null && lastPtsUs >= firstPtsUs) {
                         // 写出最后一帧保持时长完整
-                        gl.drawFrame(prevRgb, (long) ((lastPtsUs - firstPtsUs + 1000000.0 / outFps) * 1000L));
+                        long finNs = (long) Math.round((lastPtsUs - firstPtsUs + 1000000.0 / outFps) * 1000L);
+                        if (finNs <= lastDrawnNs) finNs = lastDrawnNs + Math.max(100_000L, (long) (1e9 / outFps));
+                        lastDrawnNs = finNs; lastDrawnPtsUs = finNs / 1000L;
+                        gl.drawFrame(prevRgb, finNs);
                         outFrames++;
                         prevRgb = null;
                     }
@@ -265,11 +294,17 @@ public class FrameInterpProcessor {
             pump = null;
             extractor.release();
 
+            if (outFile.length() >= 1024 && outFrames > 0) {
+                cb.onProgress(99.5, outFrames, estTotal, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在无损合并原音轨…");
+                long vDurLimitUs = lastDrawnPtsUs + (long) (1_000_000.0 / Math.max(1.0, outFps));
+                muxAudioLossless(inputFile, outFile, ctx.getCacheDir(), vDurLimitUs, cb);
+            }
+
             if (outFile.length() < 1024 || outFrames == 0) throw new Exception("补帧输出为空");
 
             cb.onProgress(99, outFrames, estTotal, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在写入相册…");
             ContentValues v = new ContentValues();
-            String fileName = displayBaseName + "_补帧" + factor + "x_" + System.currentTimeMillis() + ".mp4";
+            String fileName = displayBaseName + (targetFpsOverride > 0 ? "_补帧" + (int) Math.round(targetFpsOverride) + "fps_" : "_补帧" + factor + "x_") + System.currentTimeMillis() + ".mp4";
             v.put(MediaStore.Video.Media.DISPLAY_NAME, fileName);
             v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
             if (Build.VERSION.SDK_INT >= 29) {
@@ -416,5 +451,138 @@ public class FrameInterpProcessor {
             }
         }
         return Bitmap.createBitmap(pix, tw, th, Bitmap.Config.ARGB_8888);
+    }
+
+    private static float tinyMeanDiff(byte[] a, byte[] b, int w, int h) {
+        long sum = 0; int n = 0;
+        for (int gy = 0; gy < 12; gy++) {
+            int y = gy * h / 12;
+            for (int gx = 0; gx < 16; gx++) {
+                int x = gx * w / 16, i = (y * w + x) * 3;
+                sum += Math.abs((a[i] & 255) - (b[i] & 255)) + Math.abs((a[i+1] & 255) - (b[i+1] & 255)) + Math.abs((a[i+2] & 255) - (b[i+2] & 255));
+                n += 3;
+            }
+        }
+        return n > 0 ? (float) sum / n : 100f;
+    }
+
+    /** 单趟 YUV -> 旋转 + 等比缩放目标尺寸 RGB，省去全尺寸 RGB 中间缓冲与二次搬运 */
+    private static byte[] yuvToOutRgb(Image image, int outW, int outH, int rot) {
+        int iw = image.getWidth(), ih = image.getHeight();
+        byte[] out = new byte[outW * outH * 3];
+        Image.Plane yp = image.getPlanes()[0], up = image.getPlanes()[1], vp = image.getPlanes()[2];
+        ByteBuffer yb = yp.getBuffer(), ub = up.getBuffer(), vb = vp.getBuffer();
+        int yr = yp.getRowStride(), ur = up.getRowStride(), vr = vp.getRowStride();
+        int upix = up.getPixelStride(), vpix = vp.getPixelStride();
+        int rw = (rot == 90 || rot == 270) ? ih : iw, rh = (rot == 90 || rot == 270) ? iw : ih;
+        for (int y = 0; y < outH; y++) {
+            int ry = clampI((int) ((long) y * rh / outH), 0, rh - 1);
+            for (int x = 0; x < outW; x++) {
+                int rx = clampI((int) ((long) x * rw / outW), 0, rw - 1);
+                int sx, sy;
+                if (rot == 90) { sx = ry; sy = ih - 1 - rx; }
+                else if (rot == 180) { sx = iw - 1 - rx; sy = ih - 1 - ry; }
+                else if (rot == 270) { sx = iw - 1 - ry; sy = rx; }
+                else { sx = rx; sy = ry; }
+                sx = clampI(sx, 0, iw - 1); sy = clampI(sy, 0, ih - 1);
+                int yv = (yb.get(sy * yr + sx) & 0xff) - 16;
+                if (yv < 0) yv = 0;
+                int u = (ub.get((sy / 2) * ur + (sx / 2) * upix) & 0xff) - 128;
+                int v = (vb.get((sy / 2) * vr + (sx / 2) * vpix) & 0xff) - 128;
+                int r = yv + ((359 * v) >> 8), g = yv - ((88 * u + 183 * v) >> 8), b = yv + ((454 * u) >> 8);
+                int po = (y * outW + x) * 3;
+                out[po] = (byte) (r < 0 ? 0 : (r > 255 ? 255 : r));
+                out[po + 1] = (byte) (g < 0 ? 0 : (g > 255 ? 255 : g));
+                out[po + 2] = (byte) (b < 0 ? 0 : (b > 255 ? 255 : b));
+            }
+        }
+        return out;
+    }
+
+    /** 纯封装拷贝（不解码/不重编码）：把原视频音轨按视频时长混入纯画面 MP4；失败保底保留纯画面 */
+    private static void muxAudioLossless(File origInput, File videoOnly, File cacheDir, long videoMaxUs, VideoProcessor.Callback cb) {
+        MediaExtractor vEx = new MediaExtractor(), aEx = new MediaExtractor();
+        MediaMuxer mm = null;
+        File tmp = new File(cacheDir, "remux_" + System.currentTimeMillis() + ".mp4");
+        try {
+            vEx.setDataSource(videoOnly.getAbsolutePath());
+            int vIdx = -1; MediaFormat vf = null;
+            for (int i = 0; i < vEx.getTrackCount(); i++) {
+                String m = vEx.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if (m != null && m.startsWith("video/")) { vIdx = i; vf = vEx.getTrackFormat(i); break; }
+            }
+            if (vIdx < 0) throw new Exception("临时文件无视频轨");
+            vEx.selectTrack(vIdx);
+
+            int aIdx = -1; MediaFormat af = null;
+            aEx.setDataSource(origInput.getAbsolutePath());
+            for (int i = 0; i < aEx.getTrackCount(); i++) {
+                String m = aEx.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if (m != null && m.startsWith("audio/")) { aIdx = i; af = aEx.getTrackFormat(i); break; }
+            }
+            mm = new MediaMuxer(tmp.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            int vOut = mm.addTrack(vf), aOut = -1;
+            if (aIdx >= 0) { aEx.selectTrack(aIdx); aOut = mm.addTrack(af); }
+            mm.start();
+
+            ByteBuffer vBuf = ByteBuffer.allocateDirect(4 * 1024 * 1024), aBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024);
+            MediaCodec.BufferInfo vi = new MediaCodec.BufferInfo(), ai = new MediaCodec.BufferInfo();
+            boolean vEof = false, aEof = (aIdx < 0);
+            long lastAPts = -1;
+            int aWritten = 0;
+            Log.i("VideoSRApp", "muxDiag start aIdx=" + aIdx + " videoMaxUs=" + videoMaxUs + " aFirstT=" + (aIdx >= 0 ? aEx.getSampleTime() : -999) + " aFmt=" + af);
+
+            while (!vEof || !aEof) {
+                if (!vEof) {
+                    vBuf.clear();
+                    int n = vEx.readSampleData(vBuf, 0);
+                    if (n < 0) { vEof = true; } else {
+                        vi.offset = 0; vi.size = n; vi.presentationTimeUs = Math.max(0, vEx.getSampleTime());
+                        vi.flags = (vEx.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                    }
+                }
+                if (!aEof) {
+                    aBuf.clear();
+                    int n = aEx.readSampleData(aBuf, 0);
+                    long t = aEx.getSampleTime();
+                    if (n < 0 || t > videoMaxUs) { aEof = true; } else {
+                        long cp = Math.max(Math.max(0L, t), lastAPts + 1);
+                        ai.offset = 0; ai.size = n; ai.presentationTimeUs = cp;
+                        ai.flags = 0;
+                        lastAPts = cp;
+                    }
+                }
+                if (vEof && aEof) break;
+                if (vEof) {
+                    mm.writeSampleData(aOut, aBuf, ai); aEx.advance(); aWritten++;
+                } else if (aEof) {
+                    mm.writeSampleData(vOut, vBuf, vi); vEx.advance();
+                } else if (vi.presentationTimeUs <= ai.presentationTimeUs) {
+                    mm.writeSampleData(vOut, vBuf, vi); vEx.advance();
+                } else {
+                    mm.writeSampleData(aOut, aBuf, ai); aEx.advance(); aWritten++;
+                }
+            }
+            Log.i("VideoSRApp", "muxDiag end aWritten=" + aWritten + " lastAPts=" + lastAPts);
+            try { mm.stop(); } catch (Exception ignored) {}
+            mm.release(); mm = null;
+            vEx.release(); aEx.release();
+            if (tmp.length() > 1024) {
+                if (videoOnly.delete()) {
+                    if (tmp.renameTo(videoOnly)) {
+                        cb.onLog(aIdx >= 0 ? "已无损合入原音轨（时长与画面一致）" : "原视频无音轨，已直接输出纯画面");
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            Log.w("VideoSRApp", "无损合音轨跳过，保留纯画面：", e);
+        } finally {
+            try { vEx.release(); } catch (Exception ignored) {}
+            try { aEx.release(); } catch (Exception ignored) {}
+            if (mm != null) { try { mm.stop(); } catch (Exception ignored) {} try { mm.release(); } catch (Exception ignored) {} }
+            try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
+        }
+        cb.onLog("音轨直封不兼容，已保底输出纯画面成片");
     }
 }
