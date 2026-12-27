@@ -72,9 +72,8 @@ public class ImageUpscaleProcessor {
 
                 double scale = outMult > 0 ? outMult : modelScale;
                 double tw = w * scale, th = h * scale;
-                if (tw * th > 16_000_000.0) {
-                    double k = Math.sqrt(16_000_000.0 / (tw * th));
-                    scale *= k; tw = w * scale; th = h * scale;
+                if (tw * th > 12_000_000.0) {
+                    android.util.Log.i("VideoSRApp", "提示：图片输出约 " + String.format(java.util.Locale.US, "%.1f", tw * th / 1e6) + "MP，尺寸较大，按用户原设定继续输出");
                 }
                 final int outW = Math.max(2, (int) Math.round(tw) & ~1);
                 final int outH = Math.max(2, (int) Math.round(th) & ~1);
@@ -94,8 +93,13 @@ public class ImageUpscaleProcessor {
                 String backend = SRNative.initModel(mf[0].getAbsolutePath(), mf[1].getAbsolutePath(), !forceCpu && !isEmu, "auto", Math.max(1, modelScale));
                 if (backend == null) throw new Exception("AI 模型加载失败，请尝试切换其他模型");
 
+                // 与视频超分一致的低内存策略：模型输入按「目标尺寸 / 模型倍率」规划，避免把大图原尺寸硬塞给模型
+                double inScale = Math.min(1.0, ((double) outW / Math.max(1, modelScale)) / w);
+                inScale = Math.min(inScale, ((double) outH / Math.max(1, modelScale)) / h);
+                int mw = Math.max(16, (int) Math.round(w * inScale));
+                int mh = Math.max(16, (int) Math.round(h * inScale));
                 long t0 = System.currentTimeMillis();
-                byte[] srRgb = SRNative.processFrame(rgb, w, h, outW, outH, softening);
+                byte[] srRgb = SRNative.processVideoFrame(rgb, w, h, mw, mh, outW, outH, softening);
                 if (srRgb == null || srRgb.length != outW * outH * 3) throw new Exception("超分推理返回异常");
 
                 int[] outPix = new int[outW * outH];
@@ -107,7 +111,7 @@ public class ImageUpscaleProcessor {
 
                 // 保存无损 PNG 到相册 Pictures/ZHYRS
                 ContentValues v = new ContentValues();
-                String name = "ZHYRS_图片放大_" + String.format("%.1f", scale).replaceAll("\\.0$", "") + "x_" + System.currentTimeMillis() + ".png";
+                String name = "ZHYRS_图片超分_" + String.format("%.1f", scale).replaceAll("\\.0$", "") + "x_" + System.currentTimeMillis() + ".png";
                 v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
                 v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
                 if (Build.VERSION.SDK_INT >= 29) {

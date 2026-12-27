@@ -11,7 +11,7 @@ enum ImageUpscaleError: LocalizedError {
     case encodeFailed
     var errorDescription: String? {
         switch self {
-        case .notImage: return "图片无损放大仅支持图片文件（JPG/PNG/HEIC/WebP 等），不支持视频。处理视频请前往「超分辨率」或「补帧」。"
+        case .notImage: return "图片超分仅支持图片文件（JPG/PNG/HEIC/WebP 等），不支持视频。处理视频请前往「超分辨率」或「补帧」。"
         case .loadFailed: return "无法解码这张图片，文件可能已损坏或格式不受支持"
         case .encodeFailed: return "无损 PNG 图片保存失败"
         }
@@ -67,20 +67,22 @@ final class ImageUpscaler {
                  cancelToken: CancelToken? = nil, onProgress: ((Double) -> Void)? = nil) async throws -> Result {
         try Task.checkCancellation()
         if cancelToken?.isCancelled == true { throw CancellationError() }
-        let loaded = try Self.loadImage(from: imageURL)
+        let origSz = Self.originalOrientedSize(of: imageURL)
+        let origW = max(2, Int(origSz.width)), origH = max(2, Int(origSz.height))
+        let outScale = max(0.05, mult)
+        // 严格按原图真实像素 × 倍率计算输出尺寸（不自动缩小用户设定，超大尺寸仅记录提示）
+        let outW = max(2, Int((Double(origW) * outScale).rounded()) & ~1)
+        let outH = max(2, Int((Double(origH) * outScale).rounded()) & ~1)
+        if Double(outW) * Double(outH) > 16_000_000 {
+            print("[ZHYRS 提示] 图片超分输出约 \(Double(outW * outH) / 1e6)MP，尺寸较大，按用户原设定输出")
+        }
+        // 模型输入按「目标长边 / 模型原生倍率」解码，既保留真实细节又控制推理内存
+        let modelNeed = max(Double(outW) / Double(max(1, spec.scale)), Double(outH) / Double(max(1, spec.scale)))
+        let decodeCap = max(256, Int(min(Double(max(origW, origH)), modelNeed)))
+        let loaded = try Self.loadImage(from: imageURL, maxPixel: decodeCap)
         onProgress?(0.04)
         let cg = loaded.cg
         let w = cg.width, h = cg.height
-
-        // 目标像素上限 1600 万：超出自动等比缩小
-        var outScale = mult
-        var tw = Double(w) * outScale, th = Double(h) * outScale
-        if tw * th > 16_000_000 {
-            outScale *= (16_000_000.0 / (tw * th)).squareRoot()
-            tw = Double(w) * outScale; th = Double(h) * outScale
-        }
-        let outW = max(2, Int(tw.rounded()) & ~1)
-        let outH = max(2, Int(th.rounded()) & ~1)
 
         // 原图绘制为 BGRA 缓冲
         var bgra = [UInt8](repeating: 0, count: w * h * 4)
@@ -138,6 +140,19 @@ final class ImageUpscaler {
         return Result(outputURL: outURL, outW: outW, outH: outH,
                       origPreview: UIImage(cgImage: origThumb ?? cg),
                       srPreview: UIImage(cgImage: srThumb ?? srCG))
+    }
+
+    /// 读取 EXIF 方向矫正后的真实原图像素尺寸（只读元数据，不解码位图）
+    static func originalOrientedSize(of url: URL) -> CGSize {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Double,
+              let ph = props[kCGImagePropertyPixelHeight] as? Double, pw > 0, ph > 0 else {
+            return CGSize(width: 1080, height: 1920)
+        }
+        let orient = props[kCGImagePropertyOrientation] as? Int ?? 1
+        if orient >= 5 && orient <= 8 { return CGSize(width: ph, height: pw) }
+        return CGSize(width: pw, height: ph)
     }
 
     private static func downsampleCG(_ img: CGImage, maxW: Int) -> CGImage? {

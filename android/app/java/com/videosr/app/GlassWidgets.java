@@ -1,0 +1,429 @@
+package com.videosr.app;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.view.Choreographer;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import java.util.WeakHashMap;
+
+/** 液态玻璃控件集合：弹性玻璃透镜分段器、玻璃轨道+玻璃球数值滑块。 */
+public class GlassWidgets {
+    private static final WeakHashMap<TextView, Boolean> SEL = new WeakHashMap<>();
+    private static final WeakHashMap<View, Boolean> CHIPS = new WeakHashMap<>();
+    public static void markChip(TextView t, boolean sel) { CHIPS.put(t, Boolean.TRUE); SEL.put(t, sel); }
+
+    public static void setSel(TextView t, boolean sel) { SEL.put(t, sel); }
+    public static boolean isSel(TextView t) { return Boolean.TRUE.equals(SEL.get(t)); }
+
+    private static float dpF(Context c, float v) { return v * c.getResources().getDisplayMetrics().density; }
+    private static int dp(Context c, float v) { return Math.round(dpF(c, v)); }
+
+    /** 烟灰 / 晶莹 液态玻璃透镜（带多层柔影、顶边镜面高光、渐变玻璃体）。 */
+    public static class GlassLensDrawable extends Drawable {
+        private final boolean night;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+        public GlassLensDrawable(boolean night) { this.night = night; }
+        @Override public void draw(Canvas c) {
+            Rect b = getBounds();
+            float w = b.width(), h = b.height();
+            if (w < 4 || h < 4) return;
+            float r = h * 0.5f;
+            float densityScale = h / 40f;
+            // 分层柔和投影（纯几何半透明圆角矩形，兼容硬件加速，不依赖软件层模糊）
+            float[] dys = {5f, 3.5f, 2f};
+            int[] sAlphas = {10, 14, 18};
+            for (int i = 0; i < 3; i++) {
+                rf.set(b.left - i * 1.2f * densityScale, b.top + dys[i] * densityScale,
+                        b.right + i * 1.2f * densityScale, b.bottom + dys[i] * densityScale);
+                p.setShader(null);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.argb(sAlphas[i], 0, 0, 0));
+                c.drawRoundRect(rf, r, r, p);
+            }
+            // 玻璃主体渐变
+            rf.set(b.left, b.top, b.right, b.bottom);
+            Shader grad = night
+                    ? new LinearGradient(0, b.top, 0, b.bottom, new int[]{0xF23A3C49, 0xEB242530, 0xF01A1B23}, null, Shader.TileMode.CLAMP)
+                    : new LinearGradient(0, b.top, 0, b.bottom, new int[]{0xFEFFFFFF, 0xF6F9FCFF, 0xF0F2F6FC}, null, Shader.TileMode.CLAMP);
+            p.setShader(grad);
+            c.drawRoundRect(rf, r, r, p);
+            p.setShader(null);
+            // 顶部液态内侧高光弧（带透明渐变的描边）
+            float inset = Math.max(1.5f, 1.2f * densityScale);
+            rf.set(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1.4f, 1.4f * densityScale));
+            p.setShader(new LinearGradient(0, b.top, 0, b.bottom,
+                    night ? new int[]{0x9AFFFFFF, 0x30FFFFFF, 0x12FFFFFF} : new int[]{0xFFFFFFFF, 0x90FFFFFF, 0x45BFC9D8},
+                    null, Shader.TileMode.CLAMP));
+            c.drawRoundRect(rf, r, r, p);
+            p.setShader(null);
+            // 外侧细轮廓
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, 0.8f * densityScale));
+            p.setColor(night ? 0x38FFFFFF : 0x26000000);
+            rf.set(b.left, b.top, b.right, b.bottom);
+            c.drawRoundRect(rf, r, r, p);
+            p.setStyle(Paint.Style.FILL);
+        }
+        @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    /** 磨砂玻璃外轨道（分段器与底栏背景）。 */
+    public static class GlassTrackBgDrawable extends Drawable {
+        private final boolean night;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+        public GlassTrackBgDrawable(boolean night) { this.night = night; }
+        @Override public void draw(Canvas c) {
+            Rect b = getBounds();
+            float w = b.width(), h = b.height();
+            if (w < 4 || h < 4) return;
+            float r = h * 0.5f;
+            rf.set(b.left, b.top, b.right, b.bottom);
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(new LinearGradient(0, b.top, 0, b.bottom,
+                    night ? new int[]{0x22FFFFFF, 0x14FFFFFF} : new int[]{0x14FFFFFF, 0x14000000},
+                    null, Shader.TileMode.CLAMP));
+            c.drawRoundRect(rf, r, r, p);
+            p.setShader(null);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, h * 0.025f));
+            p.setShader(new LinearGradient(0, b.top, 0, b.bottom,
+                    night ? new int[]{0x42FFFFFF, 0x18FFFFFF} : new int[]{0xCCFFFFFF, 0x30FFFFFF},
+                    null, Shader.TileMode.CLAMP));
+            rf.set(b.left + 1, b.top + 1, b.right - 1, b.bottom - 1);
+            c.drawRoundRect(rf, r, r, p);
+            p.setShader(null);
+            p.setStyle(Paint.Style.FILL);
+        }
+        @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    /** 玻璃胶囊轨道背景（用于 LayerDrawable）。 */
+    private static android.graphics.drawable.GradientDrawable pillBg(int top, int bottom, float r) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+        g.setCornerRadius(r);
+        return g;
+    }
+
+    /** SeekBar 清澈玻璃球拇指。 */
+    private static class GlassThumb extends Drawable {
+        private final boolean night;
+        private final float d;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        GlassThumb(boolean night, float f) { this.night = night; this.d = f; }
+        @Override public int getIntrinsicWidth() { return Math.round(28 * d); }
+        @Override public int getIntrinsicHeight() { return Math.round(28 * d); }
+        @Override public void draw(Canvas c) {
+            Rect b = getBounds();
+            float cx = b.centerX(), cy = b.centerY(), rad = 10.5f * d;
+            // 柔影
+            p.setShader(null);
+            p.setColor(0x1C000000); c.drawCircle(cx, cy + 2.4f * d, rad + 1.0f * d, p);
+            p.setColor(0x22000000); c.drawCircle(cx, cy + 1.2f * d, rad, p);
+            // 球体主渐变
+            p.setShader(new RadialGradient(cx - 3.5f * d, cy - 4.5f * d, rad * 1.65f,
+                    new int[]{0xFFFFFFFF, 0xFCF5F8FF, 0xEBD2DBEC}, null, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, rad, p);
+            p.setShader(null);
+            // 高光斑
+            p.setColor(0xFFFFFFFF);
+            c.drawOval(new RectF(cx - 6.8f * d, cy - 7.6f * d, cx - 1.2f * d, cy - 3.6f * d), p);
+            // 底部反光弧
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(1.6f * d);
+            p.setColor(0xB8FFFFFF);
+            c.drawArc(new RectF(cx - rad + 3f*d, cy - rad + 3f*d, cx + rad - 3f*d, cy + rad - 3f*d), 25f, 130f, false, p);
+            // 外圈折射亮边与细轮廓
+            p.setStrokeWidth(1.5f * d);
+            p.setColor(0xF2FFFFFF);
+            c.drawCircle(cx, cy, rad - 0.7f * d, p);
+            p.setStrokeWidth(0.9f * d);
+            p.setColor(night ? 0x55000000 : 0x42000000);
+            c.drawCircle(cx, cy, rad + 0.3f * d, p);
+            p.setStyle(Paint.Style.FILL);
+        }
+        @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    public static void styleSeekBar(SeekBar sb, boolean night) {
+        if (sb == null) return;
+        float d = sb.getContext().getResources().getDisplayMetrics().density;
+        sb.setProgressBackgroundTintList(null);
+        sb.setProgressTintList(null);
+        sb.setSecondaryProgressTintList(null);
+        sb.setThumbTintList(null);
+        sb.setBackgroundTintList(null);
+        sb.setSplitTrack(false);
+        sb.setThumb(new GlassThumb(night, d));
+        int ins = Math.round(5 * d);
+        android.graphics.drawable.Drawable bgLayer = new android.graphics.drawable.InsetDrawable(
+                pillBg(night ? 0x3AFFFFFF : 0x21000000, night ? 0x26FFFFFF : 0x16000000, 99f), 0, ins, 0, ins);
+        android.graphics.drawable.ClipDrawable progLayer = new android.graphics.drawable.ClipDrawable(
+                new android.graphics.drawable.InsetDrawable(
+                        pillBg(night ? 0xFF9AA2C8 : 0xFF3D4058, night ? 0xFF6C7394 : 0xFF20222C, 99f), 0, ins, 0, ins),
+                android.view.Gravity.LEFT, android.graphics.drawable.ClipDrawable.HORIZONTAL);
+        android.graphics.drawable.LayerDrawable ld = new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{bgLayer, progLayer});
+        ld.setId(0, android.R.id.background);
+        ld.setId(1, android.R.id.progress);
+        sb.setProgressDrawable(ld);
+        sb.post(() -> { int p = sb.getProgress(); sb.setProgress(p > 0 ? p : p, false); ld.findDrawableByLayerId(android.R.id.progress).setLevel(sb.getMax() > 0 ? Math.round(sb.getProgress() * 10000f / sb.getMax()) : 0); sb.invalidate(); });
+        sb.setMinimumHeight(Math.round(34 * d));
+        sb.setPadding(0, 0, 0, 0);
+        sb.invalidate();
+    }
+
+    private static class RTag { static int skipId() { return 0x7f0f0991; } }
+
+    public static boolean isChipRow(View v) {
+        if (!(v instanceof LinearLayout)) return false;
+        LinearLayout ll = (LinearLayout) v;
+        if (ll.getOrientation() != LinearLayout.HORIZONTAL || ll.getChildCount() < 2) return false;
+        for (int i = 0; i < ll.getChildCount(); i++) {
+            View ch = ll.getChildAt(i);
+            if (!(ch instanceof TextView)) return false;
+            ViewGroup.LayoutParams lp = ch.getLayoutParams();
+            if (!Boolean.TRUE.equals(CHIPS.get(ch))) return false;
+        }
+        return true;
+    }
+
+    public static void wrapAllChipRows(View rootView, boolean night) {
+        if (!(rootView instanceof ViewGroup)) return;
+        ViewGroup g = (ViewGroup) rootView;
+        if (!(rootView instanceof GlassSegBar) && isChipRow(rootView) && g.getChildCount() > 0) {
+            android.view.ViewParent vp = rootView.getParent();
+            if (vp instanceof ViewGroup) {
+                ViewGroup parent = (ViewGroup) vp;
+                int idx = parent.indexOfChild(rootView);
+                android.view.ViewGroup.LayoutParams lp = rootView.getLayoutParams();
+                if (idx >= 0) {
+                    GlassSegBar gsb = new GlassSegBar(rootView.getContext(), (LinearLayout) rootView, night);
+                    parent.addView(gsb, idx, lp);
+                    gsb.notifyChipState();
+                }
+            }
+            return;
+        }
+        int n = g.getChildCount();
+        View[] snap = new View[n];
+        for (int i = 0; i < n; i++) snap[i] = g.getChildAt(i);
+        for (int i = 0; i < n; i++) {
+            if (snap[i] != null && snap[i].getParent() == g) wrapAllChipRows(snap[i], night);
+        }
+    }
+
+    public static void styleChipInGlass(TextView t, boolean sel, boolean night) {
+        t.setBackgroundColor(Color.TRANSPARENT);
+        t.setTextColor(sel ? (night ? 0xFFFFFFFF : 0xFF15171F) : (night ? 0xFFC9CCD8 : 0xFF5A5E6E));
+        t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        t.setElevation(0f);
+    }
+
+    /** 双弹簧液态透镜分段器：左右边缘独立弹簧跟随，产生滑动拉长与回弹。 */
+    public static class GlassSegBar extends FrameLayout {
+        private final LinearLayout row;
+        private final View lens;
+        private final boolean night;
+        private TextView targetChip = null;
+        private float curL = 0, curR = 0, vL = 0, vR = 0, tgtL = 0, tgtR = 0;
+        private boolean placed = false, animating = false, attached = false;
+        private long lastNs = 0;
+        private final int pad;
+
+        private final Choreographer.FrameCallback frameCb = new Choreographer.FrameCallback() {
+            @Override public void doFrame(long frameTimeNanos) {
+                if (!animating) return;
+                float dt = (frameTimeNanos - lastNs) / 1e9f;
+                lastNs = frameTimeNanos;
+                if (dt <= 0f) dt = 1f / 60f;
+                if (dt > 0.034f) dt = 0.034f;
+                // 4 子步半隐式欧拉积分，保证高刷屏稳定
+                float h = dt / 4f;
+                // 前进方向前缘更紧、后缘滞后拉伸，形成液滴尾迹与回弹（与原生 glassEffectID 形变观感一致）
+                float dir = ((tgtL + tgtR) - (curL + curR)) >= 0f ? 1f : -1f;
+                float kL, cL, kR, cR;
+                if (dir > 0f) { kR = 560f; cR = 25f; kL = 360f; cL = 19f; }
+                else { kL = 560f; cL = 25f; kR = 360f; cR = 19f; }
+                for (int i = 0; i < 4; i++) {
+                    float aL = -kL * (curL - tgtL) - cL * vL;
+                    float aR = -kR * (curR - tgtR) - cR * vR;
+                    vL += aL * h; curL += vL * h;
+                    vR += aR * h; curR += vR * h;
+                }
+                float minW = dp(getContext(), 20);
+                if (curR - curL < minW) { float mid = (curL + curR) * 0.5f; curL = mid - minW * 0.5f; curR = mid + minW * 0.5f; vL = vR = 0; }
+                applyBounds();
+                if (Math.abs(tgtL - curL) < 0.35f && Math.abs(tgtR - curR) < 0.35f
+                        && Math.abs(vL) < 8f && Math.abs(vR) < 8f) {
+                    curL = tgtL; curR = tgtR; vL = vR = 0f;
+                    lens.setScaleX(1f); lens.setScaleY(1f);
+                    applyBounds();
+                    animating = false;
+                    Choreographer.getInstance().removeFrameCallback(frameCb);
+                }
+            }
+        };
+
+        public GlassSegBar(Context ctx, LinearLayout childRow, boolean night) {
+            super(ctx);
+            this.row = childRow;
+            this.night = night;
+            this.pad = dp(ctx, 3);
+            setPadding(pad, pad, pad, pad);
+            setBackground(new GlassTrackBgDrawable(night));
+            ViewParentHelper.detach(row);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2);
+            addView(row, lp);
+            lens = new View(ctx);
+            lens.setBackground(new GlassLensDrawable(night));
+            lens.setVisibility(View.INVISIBLE);
+            lens.setClickable(false);
+            addView(lens, 0, new FrameLayout.LayoutParams(0, 0));
+            styleAllChildren();
+        }
+
+        private static class ViewParentHelper {
+            static void detach(View v) {
+                if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+            }
+        }
+
+        private void styleAllChildren() {
+            TextView found = null;
+            for (int i = 0; i < row.getChildCount(); i++) {
+                View ch = row.getChildAt(i);
+                if (ch instanceof TextView) {
+                    TextView t = (TextView) ch;
+                    boolean s = isSel(t);
+                    styleChipInGlass(t, s, night);
+                    if (s) found = t;
+                }
+            }
+            if (found != null) targetChip = found;
+        }
+
+        public void notifyChipState() {
+            TextView found = null;
+            for (int i = 0; i < row.getChildCount(); i++) {
+                View ch = row.getChildAt(i);
+                if (ch instanceof TextView) {
+                    TextView t = (TextView) ch;
+                    styleChipInGlass(t, isSel(t), night);
+                    if (isSel(t)) found = t;
+                }
+            }
+            if (found != null) {
+                targetChip = found;
+                requestLensTo(found, !placed || getWidth() == 0);
+            }
+        }
+
+        private void computeTargets(TextView t) {
+            if (t.getWidth() <= 0) return;
+            tgtL = row.getLeft() + t.getLeft();
+            tgtR = tgtL + t.getWidth();
+        }
+
+        private void applyBounds() {
+            int left = Math.round(curL), right = Math.round(curR);
+            int top = row.getTop();
+            int bottom = row.getBottom();
+            if (right > left && bottom > top) {
+                lens.layout(left, top, right, bottom);
+                // 速度越快水滴横向拉伸越明显，同时极轻微纵向压扁，停下自动复原
+                float vc = Math.abs(vL + vR) * 0.5f;
+                float sx = 1f + Math.min(0.48f, vc / 2600f);
+                float sy = 1f - (sx - 1f) * 0.16f;
+                lens.setPivotX(lens.getWidth() * 0.5f);
+                lens.setPivotY(lens.getHeight() * 0.5f);
+                lens.setScaleX(sx);
+                lens.setScaleY(sy);
+                lens.setVisibility(View.VISIBLE);
+            }
+        }
+
+        private void requestLensTo(TextView t, boolean immediate) {
+            if (t.getWidth() <= 0 || row.getHeight() <= 0) {
+                postDelayed(() -> { if (t.getWidth() > 0 && row.getHeight() > 0) requestLensTo(t, !placed); }, 60);
+                return;
+            }
+            computeTargets(t);
+            if (immediate || !placed) {
+                curL = tgtL; curR = tgtR; vL = 0; vR = 0;
+                placed = true;
+                applyBounds();
+                return;
+            }
+            if (!animating) {
+                animating = true;
+                lastNs = System.nanoTime();
+                Choreographer.getInstance().postFrameCallback(frameCb);
+            }
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            attached = true;
+            post(() -> { styleAllChildren(); if (targetChip != null) requestLensTo(targetChip, !placed); });
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            attached = false;
+            animating = false;
+            Choreographer.getInstance().removeFrameCallback(frameCb);
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (w > 0 && h > 0) {
+                if (targetChip != null && !animating) {
+                    computeTargets(targetChip);
+                    if (targetChip.getWidth() > 0) {
+                        curL = tgtL; curR = tgtR; vL = vR = 0;
+                        placed = true;
+                        applyBounds();
+                    } else {
+                        postDelayed(() -> notifyChipState(), 50);
+                    }
+                }
+            }
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            super.onLayout(changed, l, t, r, b);
+            if (targetChip != null && targetChip.getWidth() > 0) {
+                computeTargets(targetChip);
+                if (!placed || !animating) {
+                    curL = tgtL; curR = tgtR; vL = vR = 0;
+                    placed = true;
+                }
+            }
+            if (placed) applyBounds();
+        }
+    }
+}

@@ -209,8 +209,11 @@ final class SRTiler {
         self.height = height
         self.outWidth = targetW
         self.outHeight = targetH
-        if targetW * targetH > 16_000_000 || targetW <= 0 || targetH <= 0 {
+        if targetW <= 0 || targetH <= 0 {
             throw VideoSRError.outputTooLarge(targetW, targetH)
+        }
+        if Double(targetW) * Double(targetH) > 16_000_000 {
+            print("[ZHYRS 提示] 输出尺寸 \(targetW)×\(targetH) 较大，按用户设定继续执行")
         }
 
         // 非重叠输出分区 + 感受野边缘裁切（只保留每块瓦片内部区域，每像素只计算一次，无重叠羽化累加）

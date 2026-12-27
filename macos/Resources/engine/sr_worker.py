@@ -16,7 +16,8 @@ import signal
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
+import threading
 import coremltools as ct
 from coremltools.models import MLModel
 try:
@@ -25,7 +26,7 @@ except Exception:
     _MLModelProxy = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-MODEL_DIR = SCRIPT_DIR / "models_coreml"
+MODEL_DIR = Path(os.environ.get("VIDEOSR_MODEL_DIR", str(SCRIPT_DIR / "models_coreml")))
 
 MODELS = {
     "general-4x": {
@@ -133,7 +134,7 @@ class TiledSuperRes:
 
     def __init__(self, model_path: str, scale: int, w: int, h: int, tile: int = 256, stride: int = 224,
                  use_gpu: bool = False, in_key: str = "", out_key: str = "",
-                 target_w: int = 0, target_h: int = 0):
+                 target_w: int = 0, target_h: int = 0, cpu_only: bool = False):
         self.scale = scale
         self.T = tile
         self.w, self.h = w, h
@@ -155,7 +156,9 @@ class TiledSuperRes:
             self.out_key = out_key or ""
             tile = self.T
         else:
-            if use_gpu:
+            if cpu_only:
+                self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_ONLY)
+            elif use_gpu:
                 self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_AND_GPU)
             else:
                 try:
@@ -200,7 +203,7 @@ class TiledSuperRes:
         self.coords = [(xs[0], ys[0]) for ys in self.ysegs for xs in self.xsegs]
         self.tile_count = len(self.coords)
 
-    def upscale_rgb_bytes(self, raw: bytes):
+    def upscale_rgb_bytes(self, raw: bytes, on_progress=None):
         h, w, s = self.h, self.w, self.scale
         frame = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
         chw = frame.astype(np.float32).transpose(2, 0, 1) / 255.0
@@ -209,6 +212,7 @@ class TiledSuperRes:
 
         out_u8 = np.empty((self.th, self.tw, 3), dtype=np.uint8)
         tiles_total = self.tile_count
+        done_tiles = 0
         for ys in self.ysegs:
             y, sy0, sy1, oy0, oy1 = ys
             for xs in self.xsegs:
@@ -239,6 +243,12 @@ class TiledSuperRes:
                 else:
                     sub_out = (sub * 255.0 + 0.5).astype(np.uint8)
                 out_u8[oy0:oy1, ox0:ox1, :] = sub_out
+            done_tiles += len(self.xsegs)
+            if on_progress is not None:
+                try:
+                    on_progress(done_tiles, tiles_total)
+                except Exception:
+                    pass
         return out_u8.tobytes(), tiles_total, tiles_total
 
 
@@ -284,6 +294,13 @@ def save_previews(frame_rgb: bytes, w: int, h: int, sr_rgb: bytes, sw: int, sh: 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["video", "image", "interp"], default="video")
+    ap.add_argument("--out-mult", type=float, default=0.0)
+    ap.add_argument("--factor", type=int, default=2)
+    ap.add_argument("--target-fps", type=float, default=0.0)
+    ap.add_argument("--motion-pct", type=float, default=100.0)
+    ap.add_argument("--model-profile", type=int, default=1)
+    ap.add_argument("--cpu-only", action="store_true")
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--workdir", required=True)
@@ -303,6 +320,10 @@ def main():
     t_start = time.time()
     out_dir = Path(args.workdir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "interp":
+        run_interp(args, out_dir)
+        return
+
     for old in out_dir.glob("f*_*.jpg"):
         try:
             old.unlink()
@@ -324,6 +345,9 @@ def main():
         if not model_path.exists():
             raise RuntimeError(f"找不到 CoreML 模型文件：{model_path}")
 
+    if args.mode == "image":
+        run_image(args, out_dir, model_path, mconf)
+        return
     log(f"[初始化] 正在读取视频信息：{args.input}")
     info = probe_video(args.input)
     w, h, fps = info["width"], info["height"], info["fps"]
@@ -358,7 +382,7 @@ def main():
 
     use_gpu = bool(mconf.get("gpu", False))
     log("[模型加载] 正在加载 CoreML 模型到 " + ("Metal GPU ..." if use_gpu else "苹果神经网络引擎 (ANE) ..."))
-    tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key, target_w=sw, target_h=sh)
+    tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key, target_w=sw, target_h=sh, cpu_only=getattr(args, 'cpu_only', False))
     log(f"[模型加载] CoreML 模型已就绪（输入 {tiler.in_key} / 输出 {tiler.out_key}），模型输入 {mw}×{mh}，每帧仅 {tiler.tile_count} 个 {tiler.T}×{tiler.T} 瓦片直写目标 {sw}×{sh}")
 
     dec_cmd = [FFMPEG, "-v", "error"]
@@ -482,6 +506,282 @@ def main():
         "elapsed": round(elapsed, 2),
         "sizeMB": round(os.path.getsize(args.output) / 1024 / 1024, 2),
     })
+
+
+def run_image(args, out_dir: Path, model_path: Path, mconf: dict):
+    t_start = time.time()
+    emit({"type": "stage", "stage": "正在读取图片…"})
+    im = ImageOps.exif_transpose(Image.open(args.input)).convert("RGB")
+    w, h = im.size
+    if w < 2 or h < 2:
+        raise RuntimeError("图片尺寸无效")
+    scale = mconf["scale"]
+    se = int(getattr(args, "out_short_edge", 0) or 0)
+    mult = float(getattr(args, "out_mult", 0.0) or 0.0)
+    if se > 0:
+        f = se / float(min(w, h))
+        sw, sh = max(1, int(round(w * f))), max(1, int(round(h * f)))
+        ideal_in_se = max(32, int(round(se / float(scale))))
+        in_se = min(min(w, h), ideal_in_se)
+        fi = in_se / float(max(1, min(w, h)))
+        mw, mh = max(2, int(round(w * fi))), max(2, int(round(h * fi)))
+    elif mult > 0:
+        f = mult / float(scale)
+        sw, sh = max(1, int(round(w * mult))), max(1, int(round(h * mult)))
+        fi = min(1.0, 1.0 / max(1e-4, f))
+        mw, mh = max(2, int(round(w * fi))), max(2, int(round(h * fi)))
+    else:
+        sw, sh = w * scale, h * scale
+        mw, mh = w, h
+    big_note = ""
+    if sw * sh > 16_000_000:
+        big_note = f"（提示：输出约 {sw*sh/1e6:.0f}MP，尺寸较大耗时较久，按原设定输出）"
+        log(f"[提示] {big_note}")
+    emit({"type": "meta", "width": w, "height": h, "fps": 0.0, "duration": 0.0,
+          "outWidth": sw, "outHeight": sh, "totalFrames": 1,
+          "modelLabel": mconf["label"], "hasAudio": False})
+    emit({"type": "progress", "frame": 0, "total": 1, "fps": 0, "percent": 8.0,
+          "eta": 0, "elapsed": 0, "stage": "正在加载 CoreML 图片超分模型…" + big_note})
+
+    use_gpu = bool(mconf.get("gpu", False)) and not getattr(args, "cpu_only", False)
+    load_done = threading.Event()
+    def _load_tick():
+        sec = 0
+        while not load_done.is_set():
+            if load_done.wait(2.0):
+                break
+            sec += 2
+            pct = min(13.0, 8.5 + sec * 0.22)
+            emit({"type": "progress", "frame": 0, "total": 1, "fps": 0,
+                  "percent": round(pct, 1), "eta": 0, "elapsed": round(time.time() - t_start, 1),
+                  "stage": f"正在加载并编译 CoreML 图片模型（首次约 20–40 秒）· 已等待 {sec}s"})
+    _lt = threading.Thread(target=_load_tick, daemon=True)
+    _lt.start()
+    try:
+        tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"],
+                              use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key,
+                              target_w=sw, target_h=sh, cpu_only=getattr(args, "cpu_only", False))
+    finally:
+        load_done.set()
+        _lt.join(timeout=1.0)
+    log(f"[图片超分] 原图 {w}x{h} → 输出 {sw}x{sh}（模型输入 {mw}x{mh}，{tiler.tile_count} 瓦片，模型 {mconf['label']}）")
+
+    model_img = im.resize((mw, mh), Image.Resampling.BICUBIC) if (mw, mh) != (w, h) else im
+    t0 = time.time()
+    last_emit = [0.0]
+    def on_tiles(done, total):
+        now = time.time()
+        if now - last_emit[0] > 0.15 or done >= total:
+            last_emit[0] = now
+            pct = min(92.0, 15.0 + 77.0 * done / max(1, total))
+            emit({"type": "progress", "frame": done, "total": total, "fps": 0,
+                  "percent": round(pct, 1), "eta": 0,
+                  "elapsed": round(time.time() - t_start, 1),
+                  "stage": f"图片 AI 超分推理中 · {done}/{total} 行瓦片"})
+
+    model_rgb, t_done, t_tot = tiler.upscale_rgb_bytes(model_img.tobytes(), on_progress=on_tiles)
+    sr_full_img = Image.frombytes("RGB", (sw, sh), model_rgb)
+    emit({"type": "progress", "frame": 1, "total": 1, "fps": 0, "percent": 94.0, "eta": 0,
+          "elapsed": round(time.time() - t_start, 1), "stage": "正在进行锐度柔化与无损 PNG 编码…"})
+    s_soft = min(0.85, max(0.0, args.softening))
+    if s_soft > 0.001:
+        blur_img = sr_full_img.filter(ImageFilter.GaussianBlur(radius=1.05))
+        src_up = im.resize((sw, sh), Image.Resampling.BICUBIC)
+        wb, wo = 0.8 * s_soft, 0.35 * s_soft
+        mix_aux = Image.blend(blur_img, src_up, wo / (wb + wo))
+        out_img = Image.blend(mix_aux, sr_full_img, 1.0 - (wb + wo))
+    else:
+        out_img = sr_full_img
+
+    out_img.save(args.output, format="PNG", compress_level=3)
+    raw0 = im.tobytes()
+    po, ps, pco, pcs = save_previews(raw0, w, h, out_img.tobytes(), sw, sh, 1, out_dir)
+    emit({"type": "preview", "frame": 1, "orig": po, "sr": ps, "cropOrig": pco, "cropSr": pcs})
+    elapsed = round(time.time() - t_start, 2)
+    emit({"type": "done", "output": args.output, "frames": 1, "elapsed": elapsed,
+          "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
+          "outWidth": sw, "outHeight": sh, "outFps": 0})
+    log(f"[图片超分完成] {sw}x{sh} 无损 PNG，耗时 {elapsed}s")
+
+
+def _grab_jpg(src: str, at_sec: float, out_jpg: str, max_w: int = 960):
+    cmd = [FFMPEG, "-y", "-v", "error", "-ss", f"{max(0.0, at_sec):.3f}", "-i", src,
+           "-frames:v", "1", "-vf", f"scale='min({max_w},iw)':-2", "-q:v", "3", out_jpg]
+    subprocess.run(cmd, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_interp(args, out_dir: Path):
+    t_start = time.time()
+    emit({"type": "stage", "stage": "正在读取视频信息…"})
+    info = probe_video(args.input)
+    w, h, src_fps = info["width"], info["height"], info["fps"]
+    factor = max(1, min(4, int(args.factor)))
+    tfps = float(args.target_fps or 0.0)
+    out_fps = max(1.0, min(240.0, tfps if tfps > 0 else (src_fps if factor == 1 else min(240.0, src_fps * factor))))
+    is_pass = (tfps <= 0 and factor == 1) or abs(out_fps - src_fps) < 0.4
+    se = int(getattr(args, "out_short_edge", 0) or 0)
+    if se > 0 and min(w, h) > se:
+        f = se / float(min(w, h))
+        outW, outH = max(2, (int(round(w * f)) & ~1)), max(2, (int(round(h * f)) & ~1))
+    else:
+        outW, outH = w, h
+    dur = info["duration"]
+    eff_dur = dur
+    if args.max_duration > 0 and (dur <= 0 or args.max_duration < dur):
+        eff_dur = args.max_duration
+    total_est = max(1, int(round(eff_dur * out_fps))) if eff_dur > 0 else 0
+
+    emit({"type": "meta", "width": w, "height": h, "fps": src_fps, "duration": dur,
+          "outWidth": outW, "outHeight": outH, "totalFrames": total_est,
+          "modelLabel": "光流运动补偿", "hasAudio": info["hasAudio"]})
+    log(f"[补帧] 源 {w}x{h} @{src_fps:.2f}fps → 目标 {out_fps:.2f}fps ({outW}x{outH})，"
+        + ("原帧直通" if is_pass else f"倍率 {factor}× / 定帧率参数 {tfps}"))
+
+    tmp_dir = Path(args.output).parent
+    video_only = str(tmp_dir / ("interp_vonly_" + str(int(time.time() * 1000)) + ".mp4"))
+    bitrate = max(8_000_000, min(60_000_000, int(outW * outH * out_fps * 0.12)))
+
+    if is_pass:
+        vf = f"scale={outW}:{outH}:flags=bicubic,format=yuv420p"
+    else:
+        mp = max(0, min(2, int(args.model_profile)))
+        mci = [
+            "mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:vsbmc=0",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:vsbmc=1",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:vsbmc=1",
+        ][mp]
+        pct = float(args.motion_pct)
+        cs = min(1.0, 960.0 / float(max(1, max(w, h))))
+        cw = max(64, (int(round(w * cs)) & ~1))
+        ch = max(64, (int(round(h * cs)) & ~1))
+        if pct <= 1.0:
+            interp_part = f"minterpolate=fps={out_fps:.6f}:mi_mode=blend"
+        else:
+            thr = max(1, int(round(12.0 - (min(150.0, pct) / 150.0) * 10.0)))
+            interp_part = f"minterpolate=fps={out_fps:.6f}:{mci}:scd=fdiff:scd_threshold={thr}"
+        vf = (f"scale={cw}:{ch}:flags=bicubic,{interp_part},scale={outW}:{outH}:flags=lanczos,format=yuv420p"
+              if (cw, ch) != (outW, outH) else f"{interp_part},format=yuv420p")
+
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
+    if args.max_duration > 0:
+        cmd += ["-t", f"{args.max_duration:.3f}"]
+    cmd += ["-i", args.input, "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}",
+            "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
+            "-tag:v", "avc1", "-progress", "pipe:1", "-nostats", video_only]
+
+    emit({"type": "stage", "stage": "原帧直通处理中" if is_pass else "目标帧率插值计算中"})
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    _running_procs.append(proc)
+    last_beat = [time.time()]
+    last_sec = [0.0]
+    last_frame = [0]
+
+    err_tail = []
+    def drain_err():
+        for ln in proc.stderr:
+            last_beat[0] = time.time()
+            err_tail.append(ln.strip())
+            if len(err_tail) > 20:
+                err_tail.pop(0)
+
+    et = threading.Thread(target=drain_err, daemon=True)
+    et.start()
+
+    last_emit = 0.0
+    try:
+        while True:
+            line = proc.stdout.readline()
+            if line:
+                last_beat[0] = time.time()
+                ls = line.strip()
+                if ls.startswith("out_time="):
+                    v = ls.split("=", 1)[1]
+                    try:
+                        hh, mm, ss = v.split(":")
+                        sec = int(hh) * 3600 + int(mm) * 60 + float(ss)
+                        if sec >= 0:
+                            last_sec[0] = sec
+                    except Exception:
+                        pass
+                elif ls.startswith("frame="):
+                    try:
+                        last_frame[0] = int(ls.split("=", 1)[1].strip())
+                    except Exception:
+                        pass
+                elif ls == "progress=end":
+                    pass
+            if proc.poll() is not None:
+                for rest in proc.stdout:
+                    pass
+                break
+            now = time.time()
+            if now - last_beat[0] > 45.0:
+                proc.kill()
+                raise RuntimeError("补帧编码超过 45 秒无进展，已自动终止防卡死（可调低画质档重试）")
+            if now - last_emit > 0.3:
+                last_emit = now
+                done_f = max(last_frame[0], int(last_sec[0] * out_fps))
+                pct = min(97.0, last_sec[0] / eff_dur * 97.0) if eff_dur > 0 else 20.0
+                el = now - t_start
+                fps_v = done_f / el if el > 0.1 else 0
+                emit({"type": "progress", "frame": done_f, "total": max(done_f, total_est),
+                      "fps": round(fps_v, 2), "percent": round(pct, 1), "eta": 0,
+                      "elapsed": round(el, 1), "stage": "原帧直通处理中" if is_pass else "目标帧率插值计算中"})
+    finally:
+        try:
+            proc.stdout.close()
+            proc.stderr.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+
+    if proc.returncode != 0 or not os.path.exists(video_only) or os.path.getsize(video_only) < 1024:
+        raise RuntimeError(f"补帧视频编码失败（退出码 {proc.returncode}）：" + " | ".join(err_tail[-6:]))
+
+    vinfo = probe_video(video_only)
+    vdur = vinfo["duration"] if vinfo["duration"] > 0 else eff_dur
+    emit({"type": "stage", "stage": "正在无损合入原音轨…"})
+    emit({"type": "progress", "frame": last_frame[0], "total": max(1, last_frame[0]),
+          "fps": 0, "percent": 98.5, "eta": 0, "elapsed": round(time.time() - t_start, 1),
+          "stage": "正在无损合入原音轨…"})
+    muxed = False
+    if info["hasAudio"]:
+        for extra in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "192k"]):
+            mc = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+                  "-i", video_only, "-i", args.input, "-map", "0:v:0", "-map", "1:a?",
+                  "-c:v", "copy", "-t", f"{vdur:.6f}"] + extra + ["-movflags", "+faststart", args.output]
+            try:
+                r = subprocess.run(mc, capture_output=True, timeout=30)
+                if r.returncode == 0 and os.path.exists(args.output) and os.path.getsize(args.output) > 1024:
+                    muxed = True
+                    break
+            except Exception:
+                pass
+    if not muxed:
+        import shutil
+        shutil.copyfile(video_only, args.output)
+        log("[提示] 已输出纯画面成片（音轨直封不适用）")
+    try:
+        os.remove(video_only)
+    except OSError:
+        pass
+
+    # 完成预览帧：源与成片同位置截图对比
+    orig_jpg = str(out_dir / "interp_orig.jpg")
+    sr_jpg = str(out_dir / "interp_sr.jpg")
+    _grab_jpg(args.input, min(1.0, vdur * 0.25), orig_jpg)
+    _grab_jpg(args.output, min(1.0, vdur * 0.25), sr_jpg)
+    if os.path.exists(orig_jpg) and os.path.exists(sr_jpg):
+        emit({"type": "preview", "frame": max(1, last_frame[0]), "orig": orig_jpg, "sr": sr_jpg,
+              "cropOrig": orig_jpg, "cropSr": sr_jpg})
+
+    elapsed = round(time.time() - t_start, 2)
+    out_frames = last_frame[0] or max(1, int(round(vdur * out_fps)))
+    emit({"type": "done", "output": args.output, "frames": out_frames, "elapsed": elapsed,
+          "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
+          "outWidth": vinfo["width"], "outHeight": vinfo["height"], "outFps": out_fps})
+    log(f"[补帧完成] {out_frames} 帧，{out_fps:.2f}fps，耗时 {elapsed}s，音轨={'已合入' if muxed else '无/纯画面'}")
 
 
 if __name__ == "__main__":

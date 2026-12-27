@@ -40,15 +40,15 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>ZHYRS</string>
+    <string>ZHYRsPro</string>
     <key>CFBundleDisplayName</key>
-    <string>ZHYRS</string>
+    <string>ZHYRsPro</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.5</string>
+    <string>1.3.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -70,6 +70,26 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
                 <string>avi</string>
                 <string>m4v</string>
                 <string>webm</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>图片文件</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>png</string>
+                <string>jpg</string>
+                <string>jpeg</string>
+                <string>heic</string>
+                <string>heif</string>
+                <string>webp</string>
+                <string>tif</string>
+                <string>tiff</string>
+                <string>bmp</string>
             </array>
         </dict>
     </array>
@@ -182,8 +202,21 @@ PY
 iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
 fi
 
+echo "==> 内置便携 ffmpeg（脱离用户目录硬编码路径）"
+FF_SRC="${FFMPEG_BIN:-/Users/zhy/.local/bin/ffmpeg}"
+if [ ! -f "$FF_SRC" ]; then FF_SRC="/opt/homebrew/bin/ffmpeg"; fi
+if [ -f "$FF_SRC" ]; then
+  cp "$FF_SRC" "$RES/engine/ffmpeg"
+  chmod 755 "$RES/engine/ffmpeg"
+else
+  echo "警告：未找到便携 ffmpeg 源文件" >&2
+fi
+
 echo "==> 清理扩展属性并做 ad-hoc 签名"
 xattr -cr "$APP" 2>/dev/null || true
+if [ -f "$RES/engine/ffmpeg" ]; then
+  codesign --force --sign - "$RES/engine/ffmpeg"
+fi
 codesign --force --deep --sign - "$APP"
 
 echo "==> 验证内置 Python 运行时"

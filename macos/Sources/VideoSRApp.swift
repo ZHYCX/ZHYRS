@@ -348,7 +348,7 @@ final class VideoSRViewModel: ObservableObject {
     private var stderrEOF = false
     private var finalExitCode: Int32 = 0
 
-    private let ffmpegPath = "/Users/zhy/.local/bin/ffmpeg"
+    private var ffmpegPath: String { MacEngineSupport.resolveFFmpeg() }
 
     func appendLog(_ text: String) {
         let formatter = DateFormatter()
@@ -559,9 +559,8 @@ final class VideoSRViewModel: ObservableObject {
                       "--model-tile", String(selectedModel.tile), "--model-label", selectedModel.title]
             if !selectedModel.inKey.isEmpty { pArgs += ["--in-key", selectedModel.inKey] }
             if !selectedModel.outKey.isEmpty { pArgs += ["--out-key", selectedModel.outKey] }
-            if !selectedModel.inKey.isEmpty { pArgs += ["--in-key", selectedModel.inKey] }
-            if !selectedModel.outKey.isEmpty { pArgs += ["--out-key", selectedModel.outKey] }
         }
+        if UserDefaults.standard.bool(forKey: "mac_cpu_only") { pArgs.append("--cpu-only") }
         p.arguments = pArgs
         var env = ProcessInfo.processInfo.environment
         env["PYTHONHOME"] = runtimeDir.path
@@ -636,7 +635,7 @@ final class VideoSRViewModel: ObservableObject {
 
         do {
             try p.run()
-            appendLog("Python 推理进程已启动 (PID: \(p.processIdentifier))，设备：Apple 神经网络引擎 (CoreML ANE)")
+            appendLog("Python 推理进程已启动 (PID: \(p.processIdentifier))，设备：\(UserDefaults.standard.bool(forKey: "mac_cpu_only") ? "稳定 CPU 模式" : "Apple 神经网络引擎 (CoreML ANE)")，ffmpeg：\(ffmpegPath)")
         } catch {
             isRunning = false
             showBanner("启动推理进程失败：\(error.localizedDescription)", isError: true)
@@ -911,16 +910,15 @@ private struct ImportGlassBtnStyle: ViewModifier {
     }
 }
 
-struct ContentView: View {
+struct MacVideoSRView: View {
     @Namespace private var resNS
     @AppStorage("mac_appearance_mode") private var appearanceMode: Int = 0
-    private var preferredScheme: ColorScheme? { appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil) }
     private func testArgVal(_ key: String, _ def: CGFloat) -> CGFloat {
         let a = ProcessInfo.processInfo.arguments
         if let i = a.firstIndex(of: key), i + 1 < a.count, let v = Double(a[i + 1]) { return CGFloat(v) }
         return def
     }
-    @StateObject private var vm = VideoSRViewModel()
+    @ObservedObject var vm: VideoSRViewModel
 
     private var cardBg: Color { Color(NSColor.textBackgroundColor) }
 
@@ -930,7 +928,7 @@ struct ContentView: View {
                 // 标题（紧凑 + 外观切换）
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("ZHYRS").font(.system(size: 26, weight: .bold))
+                        MacBrandText()
                         Text("本地 AI 视频超分 · 完成后自动复制到桌面").font(.subheadline).foregroundColor(.secondary)
                     }
                     Spacer()
@@ -966,16 +964,15 @@ struct ContentView: View {
                             }
                             .buttonStyle(.link).font(.caption).disabled(vm.isRunning || vm.shortEdge == 1080)
                         }
-                        Slider(
+                        GlassRangeSlider(
                             value: Binding(
                                 get: { Double(vm.shortEdge == 0 ? 1080 : vm.shortEdge) },
                                 set: { v in vm.shortEdge = (Int(v.rounded()) / 2) * 2 }
                             ),
-                            in: 360...2160,
+                            range: 360...2160,
                             step: 2
                         )
                         .disabled(vm.isRunning)
-                        .tint(.primary)
                         Group {
                             if #available(macOS 26.0, *) {
                                 GlassEffectContainer(spacing: 10) { resChipsRow }
@@ -1050,21 +1047,27 @@ struct ContentView: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("处理范围").font(.headline)
-                        Picker("", selection: $vm.selectedDuration) {
-                            ForEach(DurationOption.all) { d in Text(d.title).tag(d) }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.radioGroup)
-                        .tint(.primary)
+                        MacGlassSegBar(
+                            options: [
+                                MacSegOption(id: "all", title: "完整", value: DurationOption.all[0]),
+                                MacSegOption(id: "3", title: "3秒", value: DurationOption.all[1]),
+                                MacSegOption(id: "5", title: "5秒", value: DurationOption.all[2]),
+                                MacSegOption(id: "10", title: "10秒", value: DurationOption.all[3])
+                            ],
+                            selection: $vm.selectedDuration
+                        )
+                        .disabled(vm.isRunning)
+                        Text("完整读取全片并输出完整音轨；切到秒数仅处理前段片段").font(.caption2).foregroundColor(.secondary)
 
                         Text("锐度").font(.headline).padding(.top, 4)
-                        Picker("", selection: $vm.sharpnessIdx) {
-                            Text("自然").tag(0)
-                            Text("均衡").tag(1)
-                            Text("高锐").tag(2)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
+                        MacGlassSegBar(
+                            options: [
+                                MacSegOption(id: "0", title: "自然", value: 0),
+                                MacSegOption(id: "1", title: "均衡", value: 1),
+                                MacSegOption(id: "2", title: "高锐", value: 2)
+                            ],
+                            selection: $vm.sharpnessIdx
+                        )
                         .disabled(vm.isRunning)
 
                         Spacer(minLength: 8)
@@ -1195,8 +1198,7 @@ struct ContentView: View {
             }
             .padding(24)
         }
-        .preferredColorScheme(preferredScheme)
-        .frame(minWidth: 860, minHeight: 700)
+        .frame(minWidth: 860, minHeight: 620)
         .background(MacGlassBackdrop())
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: vm.selectedRes)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: vm.selectedModel)
@@ -1208,7 +1210,7 @@ struct ContentView: View {
             vm.appendLog("ZHYRS 已启动 · 本地 CoreML 神经网络引擎 · 自动跟随系统深浅色模式")
             handleArgs()
         }
-        .navigationTitle("ZHYRS")
+        .navigationTitle("")
         .onOpenURL { url in vm.setInput(url) }
         .fileImporter(isPresented: $vm.showVideoImporter, allowedContentTypes: Self.videoImportTypes, allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let u = urls.first { vm.setInput(u) }
@@ -1446,7 +1448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, openFiles filenames: [String]) {
         if let first = filenames.first {
             DispatchQueue.main.async {
-                AppDelegate.sharedVM?.setInput(URL(fileURLWithPath: first))
+                NotificationCenter.default.post(name: NSNotification.Name("MacOpenMediaFile"), object: URL(fileURLWithPath: first))
             }
         }
         application.reply(toOpenOrPrint: .success)
@@ -1454,7 +1456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, openFile filename: String) -> Bool {
         DispatchQueue.main.async {
-            AppDelegate.sharedVM?.setInput(URL(fileURLWithPath: filename))
+            NotificationCenter.default.post(name: NSNotification.Name("MacOpenMediaFile"), object: URL(fileURLWithPath: filename))
         }
         return true
     }

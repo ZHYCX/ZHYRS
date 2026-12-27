@@ -146,14 +146,73 @@ struct CleanChipGroup: View {
     let options: [CleanChipOption]
     @Binding var selection: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
+    @State private var groupWidth: CGFloat = 0
     @Namespace private var pillNS
 
+    private var lensSpring: Animation {
+        reduceMotion ? Animation.easeOut(duration: 0.15) : Animation.interpolatingSpring(mass: 0.85, stiffness: 260, damping: 22, initialVelocity: 0)
+    }
+
+    private var liquidSpring: Animation {
+        reduceMotion ? Animation.easeOut(duration: 0.15) : Animation.spring(response: 0.44, dampingFraction: 0.68)
+    }
+
     var body: some View {
+        Group {
+            if #available(iOS 26.0, *), !lowPowerUI {
+                liquidGroupContent
+            } else {
+                groupContent
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private var liquidGroupContent: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(options) { opt in
+                    let isSelected = selection == opt.id
+                    Button {
+                        withAnimation(liquidSpring) { selection = opt.id }
+                    } label: {
+                        Text(opt.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(isSelected ? Color.primary : Color.primary.opacity(0.78))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .padding(.horizontal, 4)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(CleanPressStyle())
+                    .modifier(IOSLiquidLensMod(selected: isSelected, ns: pillNS, lensID: "chipLiquidLens"))
+                }
+            }
+            .contentShape(Capsule())
+            .background(GeometryReader { g in Color.clear.onAppear { groupWidth = g.size.width }.onChange(of: g.size.width) { _, w in groupWidth = w } })
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { g in
+                        guard abs(g.translation.width) > abs(g.translation.height) * 1.2, !options.isEmpty, groupWidth > 20 else { return }
+                        let unitW = (groupWidth + 8) / CGFloat(options.count)
+                        let idx = min(options.count - 1, max(0, Int(floor(g.location.x / max(20, unitW)))))
+                        if options[idx].id != selection {
+                            withAnimation(liquidSpring) { selection = options[idx].id }
+                        }
+                    }
+            )
+        }
+        .padding(4)
+        .modifier(CleanChipGlassMod())
+    }
+
+    private var groupContent: some View {
         HStack(spacing: 4) {
             ForEach(options) { opt in
                 let isSelected = selection == opt.id
                 Button {
-                    withAnimation(reduceMotion ? Animation.easeOut(duration: 0.15) : VSRAnim.bouncy) {
+                    withAnimation(lensSpring) {
                         selection = opt.id
                     }
                 } label: {
@@ -161,13 +220,11 @@ struct CleanChipGroup: View {
                         .font(.caption.weight(.semibold))
                         .foregroundColor(isSelected ? .primary : .primary.opacity(0.72))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 9)
                         .contentShape(Capsule())
                         .background {
                             if isSelected {
-                                Capsule()
-                                    .fill(Color.primary.opacity(0.15))
-                                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
+                                GlassLensView()
                                     .matchedGeometryEffect(id: "activeChipPill", in: pillNS)
                             }
                         }
@@ -175,8 +232,22 @@ struct CleanChipGroup: View {
                 .buttonStyle(CleanPressStyle())
             }
         }
-        .padding(3)
+        .padding(4)
+        .background(GeometryReader { g in Color.clear.onAppear { groupWidth = g.size.width }.onChange(of: g.size.width) { _, w in groupWidth = w } })
         .modifier(CleanChipGlassMod())
+        .contentShape(Capsule())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { g in
+                    guard abs(g.translation.width) > abs(g.translation.height) * 1.2, !options.isEmpty, groupWidth > 12 else { return }
+                    let innerW = groupWidth - 8 - CGFloat(options.count - 1) * 4
+                    let slotW = innerW / CGFloat(options.count)
+                    let idx = Int(min(CGFloat(options.count - 1), max(0, ((g.location.x - 4 - CGFloat(0)).rounded(.down)) / max(1, slotW))))
+                    if idx >= 0 && idx < options.count && options[idx].id != selection {
+                        withAnimation(lensSpring) { selection = options[idx].id }
+                    }
+                }
+        )
     }
 }
 
@@ -224,6 +295,11 @@ struct CleanSRView: View {
         CleanChipOption(id: "sharp", title: "高锐")
     ]
 
+    private let quickResChipOptions = [
+        CleanChipOption(id: "720", title: "720P"), CleanChipOption(id: "1080", title: "1080P"),
+        CleanChipOption(id: "1440", title: "2K"), CleanChipOption(id: "2160", title: "4K"),
+        CleanChipOption(id: "native", title: "原生")
+    ]
     private let quickResOptions: [(title: String, value: Int?, native: Bool)] = [
         ("720P", 720, false),
         ("1080P", 1080, false),
@@ -351,22 +427,25 @@ struct CleanSRView: View {
                                     .foregroundColor(.primary)
                             }
 
-                            Slider(
+                            GlassRangeSlider(
                                 value: Binding(
                                     get: { Double(vm.targetShortEdgeValue) },
                                     set: { vm.setTargetShortEdge(Int($0.rounded())) }
                                 ),
-                                in: 360...2160,
+                                range: 360...2160,
                                 step: 2
                             )
-                            .tint(.primary)
                             .accessibilityLabel("输出分辨率滑块")
 
-                            HStack(spacing: 6) {
-                                ForEach(Array(quickResOptions.enumerated()), id: \.offset) { _, item in
-                                    quickPresetChip(title: item.title, value: item.value, native: item.native)
+                            CleanChipGroup(options: quickResChipOptions, selection: Binding(
+                                get: { vm.scaleChoice == "native" ? "native" : String(vm.targetShortEdgeValue) },
+                                set: { id in
+                                    withAnimation(VSRAnim.snappy) {
+                                        if id == "native" { vm.useNativeModelScale() }
+                                        else if let v = Int(id) { vm.setTargetShortEdge(v) }
+                                    }
                                 }
-                            }
+                            ))
 
                             HStack {
                                 Text(vm.estOutputText).font(.caption2).foregroundColor(.secondary)
@@ -597,8 +676,7 @@ struct CleanSRView: View {
                         .contentShape(Capsule())
                         .background {
                             if selected {
-                                Capsule()
-                                    .fill(Color.primary.opacity(0.14))
+                                GlassLensView()
                                     .matchedGeometryEffect(id: "previewSegActive", in: previewSegNS)
                             }
                         }

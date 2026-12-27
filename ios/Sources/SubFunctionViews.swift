@@ -124,8 +124,87 @@ struct MainTabView: View {
 
     private var scheme: ColorScheme? { appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil) }
     @Namespace private var mainTabNS
+    @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
+    @available(iOS 26.0, *)
+    private var liquidTabBarHStack: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(0..<4, id: \.self) { idx in
+                    let sel = selectedTab == idx
+                    Button {
+                        withAnimation(.spring(response: 0.44, dampingFraction: 0.68)) { selectedTab = idx }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: tabSpecs[idx].1)
+                                .font(.system(size: 16, weight: .semibold))
+                                .symbolEffect(.bounce, value: selectedTab)
+                            Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(sel ? Color.primary : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 4)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(CleanPressStyle())
+                    .modifier(IOSLiquidLensMod(selected: sel, ns: mainTabNS, lensID: "iosBottomLiquidLens"))
+                }
+            }
+        }
+        .padding(5)
+        .modifier(MainTabLiquidGlassMod())
+        .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
+    }
+
+    private var tabBarBody: some View {
+        Group {
+            if #available(iOS 26.0, *), !lowPowerUI {
+                liquidTabBarHStack
+            } else {
+                tabBarHStack
+            }
+        }
+    }
+
+    private var tabBarHStack: some View {
+
+        HStack(spacing: 4) {
+            ForEach(0..<4, id: \.self) { idx in
+                let sel = selectedTab == idx
+                Button {
+                    withAnimation(VSRAnim.bouncy) { selectedTab = idx }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: tabSpecs[idx].1)
+                            .font(.system(size: 16, weight: .semibold))
+                            .symbolEffect(.bounce, value: selectedTab)
+                        Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundColor(sel ? .primary : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .contentShape(Capsule())
+                    .background {
+                        if sel {
+                            GlassLensView()
+                                .matchedGeometryEffect(id: "mainTabActivePill", in: mainTabNS)
+                        }
+                    }
+                }
+                .buttonStyle(CleanPressStyle())
+            }
+        }
+        .padding(6)
+        .modifier(MainTabLiquidGlassMod())
+        .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
+    }
+
     private let tabSpecs: [(String, String)] = [
-        ("超分辨率", "sparkles"), ("补帧", "forward.frame"), ("图片放大", "photo"), ("设置", "gearshape")
+        ("超分辨率", "sparkles"), ("补帧", "forward.frame"), ("图片超分", "photo"), ("设置", "gearshape")
     ]
 
     @ViewBuilder private func tabPage<C: View>(_ tag: Int, @ViewBuilder content: () -> C) -> some View {
@@ -147,40 +226,7 @@ struct MainTabView: View {
             tabPage(2) { ImageUpscaleTabView(sharedVM: sharedVM) }
             tabPage(3) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: 4) {
-                ForEach(0..<4, id: \.self) { idx in
-                    let sel = selectedTab == idx
-                    Button {
-                        withAnimation(VSRAnim.bouncy) { selectedTab = idx }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: tabSpecs[idx].1)
-                                .font(.system(size: 16, weight: .semibold))
-                                .symbolEffect(.bounce, value: selectedTab)
-                            Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundColor(sel ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .contentShape(Capsule())
-                        .background {
-                            if sel {
-                                Capsule()
-                                    .fill(Color.primary.opacity(0.14))
-                                    .matchedGeometryEffect(id: "mainTabActivePill", in: mainTabNS)
-                            }
-                        }
-                    }
-                    .buttonStyle(CleanPressStyle())
-                }
-            }
-            .padding(6)
-            .modifier(MainTabLiquidGlassMod())
-            .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
-            .padding(.horizontal, 14)
-            .padding(.bottom, 4)
-        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { tabBarBody }
         .tint(.primary)
         .preferredColorScheme(scheme)
         .task {
@@ -281,6 +327,9 @@ struct InterpolationTabView: View {
 
     private var otherTaskRunning: Bool { lifecycle.isBusy && !isRunning }
 
+
+
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -358,7 +407,7 @@ struct InterpolationTabView: View {
                                 }
                                 HStack(spacing: 8) {
                                     Text("微调").font(.caption2).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                    Slider(value: $targetFPSVal, in: 24...240, step: 1)
+                                    GlassRangeSlider(value: $targetFPSVal, range: 24...240, step: 1)
                                     Text("\(Int(targetFPSVal.rounded()))fps").font(.caption.weight(.semibold)).monospacedDigit().frame(width: 44, alignment: .trailing)
                                 }
                             }
@@ -384,7 +433,7 @@ struct InterpolationTabView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 8) {
                                     Text("补偿").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                    Slider(value: $motionStrength, in: 0...1.5, step: 0.05).disabled(isRunning)
+                                    GlassRangeSlider(value: $motionStrength, range: 0...1.5, step: 0.05).disabled(isRunning)
                                     Text("\(Int((motionStrength * 100).rounded()))%").font(.caption.weight(.semibold)).monospacedDigit().frame(width: 38, alignment: .trailing)
                                 }
                                 Text("运动补偿强度：0% 纯叠化防变形 · 100% 标准物理轨迹 · 150% 强化跟随").font(.caption2).foregroundColor(.secondary).padding(.leading, 46)
@@ -739,6 +788,49 @@ struct ImageUpscaleTabView: View {
     private var models: [SRModelSpec] { sharedVM.allModels }
     private var otherTaskRunning: Bool { lifecycle.isBusy && !isRunning }
 
+
+    @AppStorage("vsr_img_quality_short") private var imgQuality: String = "0"
+    private let imgQualityOptions = [
+        CleanChipOption(id: "0", title: "原生"), CleanChipOption(id: "720", title: "720P"),
+        CleanChipOption(id: "1080", title: "1080P"), CleanChipOption(id: "1440", title: "2K"), CleanChipOption(id: "2160", title: "4K")
+    ]
+
+    private var effectiveMultForHint: Double {
+        let spec = models.first(where: { $0.id == modelId }) ?? models.first
+        let mScale = Double(spec?.scale ?? 4)
+        if let q = Int(imgQuality), q > 0, let input = inputURL {
+            let sz = ImageUpscaler.originalOrientedSize(of: input)
+            let short = max(1.0, Double(min(sz.width, sz.height)))
+            return Double(q) / short
+        }
+        return scaleKey == "custom" ? customMult : (scaleKey == "native" ? mScale : Double(scaleKey) ?? 4)
+    }
+
+    private var multFootnoteText: String {
+        let base = scaleKey == "custom" ? "已启用自定义倍率：原图尺寸 × \(String(format: "%.2g", customMult))" : "拖动滑块即启用 1.0–4.0× 任意倍率（模型超分后高质量缩放）"
+        if let input = inputURL {
+            let sz = ImageUpscaler.originalOrientedSize(of: input)
+            let m = effectiveMultForHint
+            let mp = (Double(sz.width) * m) * (Double(sz.height) * m) / 1e6
+            if mp > 12 { return base + String(format: " · 提示：预计约 %.0fMP，耗时较长", mp) }
+        }
+        return base
+    }
+
+    private var qualityHintText: String {
+        if let q = Int(imgQuality), q > 0 {
+            let m = effectiveMultForHint
+            var t = String(format: "画质档：输出短边 %dP（约 %.2g× 倍率，模型超分后高质量缩放）", q, m)
+            if let input = inputURL {
+                let sz = ImageUpscaler.originalOrientedSize(of: input)
+                let mp = (Double(sz.width) * m) * (Double(sz.height) * m) / 1e6
+                if mp > 12 { t += String(format: " · 提示：预计约 %.0fMP，大图超分耗时较长", mp) }
+            }
+            return t
+        }
+        return ""
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -746,7 +838,7 @@ struct ImageUpscaleTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
-                            Text("图片放大").font(.subheadline).foregroundColor(.secondary)
+                            Text("图片超分").font(.subheadline).foregroundColor(.secondary)
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -814,17 +906,25 @@ struct ImageUpscaleTabView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                CleanChipGroup(options: scaleOptions, selection: $scaleKey)
+                                CleanChipGroup(options: scaleOptions, selection: Binding(
+                                    get: { scaleKey },
+                                    set: { scaleKey = $0; imgQuality = "0" }
+                                ))
                             }
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 8) {
                                     Text("微调").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                    Slider(value: $customMult, in: 1.0...4.0, step: 0.25).disabled(isRunning)
-                                        .onChange(of: customMult) { _, _ in if scaleKey != "custom" { scaleKey = "custom" } }
+                                    GlassRangeSlider(value: $customMult, range: 1.0...4.0, step: 0.25).disabled(isRunning)
+                                        .onChange(of: customMult) { _, _ in if scaleKey != "custom" { scaleKey = "custom" }; if imgQuality != "0" { imgQuality = "0" } }
                                     Text(String(format: "%.2g×", customMult)).font(.caption.weight(.semibold)).monospacedDigit().frame(width: 38, alignment: .trailing)
                                 }
-                                Text(scaleKey == "custom" ? "已启用自定义倍率：原图尺寸 × \(String(format: "%.2g", customMult))" : "拖动滑块即启用 1.0–4.0× 任意倍率（模型超分后高质量缩放）").font(.caption2).foregroundColor(.secondary).padding(.leading, 46)
+                                Text(multFootnoteText).font(.caption2).foregroundColor(.secondary).padding(.leading, 46)
                             }
+                            HStack(spacing: 8) {
+                                Text("画质").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                CleanChipGroup(options: imgQualityOptions, selection: $imgQuality)
+                            }
+                            if !qualityHintText.isEmpty { Text(qualityHintText).font(.caption2).foregroundColor(.secondary) }
                             HStack(spacing: 8) {
                                 Text("锐度").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 CleanChipGroup(options: sharpnessOptions, selection: $sharpnessRaw)
@@ -845,7 +945,7 @@ struct ImageUpscaleTabView: View {
                         .disabled(isRunning)
 
                         Button { if isRunning { cancelToken?.cancel(); lifecycle.cancelCurrent() } else { startImageUpscale() } } label: {
-                            Text(isRunning ? "停止放大" : (otherTaskRunning ? "其他任务进行中…" : "开始无损放大"))
+                            Text(isRunning ? "停止超分" : (otherTaskRunning ? "其他任务进行中…" : "开始图片超分"))
                                 .font(.subheadline.weight(.bold)).frame(maxWidth: .infinity).padding(.vertical, 13)
                                 .foregroundColor(inputURL == nil && !isRunning ? .secondary : (isRunning || otherTaskRunning ? .primary : (cs == .dark ? Color.black : Color.white)))
                                 .background(Capsule().fill(isRunning ? Color.primary.opacity(0.12) : ((inputURL == nil || otherTaskRunning) ? Color.primary.opacity(0.08) : (cs == .dark ? Color.white : Color.black))))
@@ -867,7 +967,7 @@ struct ImageUpscaleTabView: View {
                                     .animation(.easeOut(duration: 0.35), value: percent)
                             }
                             if !resultInfo.isEmpty { Text(resultInfo).font(.caption2).foregroundColor(.secondary) }
-                            BeforeAfterCompareView(orig: origPreview, sr: srPreview, leftTitle: "原图", rightTitle: "放大后", height: 205)
+                            BeforeAfterCompareView(orig: origPreview, sr: srPreview, leftTitle: "原图", rightTitle: "超分后", height: 205)
                             if outputURL != nil && !isRunning {
                                 HStack(spacing: 8) {
                                     Button { saveImageToPhotos() } label: {
@@ -923,6 +1023,20 @@ struct ImageUpscaleTabView: View {
             }
             .onAppear {
                 if !models.contains(where: { $0.id == modelId }) { modelId = models.first?.id ?? SRModelSpec.defaultModel.id }
+                let qaArgs = ProcessInfo.processInfo.arguments
+                if let ti = qaArgs.firstIndex(of: "-testImage"), ti + 1 < qaArgs.count {
+                    let tu = URL(fileURLWithPath: qaArgs[ti + 1])
+                    adoptImageAsync(tu, copyLocal: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                        guard !isRunning, inputURL != nil else { return }
+                        scaleKey = "2"; imgQuality = "0"
+                        if let qi = qaArgs.firstIndex(of: "-imgQuality"), qi + 1 < qaArgs.count {
+                            imgQuality = qaArgs[qi + 1]
+                        }
+                        startImageUpscale()
+                    }
+                    return
+                }
                 if !didRestoreImage {
                     didRestoreImage = true
                     if inputURL == nil, let p = UserDefaults.standard.string(forKey: "vsr_img_last_path"), FileManager.default.fileExists(atPath: p) {
@@ -930,7 +1044,7 @@ struct ImageUpscaleTabView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showFull) { MaterialZoomSheet(image: srPreview ?? origPreview, title: "图片放大预览") }
+            .sheet(isPresented: $showFull) { MaterialZoomSheet(image: srPreview ?? origPreview, title: "图片超分预览") }
             .alert("无法处理该文件", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
                 Button("知道了", role: .cancel) {}
             } message: { Text(errorMsg ?? "") }
@@ -994,21 +1108,28 @@ struct ImageUpscaleTabView: View {
         guard let input = inputURL, !isRunning, !isImportingImage else { return }
         guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         guard let spec = models.first(where: { $0.id == modelId }) ?? models.first else { return }
-        let mult: Double = scaleKey == "custom" ? customMult : (scaleKey == "native" ? Double(spec.scale) : Double(scaleKey) ?? 4)
+        let mult: Double = {
+            if let q = Int(imgQuality), q > 0 {
+                let sz = ImageUpscaler.originalOrientedSize(of: input)
+                let short = max(1.0, Double(min(sz.width, sz.height)))
+                return Double(q) / short
+            }
+            return scaleKey == "custom" ? customMult : (scaleKey == "native" ? Double(spec.scale) : Double(scaleKey) ?? 4)
+        }()
         let token = CancelToken()
         cancelToken = token
         isRunning = true; saved = false; percent = 0; stage = "准备 AI 模型…"; resultInfo = ""
         let runUUID = UUID()
         imageRunToken = runUUID
-        let scaleLabel = scaleKey == "native" ? "原生" : String(format: "%.2g×", mult)
+        let scaleLabel = (imgQuality != "0") ? "短边\(imgQuality)P" : (scaleKey == "native" ? "原生" : String(format: "%.2g×", mult))
 
         let started = lifecycle.start(
             kind: "image",
-            title: "ZHYRS 图片放大",
+            title: "ZHYRS 图片超分",
             subtitle: "准备模型…",
-            modelTitle: "ZHYRS · 图片无损放大",
+            modelTitle: "ZHYRS · 图片超分",
             resolutionLabel: scaleLabel,
-            finishedLabel: "图片放大完成",
+            finishedLabel: "图片超分完成",
             onCancel: { token.cancel() },
             completion: { result in
                 guard imageRunToken == runUUID else { return }
@@ -1022,14 +1143,14 @@ struct ImageUpscaleTabView: View {
                     origPreview = r.origPreview
                     srPreview = r.srPreview
                     outputURL = r.outputURL
-                    stage = "无损放大完成"
+                    stage = "图片超分完成"
                     resultInfo = "\(r.outW)×\(r.outH) · \(String(format: "%.2f", mb)) MB（无损 PNG）"
                 case .failure(let error):
                     if TaskLifecycleCenter.isUserCancellation(error) {
                         stage = "已停止"
                         resultInfo = "已手动停止，可重新点击开始"
                     } else {
-                        stage = "放大失败"
+                        stage = "图片超分失败"
                         errorMsg = error.localizedDescription
                     }
                 }
@@ -1040,7 +1161,7 @@ struct ImageUpscaleTabView: View {
                     softening: SharpnessStyle.softening(forRaw: sharpnessRaw),
                     cancelToken: token,
                     onProgress: { ratio in
-                        progress(percent: ratio * 100, stage: ratio < 0.94 ? "AI 推理放大中" : "正在写入无损 PNG")
+                        progress(percent: ratio * 100, stage: ratio < 0.94 ? "AI 超分推理中" : "正在写入无损 PNG")
                         Task { @MainActor in if isRunning { percent = min(99.5, ratio * 100) } }
                     }
                 )
@@ -1104,23 +1225,18 @@ struct SettingsTabView: View {
 
                         VStack(alignment: .leading, spacing: 8) {
                             Text("推理模式").font(.caption).foregroundColor(.secondary)
-                            HStack(spacing: 6) {
-                                CleanChip(title: "硬件加速", selected: !sharedVM.forceCPUStable) {
-                                    sharedVM.forceCPUStable = false; UserDefaults.standard.set(false, forKey: "vsr_force_cpu_stable")
-                                }
-                                CleanChip(title: "稳定 CPU", selected: sharedVM.forceCPUStable) {
-                                    sharedVM.forceCPUStable = true; UserDefaults.standard.set(true, forKey: "vsr_force_cpu_stable")
-                                }
-                            }
+                            CleanChipGroup(options: [CleanChipOption(id: "0", title: "硬件加速"), CleanChipOption(id: "1", title: "稳定 CPU")], selection: Binding(
+                                get: { sharedVM.forceCPUStable ? "1" : "0" },
+                                set: { id in let v = (id == "1"); sharedVM.forceCPUStable = v; UserDefaults.standard.set(v, forKey: "vsr_force_cpu_stable") }
+                            ))
                         }.cleanCard()
 
                         VStack(alignment: .leading, spacing: 8) {
                             Text("外观模式").font(.caption).foregroundColor(.secondary)
-                            HStack(spacing: 6) {
-                                CleanChip(title: "跟随系统", selected: appearanceMode == 0) { appearanceMode = 0 }
-                                CleanChip(title: "浅色", selected: appearanceMode == 1) { appearanceMode = 1 }
-                                CleanChip(title: "深色", selected: appearanceMode == 2) { appearanceMode = 2 }
-                            }
+                            CleanChipGroup(options: [CleanChipOption(id: "0", title: "跟随系统"), CleanChipOption(id: "1", title: "浅色"), CleanChipOption(id: "2", title: "深色")], selection: Binding(
+                                get: { String(appearanceMode) },
+                                set: { appearanceMode = Int($0) ?? 0 }
+                            ))
                             VStack(alignment: .leading, spacing: 8) {
                                 Toggle("背景流光动效", isOn: $bgAnimEnabled).font(.caption).tint(.primary)
                                 Toggle("液态玻璃省电模式", isOn: $lowPowerUI).font(.caption).tint(.primary)

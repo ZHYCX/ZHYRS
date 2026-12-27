@@ -52,6 +52,7 @@ public class MainActivity extends Activity {
     private final View[] pages = new View[4];
     private final TextView[] tabViews = new TextView[4];
     private View tabPill, tabBarFrame, tabRow;
+    private android.animation.ValueAnimator tabStretchAnim;
     // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
     private static final android.animation.TimeInterpolator Q_SPRING = t -> {
         if (t <= 0f) return 0f;
@@ -145,7 +146,8 @@ public class MainActivity extends Activity {
     private int imgLoadSeq = 0;
     private TextView imgStageTv, imgResultTv, imgModelTv, imgPlayBtn, imgShareBtn;
     private Button imgStartBtn;
-    private LinearLayout imgScaleRow, imgSharpRow, imgDoneRow;
+    private LinearLayout imgScaleRow, imgSharpRow, imgDoneRow, imgShortRow;
+    private int imgShortEdge = 0;
     private CompareView imgCompare;
     private Bitmap imgOrigP = null, imgSrP = null;
     private ImageView imgPreviewIv;
@@ -189,7 +191,7 @@ public class MainActivity extends Activity {
 
         // 底部四菜单：图标+文字圆角悬浮底栏 + Q 弹滑动高亮胶囊（与 iOS 底栏观感同步）
         FrameLayout tabFrame = new FrameLayout(this);
-        tabFrame.setBackground(bg(CARD, 22, BORDER));
+        tabFrame.setBackground(new GlassWidgets.GlassTrackBgDrawable(isNight));
         tabFrame.setElevation(dp(10));
         LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(-1, dp(66));
         tbLp.setMargins(dp(12), dp(4), dp(12), dp(10));
@@ -197,7 +199,7 @@ public class MainActivity extends Activity {
         tabBarFrame = tabFrame;
 
         tabPill = new View(this);
-        tabPill.setBackground(bg(PRIMARY_BG, 18, 0));
+        tabPill.setBackground(new GlassWidgets.GlassLensDrawable(isNight));
         FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(0, dp(54));
         pillLp.leftMargin = dp(6);
         pillLp.topMargin = dp(6);
@@ -210,7 +212,7 @@ public class MainActivity extends Activity {
         tabBar.setPadding(dp(6), dp(6), dp(6), dp(6));
         tabRow = tabBar;
         tabFrame.addView(tabBar, new FrameLayout.LayoutParams(-1, -1));
-        String[] tabs = {"超分辨率", "补帧", "图片放大", "设置"};
+        String[] tabs = {"超分辨率", "补帧", "图片超分", "设置"};
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             TextView tv = tv(tabs[i], 10, SUB, i == currentTab);
@@ -241,7 +243,7 @@ public class MainActivity extends Activity {
         pages[1] = buildInterpPage();
         pages[2] = buildImagePage();
         pages[3] = buildSettingsPage();
-        for (View p : pages) pageContainer.addView(p, new FrameLayout.LayoutParams(-1, -1));
+        for (View p : pages) { pageContainer.addView(p, new FrameLayout.LayoutParams(-1, -1)); GlassWidgets.wrapAllChipRows(p, isNight); applyGlassSeeks(p); }
 
         setContentView(root);
 
@@ -310,7 +312,11 @@ public class MainActivity extends Activity {
     }
 
     private void addParamRow(LinearLayout card, String label, View content) {
-        LinearLayout r = rowWithLabel(label, content);
+        View wrapped = content;
+        if (GlassWidgets.isChipRow(content)) {
+            wrapped = new GlassWidgets.GlassSegBar(this, (LinearLayout) content, isNight);
+        }
+        LinearLayout r = rowWithLabel(label, wrapped);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         if (card.getChildCount() > 0) lp.setMargins(0, dp(8), 0, 0);
         r.setLayoutParams(lp);
@@ -322,6 +328,7 @@ public class MainActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(2), 0, dp(2), 0);
         t.setBackground(chipBg(sel));
+        GlassWidgets.markChip(t, sel);
         t.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 1f));
         t.setOnClickListener(l);
         attachPressAnim(t);
@@ -329,6 +336,12 @@ public class MainActivity extends Activity {
     }
 
     private void styleChip(TextView t, boolean sel) {
+        GlassWidgets.setSel(t, sel);
+        if (t.getParent() != null && t.getParent().getParent() instanceof GlassWidgets.GlassSegBar) {
+            GlassWidgets.styleChipInGlass(t, sel, isNight);
+            ((GlassWidgets.GlassSegBar) t.getParent().getParent()).notifyChipState();
+            return;
+        }
         Object prev = t.getTag();
         boolean changed = (prev instanceof Boolean) && ((Boolean) prev) != sel;
         t.setTag(sel);
@@ -418,14 +431,16 @@ public class MainActivity extends Activity {
             pages[i].setVisibility(show ? View.VISIBLE : View.GONE);
             styleTabItem(i, show);
             pages[i].animate().cancel();
-            if (show && i != prev) {
+            if (!show) {
+                pages[i].setAlpha(1f); pages[i].setTranslationY(0f); pages[i].setScaleX(1f); pages[i].setScaleY(1f);
+            } else if (i != prev && pageContainer.getWindowToken() != null) {
                 pages[i].setAlpha(0f);
                 pages[i].setTranslationY(dp(34));
                 pages[i].setScaleX(0.92f);
                 pages[i].setScaleY(0.92f);
                 pages[i].animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setDuration(540)
                         .setInterpolator(Q_SPRING).start();
-            } else if (!show) {
+            } else {
                 pages[i].setAlpha(1f);
                 pages[i].setTranslationY(0f);
                 pages[i].setScaleX(1f);
@@ -435,8 +450,25 @@ public class MainActivity extends Activity {
         if (tabRow != null && tabPill != null) {
             int single = (tabRow.getWidth() - dp(12)) / 4;
             if (single > 0) {
+                float toX = currentTab * single;
                 tabPill.animate().cancel();
-                tabPill.animate().translationX(currentTab * single).setDuration(520).setInterpolator(Q_SPRING).start();
+                if (tabStretchAnim != null) tabStretchAnim.cancel();
+                tabPill.setPivotX(tabPill.getWidth() * 0.5f);
+                tabPill.setPivotY(tabPill.getHeight() * 0.5f);
+                tabPill.animate().translationX(toX).setDuration(520).setInterpolator(Q_SPRING).start();
+                android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(0f, 1f);
+                va.setDuration(540);
+                va.setInterpolator(Q_SPRING);
+                va.addUpdateListener(animation -> {
+                    float f = (float) animation.getAnimatedValue();
+                    float env = (float) Math.sin(Math.min(1.0, Math.max(0.0, f)) * Math.PI);
+                    float sx = 1f + 0.34f * env;
+                    float sy = 1f - 0.07f * env;
+                    tabPill.setScaleX(sx);
+                    tabPill.setScaleY(sy);
+                });
+                tabStretchAnim = va;
+                va.start();
             }
         }
         if (currentTab == 3) refreshSettingsMaterialPreview();
@@ -490,9 +522,9 @@ public class MainActivity extends Activity {
         if (tabViews[i] == null) return;
         TextView t = tabViews[i];
         t.setBackgroundColor(Color.TRANSPARENT);
-        t.setTextColor(show ? PRIMARY_TEXT : SUB);
+        t.setTextColor(show ? TEXT : SUB);
         t.setTypeface(show ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        t.setCompoundDrawables(null, tabIcon(i, show ? PRIMARY_TEXT : SUB), null, null);
+        t.setCompoundDrawables(null, tabIcon(i, show ? TEXT : SUB), null, null);
     }
 
     private String fmtMult(double v) {
@@ -1600,7 +1632,7 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(0, 0, 0, dp(20));
         sv.addView(root);
-        headerRow(root, "图片放大");
+        headerRow(root, "图片超分");
 
         LinearLayout sc = cleanCard();
         imgPlaceholder = tv("放入图片（不支持视频）", 12, SUB, false);
@@ -1634,7 +1666,7 @@ public class MainActivity extends Activity {
         String[] sKeys = {"2", "4", "custom", "native"}, sNames = {"2×", "4×", "自定义", "原生"};
         for (int i = 0; i < 4; i++) {
             final String key = sKeys[i];
-            TextView c = cleanChip(sNames[i], imgScaleKey.equals(key), v -> { imgScaleKey = key; refreshImgScaleChips(); });
+            TextView c = cleanChip(sNames[i], imgScaleKey.equals(key), v -> { imgScaleKey = key; imgShortEdge = 0; prefs.edit().putString("img_scale_key", imgScaleKey).putInt("img_short_edge_127", 0).apply(); refreshImgScaleChips(); });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
             if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
             imgScaleRow.addView(c, lp);
@@ -1691,9 +1723,28 @@ public class MainActivity extends Activity {
             imgSharpRow.addView(c, lp);
         }
         addParamRow(pc, "锐度", imgSharpRow);
+        imgShortEdge = prefs.getInt("img_short_edge_127", 0);
+        imgShortRow = new LinearLayout(this); imgShortRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] qLabels = {"原生", "720P", "1080P", "2K", "4K"};
+        final int[] qVals = {0, 720, 1080, 1440, 2160};
+        for (int i = 0; i < qVals.length; i++) {
+            final int seVal = qVals[i];
+            TextView c = cleanChip(qLabels[i], seVal == imgShortEdge, v -> {
+                imgShortEdge = seVal;
+                prefs.edit().putInt("img_short_edge_127", imgShortEdge).apply();
+                refreshImgShortChips();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            if (i > 0) lp.setMargins(dp(4), 0, 0, 0);
+            imgShortRow.addView(c, lp);
+        }
+        addParamRow(pc, "画质", imgShortRow);
+        refreshImgScaleChips();
+        refreshImgSharpChips();
+        refreshImgShortChips();
         root.addView(pc);
 
-        imgStartBtn = mainBtn("开始无损放大");
+        imgStartBtn = mainBtn("开始图片超分");
         styleMainBtn(imgStartBtn, false, false);
         imgStartBtn.setOnClickListener(v -> startImgTask());
         root.addView(imgStartBtn);
@@ -1705,8 +1756,8 @@ public class MainActivity extends Activity {
         imgResultTv.setPadding(0, dp(4), 0, dp(6));
         rc.addView(imgResultTv);
         imgCompare = new CompareView(this);
-        imgCompare.setLabels("原图", "放大后");
-        imgCompare.setLabels("原图", "放大后");
+        imgCompare.setLabels("原图", "超分后");
+        imgCompare.setLabels("原图", "超分后");
         imgCompare.setBackground(bg(Color.BLACK, 14, 0));
         imgCompare.setClipToOutline(true);
         rc.addView(imgCompare, new LinearLayout.LayoutParams(-1, dp(200)));
@@ -1726,9 +1777,30 @@ public class MainActivity extends Activity {
         return sv;
     }
 
+
+    private void applyGlassSeeks(View v) {
+        if (v instanceof android.widget.SeekBar) {
+            GlassWidgets.styleSeekBar((android.widget.SeekBar) v, isNight);
+        } else if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) applyGlassSeeks(g.getChildAt(i));
+        }
+    }
+
     private void refreshImgScaleChips() {
-        String[] sKeys = {"2", "4", "custom", "native"};
-        for (int i = 0; i < 4; i++) styleChip((TextView) imgScaleRow.getChildAt(i), imgScaleKey.equals(sKeys[i]));
+        if (imgScaleRow != null) {
+            String[] sKeys = {"2", "4", "custom", "native"};
+            for (int i = 0; i < 4; i++) styleChip((TextView) imgScaleRow.getChildAt(i), imgScaleKey.equals(sKeys[i]) && imgShortEdge == 0);
+        }
+        refreshImgShortChips();
+    }
+
+    private void refreshImgShortChips() {
+        if (imgShortRow == null) return;
+        final int[] qVals = {0, 720, 1080, 1440, 2160};
+        for (int i = 0; i < imgShortRow.getChildCount(); i++) {
+            styleChip((TextView) imgShortRow.getChildAt(i), qVals[i] == imgShortEdge);
+        }
     }
 
     private void refreshImgSharpChips() {
@@ -1834,20 +1906,41 @@ public class MainActivity extends Activity {
     }
 
     private void startImgTask() {
+        if (imgRunning) { toast("正在超分中，请稍候"); return; }
         if (imgUri == null) { toast("请先选择图片"); return; }
         imgRunning = true;
-        imgStartBtn.setText("正在放大…"); styleMainBtn(imgStartBtn, true, true);
+        imgStartBtn.setText("正在超分…"); styleMainBtn(imgStartBtn, true, true);
         imgDoneRow.setVisibility(View.GONE);
         imgStageTv.setText("AI 模型推理放大中…");
         double mult = imgScaleKey.equals("custom") ? imgCustomMult : (imgScaleKey.equals("native") ? imgModelScale : Double.parseDouble(imgScaleKey));
+        if (imgOrigP != null) {
+            double estMP = (imgOrigP.getWidth() & ~1) * (imgOrigP.getHeight() & ~1) * mult * mult / 1e6;
+            if (estMP > 12.0) imgResultTv.setText("提示：预计输出约 " + String.format(Locale.US, "%.0f", estMP) + "MP，大图超分耗时较长，建议保持前台运行");
+        }
+        if (imgShortEdge > 0) {
+            int iw = imgOrigP != null ? imgOrigP.getWidth() : 0, ih = imgOrigP != null ? imgOrigP.getHeight() : 0;
+            if (iw <= 0 || ih <= 0) {
+                try (java.io.InputStream in = getContentResolver().openInputStream(imgUri)) {
+                    android.graphics.BitmapFactory.Options bo = new android.graphics.BitmapFactory.Options();
+                    bo.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeStream(in, null, bo);
+                    iw = bo.outWidth; ih = bo.outHeight;
+                } catch (Exception ignored) {}
+            }
+            int md = Math.min(iw, ih);
+            if (md > 0) {
+                mult = (double) imgShortEdge / md;
+                imgStageTv.setText("按 " + imgShortEdge + "P 短边超分中…");
+            }
+        }
         ImageUpscaleProcessor.DoneCallback cb = new ImageUpscaleProcessor.DoneCallback() {
             @Override public void onDone(Uri mediaUri, String filePath, Bitmap origP, Bitmap srP, int outW, int outH, double mb) {
                 runOnUiThread(() -> {
                     imgRunning = false; imgSaved = true;
-                    imgStartBtn.setText("开始无损放大"); styleMainBtn(imgStartBtn, true, false);
+                    imgStartBtn.setText("开始图片超分"); styleMainBtn(imgStartBtn, true, false);
                     imgSrP = srP; imgOutputMediaUri = mediaUri;
                     imgCompare.setImages(origP != null ? origP : imgOrigP, srP);
-                    imgStageTv.setText("无损放大完成");
+                    imgStageTv.setText("图片超分完成");
                     imgResultTv.setText(outW + "×" + outH + " · " + String.format(Locale.US, "%.2f", mb) + " MB（无损 PNG，已存相册）");
                     imgDoneRow.setVisibility(View.VISIBLE);
                 });
@@ -1855,9 +1948,9 @@ public class MainActivity extends Activity {
             @Override public void onError(String msg) {
                 runOnUiThread(() -> {
                     imgRunning = false;
-                    imgStartBtn.setText("开始无损放大"); styleMainBtn(imgStartBtn, true, false);
-                    imgStageTv.setText("放大失败"); imgResultTv.setText(msg);
-                    new AlertDialog.Builder(MainActivity.this).setTitle("放大失败").setMessage(msg).setPositiveButton("知道了", null).show();
+                    imgStartBtn.setText("开始图片超分"); styleMainBtn(imgStartBtn, true, false);
+                    imgStageTv.setText("图片超分失败"); imgResultTv.setText(msg);
+                    new AlertDialog.Builder(MainActivity.this).setTitle("图片超分失败").setMessage(msg).setPositiveButton("知道了", null).show();
                 });
             }
         };
@@ -2217,12 +2310,21 @@ public class MainActivity extends Activity {
         if (imgPath != null) {
             switchTab(2);
             // 将文件路径转成可解码 Uri 走统一严格图片校验
+            int seqBefore = imgLoadSeq;
             adoptImageUri(Uri.fromFile(new File(imgPath)));
-            if (imgUri != null) {
-                if (intent.hasExtra("scale")) imgScaleKey = String.valueOf(intent.getIntExtra("scale", 2));
-                refreshImgScaleChips();
-                new android.os.Handler(getMainLooper()).postDelayed(this::startImgTask, 600);
-            }
+            final double reqMult = intent.hasExtra("scale") ? intent.getIntExtra("scale", 2) : -1;
+            final int reqSE = intent.getIntExtra("imgShortEdge", 0);
+            android.os.Handler hh = new android.os.Handler(getMainLooper());
+            hh.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (imgLoading && imgLoadSeq != seqBefore + 0) { hh.postDelayed(this, 250); return; }
+                    if (imgLoading) { hh.postDelayed(this, 250); return; }
+                    if (reqMult > 0) { imgScaleKey = String.valueOf((int) reqMult); imgShortEdge = 0; }
+                    if (reqSE > 0) { imgShortEdge = reqSE; }
+                    refreshImgScaleChips();
+                    startImgTask();
+                }
+            }, 600);
         }
     }
 
