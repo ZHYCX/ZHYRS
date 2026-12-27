@@ -7,9 +7,11 @@ struct CleanPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         // 轻量缩放+透明度变换（不使用 .interactive() 玻璃形变，不会双重形变）
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.975 : 1)
-            .opacity(configuration.isPressed ? 0.92 : 1)
-            .animation(VSRAnim.press, value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .opacity(configuration.isPressed ? 0.9 : 1)
+            .animation(configuration.isPressed
+                ? Animation.spring(response: 0.18, dampingFraction: 0.85)
+                : Animation.spring(response: 0.32, dampingFraction: 0.52), value: configuration.isPressed)
     }
 }
 
@@ -139,7 +141,7 @@ struct CleanChipGroup: View {
             ForEach(options) { opt in
                 let isSelected = selection == opt.id
                 Button {
-                    withAnimation(reduceMotion ? Animation.easeOut(duration: 0.15) : VSRAnim.morph) {
+                    withAnimation(reduceMotion ? Animation.easeOut(duration: 0.15) : VSRAnim.bouncy) {
                         selection = opt.id
                     }
                 } label: {

@@ -838,6 +838,8 @@ enum VSRAnim {
     static let morph = Animation.spring(response: 0.34, dampingFraction: 0.90, blendDuration: 0)
     static let snappy = Animation.spring(response: 0.28, dampingFraction: 0.91, blendDuration: 0)
     static let gentle = Animation.spring(response: 0.42, dampingFraction: 0.94, blendDuration: 0)
+    static let bouncy = Animation.spring(response: 0.34, dampingFraction: 0.56, blendDuration: 0)
+    static let tabSwitch = Animation.spring(response: 0.40, dampingFraction: 0.66, blendDuration: 0)
 }
 
 

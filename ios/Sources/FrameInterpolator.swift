@@ -44,6 +44,7 @@ final class FrameInterpolator {
              factor: Int,
              maxDuration: Double,
              flowAccuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy = .medium,
+             motionStrength: Double = 1.0,
              onMeta: (Meta) -> Void,
              onStage: (String) -> Void,
              onLog: (String) -> Void,
@@ -259,7 +260,7 @@ final class FrameInterpolator {
                                let b1 = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
                                 let br0 = CVPixelBufferGetBytesPerRow(p), br1 = CVPixelBufferGetBytesPerRow(pb)
                                 Self.blendWarp(alpha: alpha, b0: b0, br0: br0, srcW: w, srcH: h,
-                                               b1: b1, br1: br1, flow: flowArr, into: &frameBuf)
+                                               b1: b1, br1: br1, flow: flowArr, motionScale: motionStrength, into: &frameBuf)
                             }
                             CVPixelBufferUnlockBaseAddress(p, .readOnly)
                             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
@@ -376,7 +377,7 @@ final class FrameInterpolator {
     }
 
     private static func blendWarp(alpha: Double, b0: UnsafePointer<UInt8>, br0: Int, srcW: Int, srcH: Int,
-                                  b1: UnsafePointer<UInt8>, br1: Int, flow: [Float]?, into dst: inout [UInt8]) {
+                                  b1: UnsafePointer<UInt8>, br1: Int, flow: [Float]?, motionScale: Double, into dst: inout [UInt8]) {
         dst.withUnsafeMutableBufferPointer { dstBuf in
             guard let dp = dstBuf.baseAddress else { return }
             let invA = 1.0 - alpha
@@ -389,8 +390,8 @@ final class FrameInterpolator {
                         var fx = 0.0, fy = 0.0
                         if let fp = fp {
                             let idx = rowF + x * 2
-                            fx = max(-64, min(64, Double(fp[idx])))
-                            fy = max(-64, min(64, Double(fp[idx + 1])))
+                            fx = max(-96, min(96, Double(fp[idx]) * motionScale))
+                            fy = max(-96, min(96, Double(fp[idx + 1]) * motionScale))
                         }
                         let x0 = min(Double(srcW - 1), max(0, Double(x) - alpha * fx))
                         let y0 = min(Double(srcH - 1), max(0, Double(y) - alpha * fy))

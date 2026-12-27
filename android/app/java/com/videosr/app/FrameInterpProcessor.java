@@ -30,12 +30,13 @@ public class FrameInterpProcessor {
     public static void cancel() { cancelFlag = true; }
 
     public static void run(final Context ctx, final File inputFile, final String displayBaseName,
-                           final int factor, final double maxDurationSec, final int modelProfile,
+                           final int factor, final double maxDurationSec, final int modelProfile, final int motionPct,
                            final VideoProcessor.Callback cb) {
         cancelFlag = false;
         final int f = Math.max(1, Math.min(4, factor));
         final int mp = Math.max(0, Math.min(2, modelProfile));
-        new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, mp, cb)).start();
+        final int mpct = Math.max(0, Math.min(150, motionPct));
+        new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, mp, mpct, cb)).start();
     }
 
     /** 封装器状态管理（单实例维护 started / track / 结束标记，绝不错乱） */
@@ -86,7 +87,7 @@ public class FrameInterpProcessor {
         }
     }
 
-    private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, int modelProfile, VideoProcessor.Callback cb) {
+    private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, int modelProfile, int motionPct, VideoProcessor.Callback cb) {
         long tStart = System.currentTimeMillis();
         final int mvBlock = modelProfile == 0 ? 24 : (modelProfile == 2 ? 12 : 16);
         final int mvSearch = modelProfile == 0 ? 10 : (modelProfile == 2 ? 18 : 12);
@@ -213,7 +214,7 @@ public class FrameInterpProcessor {
                                     if (k == 0) {
                                         outFrame = prevRgb;
                                     } else {
-                                        outFrame = blendMotion(prevRgb, rgb, outW, outH, (double) k / factor, mvs, mvBlock);
+                                        outFrame = blendMotion(prevRgb, rgb, outW, outH, (double) k / factor, mvs, mvBlock, motionPct / 100.0);
                                     }
                                     gl.drawFrame(outFrame, baseNs + (long) (k * dtSec / factor * 1_000_000_000L));
                                     outFrames++;
@@ -338,7 +339,7 @@ public class FrameInterpProcessor {
         return out;
     }
 
-    private static byte[] blendMotion(byte[] rgb0, byte[] rgb1, int w, int h, double alpha, int[] mvs, int block) {
+    private static byte[] blendMotion(byte[] rgb0, byte[] rgb1, int w, int h, double alpha, int[] mvs, int block, double motionScale) {
         byte[] out = new byte[w * h * 3];
         int gx = Math.max(1, w / block), gyMax = Math.max(0, h / block - 1), gxMax = Math.max(0, gx - 1);
         for (int y = 0; y < h; y++) {
@@ -346,7 +347,7 @@ public class FrameInterpProcessor {
             for (int x = 0; x < w; x++) {
                 int bx = Math.min(gxMax, x / block);
                 double vx = 0, vy = 0;
-                if (mvs != null) { int mi = (gy * gx + bx) * 2; vx = mvs[mi]; vy = mvs[mi + 1]; }
+                if (mvs != null) { int mi = (gy * gx + bx) * 2; vx = mvs[mi] * motionScale; vy = mvs[mi + 1] * motionScale; }
                 int x0 = clampI((int) Math.round(x - alpha * vx), 0, w - 1);
                 int y0 = clampI((int) Math.round(y - alpha * vy), 0, h - 1);
                 int x1 = clampI((int) Math.round(x + (1 - alpha) * vx), 0, w - 1);

@@ -111,17 +111,64 @@ struct MainTabView: View {
     }()
 
     private var scheme: ColorScheme? { appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil) }
+    @Namespace private var mainTabNS
+    private let tabSpecs: [(String, String)] = [
+        ("超分辨率", "sparkles"), ("补帧", "forward.frame"), ("图片放大", "photo"), ("设置", "gearshape")
+    ]
+
+    @ViewBuilder private func tabPage<C: View>(_ tag: Int, @ViewBuilder content: () -> C) -> some View {
+        let active = selectedTab == tag
+        content()
+            .opacity(active ? 1 : 0)
+            .scaleEffect(active ? 1.0 : 0.93)
+            .offset(y: active ? 0 : 22)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+            .zIndex(active ? 1 : 0)
+            .animation(VSRAnim.tabSwitch, value: selectedTab)
+    }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            CleanSRView(vm: sharedVM)
-                .tabItem { Label("超分辨率", systemImage: "sparkles") }.tag(0)
-            InterpolationTabView(sharedVM: sharedVM, selectedTab: $selectedTab)
-                .tabItem { Label("补帧", systemImage: "forward.frame") }.tag(1)
-            ImageUpscaleTabView(sharedVM: sharedVM)
-                .tabItem { Label("图片放大", systemImage: "photo") }.tag(2)
-            SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab)
-                .tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
+        ZStack {
+            tabPage(0) { CleanSRView(vm: sharedVM) }
+            tabPage(1) { InterpolationTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
+            tabPage(2) { ImageUpscaleTabView(sharedVM: sharedVM) }
+            tabPage(3) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack(spacing: 4) {
+                ForEach(0..<4, id: \.self) { idx in
+                    let sel = selectedTab == idx
+                    Button {
+                        withAnimation(VSRAnim.bouncy) { selectedTab = idx }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: tabSpecs[idx].1)
+                                .font(.system(size: 16, weight: .semibold))
+                                .symbolEffect(.bounce, value: selectedTab)
+                            Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(sel ? .primary : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .contentShape(Capsule())
+                        .background {
+                            if sel {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.14))
+                                    .matchedGeometryEffect(id: "mainTabActivePill", in: mainTabNS)
+                            }
+                        }
+                    }
+                    .buttonStyle(CleanPressStyle())
+                }
+            }
+            .padding(6)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+            .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 4)
         }
         .tint(.primary)
         .preferredColorScheme(scheme)
@@ -156,7 +203,7 @@ struct MainTabView: View {
                 kind = url.lastPathComponent.isEmpty ? (TaskLifecycleCenter.shared.activeKind ?? "sr") : url.lastPathComponent
             }
             let idx = TaskLifecycleCenter.shared.tabIndex(for: kind)
-            withAnimation(VSRAnim.snappy) { selectedTab = idx }
+            withAnimation(VSRAnim.bouncy) { selectedTab = idx }
         }
         .onChange(of: scenePhase) { _, phase in
             // 点灵动岛/切后台再回来只恢复界面，不重置任务、不重设素材、不重开任务
@@ -180,6 +227,7 @@ struct InterpolationTabView: View {
     @State private var thumb: UIImage?
     @State private var factor: Int = 2
     @AppStorage("vsr_interp_flow_model") private var flowModelId: String = "medium"
+    @AppStorage("vsr_interp_motion_strength") private var motionStrength: Double = 1.0
     @State private var durIndex: Int = 1
     @State private var isRunning = false
     @State private var percent: Double = 0
@@ -302,6 +350,14 @@ struct InterpolationTabView: View {
                             HStack(spacing: 8) {
                                 Text("范围").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 CleanChipGroup(options: durOptions, selection: Binding(get: { String(durIndex) }, set: { durIndex = Int($0) ?? 1 }))
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text("补偿").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                    Slider(value: $motionStrength, in: 0...1.5, step: 0.05).disabled(isRunning)
+                                    Text("\(Int((motionStrength * 100).rounded()))%").font(.caption.weight(.semibold)).monospacedDigit().frame(width: 38, alignment: .trailing)
+                                }
+                                Text("运动补偿强度：0% 纯叠化防变形 · 100% 标准物理轨迹 · 150% 强化跟随").font(.caption2).foregroundColor(.secondary).padding(.leading, 46)
                             }
                             Text("目标帧率 \(targetFPSLabel)").font(.caption2).foregroundColor(.secondary)
                         }.cleanCard()
@@ -565,7 +621,7 @@ struct InterpolationTabView: View {
             },
             operation: { progress in
                 try await engine.run(
-                    input: input, output: out, factor: factor, maxDuration: maxDuration, flowAccuracy: flowAccuracy,
+                    input: input, output: out, factor: factor, maxDuration: maxDuration, flowAccuracy: flowAccuracy, motionStrength: motionStrength,
                     onMeta: { m in
                         Task { @MainActor in
                             if isRunning { statsLine = "原 \(String(format: "%.1f", m.sourceFPS)) → 目标 \(String(format: "%.1f", m.targetFPS)) fps · 约 \(m.estFrames) 帧" }
@@ -633,8 +689,10 @@ struct ImageUpscaleTabView: View {
     @State private var imageRunToken: UUID?
 
     private let scaleOptions = [
-        CleanChipOption(id: "2", title: "2×"), CleanChipOption(id: "4", title: "4×"), CleanChipOption(id: "native", title: "原生")
+        CleanChipOption(id: "2", title: "2×"), CleanChipOption(id: "4", title: "4×"),
+        CleanChipOption(id: "custom", title: "自定义"), CleanChipOption(id: "native", title: "原生")
     ]
+    @AppStorage("vsr_img_custom_mult") private var customMult: Double = 1.5
     private let sharpnessOptions = [
         CleanChipOption(id: "natural", title: "自然"),
         CleanChipOption(id: "balanced", title: "均衡"),
@@ -719,6 +777,15 @@ struct ImageUpscaleTabView: View {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 CleanChipGroup(options: scaleOptions, selection: $scaleKey)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text("微调").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                    Slider(value: $customMult, in: 1.0...4.0, step: 0.25).disabled(isRunning)
+                                        .onChange(of: customMult) { _, _ in if scaleKey != "custom" { scaleKey = "custom" } }
+                                    Text(String(format: "%.2g×", customMult)).font(.caption.weight(.semibold)).monospacedDigit().frame(width: 38, alignment: .trailing)
+                                }
+                                Text(scaleKey == "custom" ? "已启用自定义倍率：原图尺寸 × \(String(format: "%.2g", customMult))" : "拖动滑块即启用 1.0–4.0× 任意倍率（模型超分后高质量缩放）").font(.caption2).foregroundColor(.secondary).padding(.leading, 46)
                             }
                             HStack(spacing: 8) {
                                 Text("锐度").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -889,13 +956,13 @@ struct ImageUpscaleTabView: View {
         guard let input = inputURL, !isRunning, !isImportingImage else { return }
         guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         guard let spec = models.first(where: { $0.id == modelId }) ?? models.first else { return }
-        let mult: Double = scaleKey == "native" ? Double(spec.scale) : Double(scaleKey) ?? 4
+        let mult: Double = scaleKey == "custom" ? customMult : (scaleKey == "native" ? Double(spec.scale) : Double(scaleKey) ?? 4)
         let token = CancelToken()
         cancelToken = token
         isRunning = true; saved = false; percent = 0; stage = "准备 AI 模型…"; resultInfo = ""
         let runUUID = UUID()
         imageRunToken = runUUID
-        let scaleLabel = scaleKey == "native" ? "原生" : "\(Int(mult))×"
+        let scaleLabel = scaleKey == "native" ? "原生" : String(format: "%.2g×", mult)
 
         let started = lifecycle.start(
             kind: "image",

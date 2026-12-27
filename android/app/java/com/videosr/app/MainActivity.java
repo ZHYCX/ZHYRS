@@ -51,6 +51,15 @@ public class MainActivity extends Activity {
     private FrameLayout pageContainer;
     private final View[] pages = new View[4];
     private final TextView[] tabViews = new TextView[4];
+    // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
+    private static final android.animation.TimeInterpolator Q_SPRING = t -> {
+        if (t <= 0f) return 0f;
+        if (t >= 1f) return 1f;
+        return (float) (1.0 - Math.exp(-6.5 * t) * Math.cos(11.0 * t));
+    };
+    private double imgCustomMult = 1.5, intMotionStrength = 1.0;
+    private android.widget.SeekBar imgMultSeek, intMotionSeek;
+    private TextView imgMultValTv, intMotionValTv;
     private int currentTab = 0;
 
     // 模型数据
@@ -290,9 +299,9 @@ public class MainActivity extends Activity {
         t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         t.animate().cancel();
         if (sel && changed) {
-            t.setScaleX(0.94f); t.setScaleY(0.94f);
-            t.animate().scaleX(1f).scaleY(1f).setDuration(220)
-                    .setInterpolator(new android.view.animation.OvershootInterpolator(0.55f)).start();
+            t.setScaleX(0.85f); t.setScaleY(0.85f);
+            t.animate().scaleX(1f).scaleY(1f).setDuration(520)
+                    .setInterpolator(Q_SPRING).start();
         } else {
             t.setScaleX(1f); t.setScaleY(1f);
         }
@@ -303,11 +312,11 @@ public class MainActivity extends Activity {
             int action = event.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 view.animate().cancel();
-                view.animate().scaleX(0.965f).scaleY(0.965f).setDuration(110).start();
+                view.animate().scaleX(0.92f).scaleY(0.92f).setDuration(110).start();
             } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
                 view.animate().cancel();
-                view.animate().scaleX(1f).scaleY(1f).setDuration(240)
-                        .setInterpolator(new android.view.animation.OvershootInterpolator(0.5f)).start();
+                view.animate().scaleX(1f).scaleY(1f).setDuration(520)
+                        .setInterpolator(Q_SPRING).start();
             }
             return false; // 不拦截点击事件
         });
@@ -369,11 +378,19 @@ public class MainActivity extends Activity {
             boolean show = i == currentTab;
             pages[i].setVisibility(show ? View.VISIBLE : View.GONE);
             styleChip(tabViews[i], show);
+            pages[i].animate().cancel();
             if (show && i != prev) {
                 pages[i].setAlpha(0f);
-                pages[i].setTranslationY(dp(10));
-                pages[i].animate().alpha(1f).translationY(0f).setDuration(220)
-                        .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+                pages[i].setTranslationY(dp(34));
+                pages[i].setScaleX(0.92f);
+                pages[i].setScaleY(0.92f);
+                pages[i].animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setDuration(540)
+                        .setInterpolator(Q_SPRING).start();
+            } else if (!show) {
+                pages[i].setAlpha(1f);
+                pages[i].setTranslationY(0f);
+                pages[i].setScaleX(1f);
+                pages[i].setScaleY(1f);
             }
         }
         if (currentTab == 3) refreshSettingsMaterialPreview();
@@ -1118,6 +1135,25 @@ public class MainActivity extends Activity {
             intModelRow.addView(c, mlp);
         }
         addParamRow(pc, "模型", intModelRow);
+        LinearLayout mvRow = new LinearLayout(this);
+        mvRow.setGravity(Gravity.CENTER_VERTICAL);
+        intMotionSeek = new android.widget.SeekBar(this);
+        intMotionSeek.setMax(15); // 0% ~ 150%，步进 10%
+        intMotionSeek.setProgress((int) Math.round(intMotionStrength * 10));
+        mvRow.addView(intMotionSeek, new LinearLayout.LayoutParams(0, -2, 1f));
+        intMotionValTv = tv(Math.round(intMotionStrength * 100) + "%", 12, TEXT, true);
+        intMotionValTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        mvRow.addView(intMotionValTv, new LinearLayout.LayoutParams(dp(50), -2));
+        addParamRow(pc, "补偿", mvRow);
+        intMotionSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                intMotionStrength = progress / 10.0;
+                intMotionValTv.setText((progress * 10) + "%");
+                if (fromUser) prefs.edit().putInt("int_motion_pct", progress * 10).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
         addParamRow(pc, "倍率", intFactorRow);
 
         intDurRow = new LinearLayout(this);
@@ -1298,11 +1334,12 @@ public class MainActivity extends Activity {
         final double maxDur = DUR_VALUES[intDurIdx];
         final int factor = intFactor;
         final int modelProfile = intModelIdx;
+        final int motionPct = (int) Math.round(intMotionStrength * 100);
         new Thread(() -> {
             try {
                 final File f = intDirectFile != null ? intDirectFile : new File(VideoProcessor.findVideoPath(this, intVideoUri));
                 final String base = intDirectFile != null ? f.getName().replaceAll("\\.[^.]+$", "") : intBaseName;
-                FrameInterpProcessor.run(this, f, base, factor, maxDur, modelProfile, new VideoProcessor.Callback() {
+                FrameInterpProcessor.run(this, f, base, factor, maxDur, modelProfile, motionPct, new VideoProcessor.Callback() {
                     @Override public void onLog(String line) { runOnUiThread(() -> appendLog(line)); }
                     @Override public void onProgress(double pct, int done, int total, double fps, double eta, long el, String stg) {
                         runOnUiThread(() -> {
@@ -1379,8 +1416,8 @@ public class MainActivity extends Activity {
         LinearLayout pc = cleanCard();
         imgScaleRow = new LinearLayout(this);
         imgScaleRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[] sKeys = {"2", "4", "native"}, sNames = {"2×", "4×", "原生"};
-        for (int i = 0; i < 3; i++) {
+        String[] sKeys = {"2", "4", "custom", "native"}, sNames = {"2×", "4×", "自定义", "原生"};
+        for (int i = 0; i < 4; i++) {
             final String key = sKeys[i];
             TextView c = cleanChip(sNames[i], imgScaleKey.equals(key), v -> { imgScaleKey = key; refreshImgScaleChips(); });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
@@ -1388,6 +1425,30 @@ public class MainActivity extends Activity {
             imgScaleRow.addView(c, lp);
         }
         addParamRow(pc, "倍率", imgScaleRow);
+
+        LinearLayout mRowSeek = new LinearLayout(this);
+        mRowSeek.setGravity(Gravity.CENTER_VERTICAL);
+        imgMultSeek = new android.widget.SeekBar(this);
+        imgMultSeek.setMax(12); // 1.00x ~ 4.00x，步进 0.25x
+        imgMultSeek.setProgress((int) Math.round((imgCustomMult - 1.0) * 4));
+        mRowSeek.addView(imgMultSeek, new LinearLayout.LayoutParams(0, -2, 1f));
+        imgMultValTv = tv(String.format(Locale.US, "%.2gx", imgCustomMult), 12, TEXT, true);
+        imgMultValTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        mRowSeek.addView(imgMultValTv, new LinearLayout.LayoutParams(dp(50), -2));
+        addParamRow(pc, "微调", mRowSeek);
+        imgMultSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
+                imgCustomMult = 1.0 + progress * 0.25;
+                imgMultValTv.setText(String.format(Locale.US, "%.2gx", imgCustomMult));
+                if (fromUser) {
+                    imgScaleKey = "custom";
+                    prefs.edit().putFloat("img_custom_mult_125", (float) imgCustomMult).apply();
+                    refreshImgScaleChips();
+                }
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar bar) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar bar) {}
+        });
 
         LinearLayout mRow = new LinearLayout(this);
         mRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1449,8 +1510,8 @@ public class MainActivity extends Activity {
     }
 
     private void refreshImgScaleChips() {
-        String[] sKeys = {"2", "4", "native"};
-        for (int i = 0; i < 3; i++) styleChip((TextView) imgScaleRow.getChildAt(i), imgScaleKey.equals(sKeys[i]));
+        String[] sKeys = {"2", "4", "custom", "native"};
+        for (int i = 0; i < 4; i++) styleChip((TextView) imgScaleRow.getChildAt(i), imgScaleKey.equals(sKeys[i]));
     }
 
     private void refreshImgSharpChips() {
@@ -1561,7 +1622,7 @@ public class MainActivity extends Activity {
         imgStartBtn.setText("正在放大…"); styleMainBtn(imgStartBtn, true, true);
         imgDoneRow.setVisibility(View.GONE);
         imgStageTv.setText("AI 模型推理放大中…");
-        double mult = imgScaleKey.equals("native") ? imgModelScale : Double.parseDouble(imgScaleKey);
+        double mult = imgScaleKey.equals("custom") ? imgCustomMult : (imgScaleKey.equals("native") ? imgModelScale : Double.parseDouble(imgScaleKey));
         ImageUpscaleProcessor.DoneCallback cb = new ImageUpscaleProcessor.DoneCallback() {
             @Override public void onDone(Uri mediaUri, String filePath, Bitmap origP, Bitmap srP, int outW, int outH, double mb) {
                 runOnUiThread(() -> {
@@ -1739,6 +1800,12 @@ public class MainActivity extends Activity {
             e.apply();
         }
         intModelIdx = Math.max(0, Math.min(2, prefs.getInt("int_model_profile", 1)));
+        intMotionStrength = Math.max(0, Math.min(1.5, prefs.getInt("int_motion_pct", 100) / 100.0));
+        imgCustomMult = Math.max(1.0, Math.min(4.0, prefs.getFloat("img_custom_mult_125", 1.5f)));
+        if (intMotionSeek != null) intMotionSeek.setProgress((int) Math.round(intMotionStrength * 10));
+        if (intMotionValTv != null) intMotionValTv.setText((int) Math.round(intMotionStrength * 100) + "%");
+        if (imgMultSeek != null) imgMultSeek.setProgress((int) Math.round((imgCustomMult - 1.0) * 4));
+        if (imgMultValTv != null) imgMultValTv.setText(String.format(Locale.US, "%.2gx", imgCustomMult));
         srSharpIdx = Math.max(0, Math.min(2, prefs.getInt("sr_sharp_idx", 1)));
         imgSharpIdx = Math.max(0, Math.min(2, prefs.getInt("img_sharp_idx", 1)));
         refreshSrChips();
