@@ -51,6 +51,7 @@ public class MainActivity extends Activity {
     private FrameLayout pageContainer;
     private final View[] pages = new View[4];
     private final TextView[] tabViews = new TextView[4];
+    private View tabPill, tabBarFrame, tabRow;
     // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
     private static final android.animation.TimeInterpolator Q_SPRING = t -> {
         if (t <= 0f) return 0f;
@@ -178,26 +179,55 @@ public class MainActivity extends Activity {
         pageContainer = new FrameLayout(this);
         root.addView(pageContainer, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        // 底部四菜单（与 iOS 四个标签一致）
+        // 底部四菜单：图标+文字圆角悬浮底栏 + Q 弹滑动高亮胶囊（与 iOS 底栏观感同步）
+        FrameLayout tabFrame = new FrameLayout(this);
+        tabFrame.setBackground(bg(CARD, 22, BORDER));
+        tabFrame.setElevation(dp(10));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(-1, dp(66));
+        tbLp.setMargins(dp(12), dp(4), dp(12), dp(10));
+        tabFrame.setLayoutParams(tbLp);
+        tabBarFrame = tabFrame;
+
+        tabPill = new View(this);
+        tabPill.setBackground(bg(PRIMARY_BG, 18, 0));
+        FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(0, dp(54));
+        pillLp.leftMargin = dp(6);
+        pillLp.topMargin = dp(6);
+        tabPill.setLayoutParams(pillLp);
+        tabFrame.addView(tabPill);
+
         LinearLayout tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setGravity(Gravity.CENTER_VERTICAL);
-        tabBar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        tabBar.setBackgroundColor(CARD);
-        tabBar.setElevation(dp(8));
+        tabBar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        tabRow = tabBar;
+        tabFrame.addView(tabBar, new FrameLayout.LayoutParams(-1, -1));
         String[] tabs = {"超分辨率", "补帧", "图片放大", "设置"};
         for (int i = 0; i < 4; i++) {
             final int idx = i;
-            TextView tv = tv(tabs[i], 11, SUB, false);
+            TextView tv = tv(tabs[i], 10, SUB, i == currentTab);
             tv.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
-            if (i > 0) lp.setMargins(dp(4), 0, 0, 0);
+            tv.setBackgroundColor(Color.TRANSPARENT);
+            tv.setCompoundDrawablePadding(dp(2));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
             tv.setLayoutParams(lp);
             tv.setOnClickListener(v -> switchTab(idx));
             tabViews[i] = tv;
             tabBar.addView(tv);
+            styleTabItem(i, i == currentTab);
         }
-        root.addView(tabBar);
+        tabFrame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int pillW = tabBar.getWidth() - dp(12);
+            int single = pillW / 4;
+            if (single <= 0) return;
+            FrameLayout.LayoutParams plp = (FrameLayout.LayoutParams) tabPill.getLayoutParams();
+            if (plp.width != single) {
+                plp.width = single;
+                tabPill.setLayoutParams(plp);
+            }
+            tabPill.setTranslationX(currentTab * single);
+        });
+        root.addView(tabFrame);
 
         pages[0] = buildSRPage();
         pages[1] = buildInterpPage();
@@ -377,7 +407,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             boolean show = i == currentTab;
             pages[i].setVisibility(show ? View.VISIBLE : View.GONE);
-            styleChip(tabViews[i], show);
+            styleTabItem(i, show);
             pages[i].animate().cancel();
             if (show && i != prev) {
                 pages[i].setAlpha(0f);
@@ -393,7 +423,74 @@ public class MainActivity extends Activity {
                 pages[i].setScaleY(1f);
             }
         }
+        if (tabRow != null && tabPill != null) {
+            int single = (tabRow.getWidth() - dp(12)) / 4;
+            if (single > 0) {
+                tabPill.animate().cancel();
+                tabPill.animate().translationX(currentTab * single).setDuration(520).setInterpolator(Q_SPRING).start();
+            }
+        }
         if (currentTab == 3) refreshSettingsMaterialPreview();
+    }
+
+    private android.graphics.drawable.Drawable tabIcon(int kind, int color) {
+        int S = 96;
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(S, S, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(bmp);
+        android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        p.setColor(color);
+        p.setStyle(android.graphics.Paint.Style.STROKE);
+        p.setStrokeWidth(7f);
+        p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+        p.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+        if (kind == 0) {
+            android.graphics.Path path = new android.graphics.Path();
+            path.moveTo(42, 14); path.quadTo(42, 42, 70, 42); path.quadTo(42, 42, 42, 70);
+            path.quadTo(42, 42, 14, 42); path.quadTo(42, 42, 42, 14);
+            p.setStyle(android.graphics.Paint.Style.FILL); c.drawPath(path, p);
+            p.setStyle(android.graphics.Paint.Style.STROKE); p.setStrokeWidth(5.5f);
+            c.drawLine(77, 15, 77, 29, p); c.drawLine(70, 22, 84, 22, p);
+        } else if (kind == 1) {
+            android.graphics.Path path = new android.graphics.Path();
+            path.moveTo(16, 24); path.lineTo(16, 72); path.moveTo(14, 24); path.lineTo(42, 24);
+            c.drawPath(path, p);
+            p.setStyle(android.graphics.Paint.Style.FILL);
+            android.graphics.Path tri = new android.graphics.Path();
+            tri.moveTo(48, 23); tri.lineTo(83, 48); tri.lineTo(48, 73); tri.close();
+            c.drawPath(tri, p);
+        } else if (kind == 2) {
+            c.drawRoundRect(new android.graphics.RectF(14, 20, 82, 76), 9, 9, p);
+            c.drawCircle(33, 36, 5, p);
+            android.graphics.Path m = new android.graphics.Path();
+            m.moveTo(20, 67); m.lineTo(38, 50); m.lineTo(52, 61); m.lineTo(63, 51); m.lineTo(77, 66);
+            c.drawPath(m, p);
+        } else {
+            c.drawCircle(48, 48, 15, p);
+            for (int k = 0; k < 8; k++) {
+                double a = k * Math.PI / 4;
+                c.drawLine(48 + (float) (Math.cos(a) * 21), 48 + (float) (Math.sin(a) * 21),
+                           48 + (float) (Math.cos(a) * 29), 48 + (float) (Math.sin(a) * 29), p);
+            }
+        }
+        android.graphics.drawable.BitmapDrawable d = new android.graphics.drawable.BitmapDrawable(getResources(), bmp);
+        d.setBounds(0, 0, dp(20), dp(20));
+        return d;
+    }
+
+    private void styleTabItem(int i, boolean show) {
+        if (tabViews[i] == null) return;
+        TextView t = tabViews[i];
+        t.setBackgroundColor(Color.TRANSPARENT);
+        t.setTextColor(show ? PRIMARY_TEXT : SUB);
+        t.setTypeface(show ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        t.setCompoundDrawables(null, tabIcon(i, show ? PRIMARY_TEXT : SUB), null, null);
+    }
+
+    private String fmtMult(double v) {
+        String s = String.format(Locale.US, "%.2f", v);
+        while (s.contains(".") && s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        return s + "×";
     }
 
     // ==================== 模型列表与下拉弹窗 ====================
@@ -1145,6 +1242,8 @@ public class MainActivity extends Activity {
         intMotionValTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
         mvRow.addView(intMotionValTv, new LinearLayout.LayoutParams(dp(50), -2));
         addParamRow(pc, "补偿", mvRow);
+        TextView mvcap = tv("0% 纯叠化防变形 · 100% 标准物理轨迹 · 150% 强化跟随", 10, SUB, false);
+        mvcap.setPadding(dp(40), 0, 0, dp(2)); pc.addView(mvcap);
         intMotionSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
                 intMotionStrength = progress / 10.0;
@@ -1432,14 +1531,16 @@ public class MainActivity extends Activity {
         imgMultSeek.setMax(12); // 1.00x ~ 4.00x，步进 0.25x
         imgMultSeek.setProgress((int) Math.round((imgCustomMult - 1.0) * 4));
         mRowSeek.addView(imgMultSeek, new LinearLayout.LayoutParams(0, -2, 1f));
-        imgMultValTv = tv(String.format(Locale.US, "%.2gx", imgCustomMult), 12, TEXT, true);
+        imgMultValTv = tv(fmtMult(imgCustomMult), 12, TEXT, true);
         imgMultValTv.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-        mRowSeek.addView(imgMultValTv, new LinearLayout.LayoutParams(dp(50), -2));
+        mRowSeek.addView(imgMultValTv, new LinearLayout.LayoutParams(dp(56), -2));
         addParamRow(pc, "微调", mRowSeek);
+        TextView mCap = tv("拖动滑块即启用 1.0–4.0× 任意倍率（模型超分后高质量缩放）", 10, SUB, false);
+        mCap.setPadding(dp(40), 0, 0, dp(2)); pc.addView(mCap);
         imgMultSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
                 imgCustomMult = 1.0 + progress * 0.25;
-                imgMultValTv.setText(String.format(Locale.US, "%.2gx", imgCustomMult));
+                imgMultValTv.setText(fmtMult(imgCustomMult));
                 if (fromUser) {
                     imgScaleKey = "custom";
                     prefs.edit().putFloat("img_custom_mult_125", (float) imgCustomMult).apply();
@@ -1805,7 +1906,7 @@ public class MainActivity extends Activity {
         if (intMotionSeek != null) intMotionSeek.setProgress((int) Math.round(intMotionStrength * 10));
         if (intMotionValTv != null) intMotionValTv.setText((int) Math.round(intMotionStrength * 100) + "%");
         if (imgMultSeek != null) imgMultSeek.setProgress((int) Math.round((imgCustomMult - 1.0) * 4));
-        if (imgMultValTv != null) imgMultValTv.setText(String.format(Locale.US, "%.2gx", imgCustomMult));
+        if (imgMultValTv != null) imgMultValTv.setText(fmtMult(imgCustomMult));
         srSharpIdx = Math.max(0, Math.min(2, prefs.getInt("sr_sharp_idx", 1)));
         imgSharpIdx = Math.max(0, Math.min(2, prefs.getInt("img_sharp_idx", 1)));
         refreshSrChips();
