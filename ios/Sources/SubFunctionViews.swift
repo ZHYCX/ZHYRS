@@ -131,7 +131,8 @@ struct MainTabView: View {
     @State private var tabLensStretch: CGFloat = 0
     @Environment(\.colorScheme) private var tabBarCS
 
-    private var tabLensSpring: Animation { .interpolatingSpring(mass: 0.86, stiffness: 340, damping: 24, initialVelocity: 0) }
+    @StateObject private var tabLensPhysics = LiquidLensPhysics()
+    @Environment(\.accessibilityReduceMotion) private var reduceTabMotion
 
     private var tabBarBody: some View {
         GeometryReader { geo in
@@ -139,61 +140,78 @@ struct MainTabView: View {
             let slotW = innerW / 5
             let lensW = max(24, slotW - 4)
             let selectedCenter = slotW * (CGFloat(selectedTab) + 0.5)
-            let centerX = tabLensDragging ? tabDragX : selectedCenter
+            let b = tabLensPhysics.bounds
+            let barH: CGFloat = 52
+
             ZStack(alignment: .topLeading) {
                 GlassLensView()
-                    .modifier(LiquidStretchLens(x: centerX, y: 26, w: lensW, h: 46, stretchCap: 0.24, stretch: tabLensStretch))
+                    .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 46))
                     .allowsHitTesting(false)
-                    .animation(tabLensDragging ? nil : tabLensSpring, value: centerX)
 
                 HStack(spacing: 0) {
                     ForEach(0..<5, id: \.self) { idx in
                         let sel = selectedTab == idx
                         Button {
-                            withAnimation(tabLensSpring) { selectedTab = idx }
+                            if reduceTabMotion { tabLensPhysics.placeImmediately(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
+                            selectedTab = idx
                         } label: {
                             VStack(spacing: 2) {
                                 Image(systemName: tabSpecs[idx].1)
-                                    .font(.system(size: 17, weight: .semibold))
-                                Text(tabSpecs[idx].0).font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 17, weight: sel ? .semibold : .medium))
+                                    .contentTransition(.symbolEffect(.replace))
+                                Text(tabSpecs[idx].0).font(.system(size: 10, weight: sel ? .semibold : .medium))
                             }
                             .foregroundColor(sel ? Color.primary : Color.secondary)
-                            .onChange(of: selectedTab) { _, _ in
-                    withAnimation(.easeOut(duration: 0.12)) { tabLensStretch = 0.14 }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { tabLensStretch = 0 } }
-                }
-                .frame(width: slotW, height: 52)
+                            .frame(width: slotW, height: barH)
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(CleanPressStyle())
+                        .buttonStyle(ChipPressStyle())
                     }
                 }
+                .animation(reduceTabMotion ? .easeOut(duration: 0.12) : VSRAnim.snappy, value: selectedTab)
             }
-            .frame(width: innerW, height: 52)
+            .frame(width: innerW, height: barH)
             .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+            .onAppear {
+                if !tabLensPhysics.isRunning { tabLensPhysics.placeImmediately(center: selectedCenter, width: lensW) }
+            }
+            .onChange(of: selectedCenter) { _, nc in
+                guard !tabLensDragging else { return }
+                if reduceTabMotion { tabLensPhysics.placeImmediately(center: nc, width: lensW) }
+                else { tabLensPhysics.moveTarget(center: nc, width: lensW) }
+            }
+            .onChange(of: innerW) { _, _ in
+                tabLensPhysics.placeImmediately(center: selectedCenter, width: lensW)
+            }
+            .onChange(of: tabLensDragging) { _, dragging in
+                guard !dragging else { return }
+                if reduceTabMotion { tabLensPhysics.placeImmediately(center: selectedCenter, width: lensW) }
+                else { tabLensPhysics.moveTarget(center: selectedCenter, width: lensW) }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .local)
                     .onChanged { g in
-                        let minX = slotW * 0.5
-                        let maxX = max(minX, innerW - slotW * 0.5)
-                        tabLensDragging = true
-                        tabDragX = min(maxX, max(minX, g.location.x))
-                        let idx = max(0, min(4, Int(g.location.x / max(1, slotW))))
+                        let minX = slotW * 0.5 + 2
+                        let maxX = max(minX, innerW - slotW * 0.5 - 2)
+                        let fx = min(maxX, max(minX, g.location.x))
+                        if !tabLensDragging { tabLensDragging = true }
+                        tabDragX = fx
+                        if reduceTabMotion { tabLensPhysics.placeImmediately(center: fx, width: lensW) }
+                        else { tabLensPhysics.moveTarget(center: fx, width: lensW) }
+                        let idx = max(0, min(4, Int(fx / max(1, slotW))))
                         if idx != selectedTab { selectedTab = idx }
                     }
-                    .onEnded { _ in
-                        withAnimation(tabLensSpring) { tabLensDragging = false }
-                    }
+                    .onEnded { _ in tabLensDragging = false }
             )
         }
         .frame(height: 52)
         .padding(4)
         .background(
             Capsule()
-                .fill(tabBarCS == .dark ? Color(white: 0.10) : Color(white: 0.955))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8))
+                .fill(tabBarCS == .dark ? Color(white: 0.10) : Color(white: 0.945))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6))
         )
-        .shadow(color: Color.black.opacity(tabBarCS == .dark ? 0.4 : 0.08), radius: 18, x: 0, y: 6)
+        .shadow(color: Color.black.opacity(tabBarCS == .dark ? 0.35 : 0.07), radius: 18, x: 0, y: 6)
         .padding(.horizontal, 14)
         .padding(.bottom, 4)
     }
@@ -204,22 +222,31 @@ struct MainTabView: View {
 
     @ViewBuilder private func tabPage<C: View>(_ tag: Int, @ViewBuilder content: () -> C) -> some View {
         let active = selectedTab == tag
+        let rel = max(-1, min(1, tag - selectedTab))
         content()
             .opacity(active ? 1 : 0)
+            .offset(x: reduceTabMotion ? 0 : CGFloat(rel) * 20, y: 0)
+            .zIndex(active ? 1 : 0)
             .allowsHitTesting(active)
             .accessibilityHidden(!active)
-            .animation(.easeOut(duration: 0.18), value: selectedTab)
+            .animation(reduceTabMotion ? .easeOut(duration: 0.14) : .interpolatingSpring(mass: 0.88, stiffness: 300, damping: 27, initialVelocity: 0), value: selectedTab)
     }
 
     var body: some View {
-        ZStack {
-            tabPage(0) { CleanSRView(vm: sharedVM) }
-            tabPage(1) { InterpolationTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
-            tabPage(2) { ImageUpscaleTabView(sharedVM: sharedVM) }
-            tabPage(3) { ComboTabView(sharedVM: sharedVM) }
-            tabPage(4) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
+        VStack(spacing: 0) {
+            ZStack {
+                tabPage(0) { CleanSRView(vm: sharedVM) }
+                tabPage(1) { InterpolationTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
+                tabPage(2) { ImageUpscaleTabView(sharedVM: sharedVM) }
+                tabPage(3) { ComboTabView(sharedVM: sharedVM) }
+                tabPage(4) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            tabBarBody
+                .padding(.top, 4)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { tabBarBody }
         .tint(.primary)
         .preferredColorScheme(scheme)
         .task {
@@ -253,7 +280,7 @@ struct MainTabView: View {
                 kind = url.lastPathComponent.isEmpty ? (TaskLifecycleCenter.shared.activeKind ?? "sr") : url.lastPathComponent
             }
             let idx = TaskLifecycleCenter.shared.tabIndex(for: kind)
-            withAnimation(VSRAnim.bouncy) { selectedTab = idx }
+            withAnimation(VSRAnim.morph) { selectedTab = idx }
         }
         .onChange(of: scenePhase) { _, phase in
             // 点灵动岛/切后台再回来只恢复界面，不重置任务、不重设素材、不重开任务
@@ -372,13 +399,13 @@ struct InterpolationTabView: View {
                                     ProgressView().scaleEffect(0.75)
                                     Text(importStatusText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                                     Spacer()
-                                    Button("取消") { cancelImport() }.font(.caption2).buttonStyle(.plain)
+                                    Button("取消") { cancelImport() }.font(.caption2).buttonStyle(CleanPressStyle())
                                 }
                                 .transition(.opacity)
                             } else if let u = sharedVM.inputURL {
                                 Button { adoptVideo(u, copyLocal: false) } label: {
                                     Text("使用超分辨率页的素材").font(.caption2).foregroundColor(.secondary)
-                                }.buttonStyle(.plain).disabled(isRunning)
+                                }.buttonStyle(CleanPressStyle()).disabled(isRunning)
                             }
                         }.cleanCard()
 
@@ -890,7 +917,7 @@ struct ImageUpscaleTabView: View {
                                     ProgressView().scaleEffect(0.75)
                                     Text(importStatusText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                                     Spacer()
-                                    Button("取消") { cancelImageImport() }.font(.caption2).buttonStyle(.plain)
+                                    Button("取消") { cancelImageImport() }.font(.caption2).buttonStyle(CleanPressStyle())
                                 }
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                             }
@@ -1185,7 +1212,6 @@ struct SettingsTabView: View {
     @ObservedObject var sharedVM: VideoSRViewModel
     @Binding var selectedTab: Int
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
-    @AppStorage("vsr_bg_anim_enabled") private var bgAnimEnabled: Bool = true
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
     @State private var showMatPreview = false
     @AppStorage("pro_unlocked") private var proUnlocked = false
@@ -1212,7 +1238,7 @@ struct SettingsTabView: View {
                                     .contentShape(Capsule())
                                     .vsrApplePrimaryGlass(enabled: true)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(CleanPressStyle())
                         }
                         .cleanCard()
                         .sheet(isPresented: $showProSheet) { ProPrankSheet() }
@@ -1232,7 +1258,6 @@ struct SettingsTabView: View {
                                 set: { appearanceMode = Int($0) ?? 0 }
                             ))
                             VStack(alignment: .leading, spacing: 8) {
-                                Toggle("背景流光动效", isOn: $bgAnimEnabled).font(.caption).tint(.primary)
                                 Toggle("液态玻璃省电模式", isOn: $lowPowerUI).font(.caption).tint(.primary)
                             }.padding(.top, 4)
                         }.cleanCard()

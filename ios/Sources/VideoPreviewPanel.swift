@@ -44,7 +44,7 @@ struct VideoPreviewPanel: View {
                             .frame(width: 28, height: 28)
                             .background(Circle().fill(Color.black.opacity(0.6)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CleanPressStyle())
                     .disabled(url == nil)
                     .accessibilityLabel("全屏播放")
                 }

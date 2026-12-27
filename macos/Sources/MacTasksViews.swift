@@ -30,7 +30,7 @@ private struct MacPageHeader: View {
                       systemImage: appearanceMode == 1 ? "sun.max.fill" : (appearanceMode == 2 ? "moon.fill" : "circle.lefthalf.filled"))
                     .font(.caption.weight(.medium))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MacPressStyle())
             .macGlassBtn()
         }
     }
@@ -57,7 +57,7 @@ private struct MacLogPanel: View {
             } label: {
                 Text(runner.showLog ? "收起日志 ▴" : "展开日志 ▾").font(.caption).foregroundColor(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MacPressStyle())
             if runner.showLog {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -129,8 +129,8 @@ private struct MacRunnerProgressCard: View {
 
             if runner.outputURL != nil && !runner.isRunning {
                 HStack(spacing: 10) {
-                    Button("在访达中显示") { runner.revealInFinder() }.buttonStyle(.plain).macGlassBtn(prominent: true)
-                    Button("打开成品") { runner.openOutput() }.buttonStyle(.plain).macGlassBtn()
+                    Button("在访达中显示") { runner.revealInFinder() }.buttonStyle(MacPressStyle()).macGlassBtn(prominent: true)
+                    Button("打开成品") { runner.openOutput() }.buttonStyle(MacPressStyle()).macGlassBtn()
                     Spacer()
                 }
             }
@@ -211,7 +211,7 @@ struct MacInterpView: View {
 
                     HStack(spacing: 10) {
                         Button(runner.inputURL == nil ? "选择视频" : "更换视频") { showFileImporter = true }
-                            .buttonStyle(.plain).macGlassBtn(prominent: true).disabled(runner.isRunning)
+                            .buttonStyle(MacPressStyle()).macGlassBtn(prominent: true).disabled(runner.isRunning)
                         Spacer()
                     }
                 }
@@ -277,7 +277,7 @@ struct MacInterpView: View {
                         if runner.isRunning { runner.cancel() } else { startInterp() }
                     }
                     .font(.system(size: 14, weight: .semibold))
-                    .buttonStyle(.plain)
+                    .buttonStyle(MacPressStyle())
                     .macGlassBtn(prominent: runner.inputURL != nil || runner.isRunning)
                     .disabled((runner.inputURL == nil) && !runner.isRunning)
                     .keyboardShortcut(.defaultAction)
@@ -460,7 +460,7 @@ struct MacImageSRView: View {
                     }
                     HStack(spacing: 10) {
                         Button(runner.inputURL == nil ? "选择图片" : "更换图片") { showFileImporter = true }
-                            .buttonStyle(.plain).macGlassBtn(prominent: true).disabled(runner.isRunning)
+                            .buttonStyle(MacPressStyle()).macGlassBtn(prominent: true).disabled(runner.isRunning)
                         Spacer()
                     }
                 }
@@ -538,7 +538,7 @@ struct MacImageSRView: View {
                         if runner.isRunning { runner.cancel() } else { startImageSR() }
                     }
                     .font(.system(size: 14, weight: .semibold))
-                    .buttonStyle(.plain)
+                    .buttonStyle(MacPressStyle())
                     .macGlassBtn(prominent: runner.inputURL != nil || runner.isRunning)
                     .disabled(runner.inputURL == nil && !runner.isRunning)
                     Spacer()
@@ -656,7 +656,7 @@ struct MacSettingsView: View {
 
     private var versionDisplayText: String {
         let name = proUnlocked ? "ZHYRsPro" : "ZHYRS"
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.3"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.4"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "10"
         return name + " " + ver + " (" + build + ")"
     }
@@ -688,8 +688,8 @@ struct MacSettingsView: View {
                     Text("自定义模型").font(.headline)
                     Text("已导入 \(videoVM.customModels.count) 个外部模型（支持 .mlpackage / .mlmodelc / .zip）").font(.caption).foregroundColor(.secondary)
                     HStack(spacing: 10) {
-                        Button("导入外部模型") { videoVM.importModelPanel() }.buttonStyle(.plain).macGlassBtn().disabled(videoVM.isImportingModel)
-                        Button("打开模型目录") { NSWorkspace.shared.open(videoVM.customModelsDir) }.buttonStyle(.plain).macGlassBtn()
+                        Button("导入外部模型") { videoVM.importModelPanel() }.buttonStyle(MacPressStyle()).macGlassBtn().disabled(videoVM.isImportingModel)
+                        Button("打开模型目录") { NSWorkspace.shared.open(videoVM.customModelsDir) }.buttonStyle(MacPressStyle()).macGlassBtn()
                     }
                 }.macGlassPanel()
 
@@ -701,7 +701,7 @@ struct MacSettingsView: View {
                         }
                         Spacer()
                         Button(proUnlocked ? "重播彩蛋" : "解锁 Pro") { showProSheet = true }
-                            .buttonStyle(.plain)
+                            .buttonStyle(MacPressStyle())
                             .macGlassBtn(prominent: !proUnlocked)
                     }
                 }.macGlassPanel()
@@ -756,8 +756,8 @@ struct MacProPrankSheet: View {
                     Text("限时 ¥0.00").font(.headline).foregroundColor(.primary)
                 }
                 HStack(spacing: 10) {
-                    Button("再看看") { dismiss() }.buttonStyle(.bordered).frame(maxWidth: .infinity)
-                    Button("立即开通（¥0）") { startFakePay() }.buttonStyle(.borderedProminent).tint(.primary).frame(maxWidth: .infinity)
+                    Button("再看看") { dismiss() }.buttonStyle(MacPressStyle()).macGlassBtn().frame(maxWidth: .infinity)
+                    Button("立即开通（¥0）") { startFakePay() }.buttonStyle(MacPressStyle()).macGlassBtn(prominent: true).frame(maxWidth: .infinity)
                 }
             } else if phase == 1 {
                 Text("正在安全支付…").font(.title3.weight(.bold))
@@ -767,7 +767,7 @@ struct MacProPrankSheet: View {
                 Text("😜 哈哈，骗你的！").font(.title3.weight(.bold))
                 Text("其实根本不用付钱，PRO 已经悄悄帮你自动解锁啦！\n软件名也已升级为 ZHYRsPro，尽情白嫖吧 ✨")
                     .font(.subheadline).fixedSize(horizontal: false, vertical: true)
-                Button("老板大气！") { dismiss() }.buttonStyle(.borderedProminent).tint(.primary).frame(maxWidth: .infinity)
+                Button("老板大气！") { dismiss() }.buttonStyle(MacPressStyle()).macGlassBtn(prominent: true).frame(maxWidth: .infinity)
             }
         }
         .padding(24)
@@ -823,7 +823,7 @@ struct MacComboSRView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         Button("选择视频…") { showFileImporter = true }
-                            .buttonStyle(.plain)
+                            .buttonStyle(MacPressStyle())
                             .macGlassBtn(prominent: false)
                         Text(runner.inputURL?.lastPathComponent ?? "拖拽或选择视频文件（支持 mp4 / mov / mkv 等）")
                             .font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
@@ -922,7 +922,7 @@ struct MacComboSRView: View {
                         if runner.isRunning { runner.cancel() } else { startCombo() }
                     }
                     .font(.system(size: 14, weight: .semibold))
-                    .buttonStyle(.plain)
+                    .buttonStyle(MacPressStyle())
                     .macGlassBtn(prominent: runner.inputURL != nil || runner.isRunning)
                     .disabled((runner.inputURL == nil) && !runner.isRunning)
                     .keyboardShortcut(.defaultAction)

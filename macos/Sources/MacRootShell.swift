@@ -10,9 +10,7 @@ struct ContentView: View {
 
     private let initialTab: Int
     @State private var selectedTab: Int = 0
-    @Namespace private var bottomNS
-    @State private var barDragCenterX: CGFloat? = nil
-    @State private var lensStretchX: CGFloat = 1.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let tabItems: [(title: String, icon: String)] = [
         ("超分辨率", "sparkles"),
@@ -42,6 +40,7 @@ struct ContentView: View {
                 page(4) { MacSettingsView(videoVM: videoVM) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             bottomBar
                 .padding(.horizontal, 20)
@@ -92,80 +91,96 @@ struct ContentView: View {
     @ViewBuilder
     private func page<C: View>(_ tag: Int, @ViewBuilder content: () -> C) -> some View {
         let active = selectedTab == tag
+        let rel = max(-1, min(1, tag - selectedTab))
         content()
             .opacity(active ? 1 : 0)
+            .offset(x: reduceMotion ? 0 : CGFloat(rel) * 20, y: 0)
+            .zIndex(active ? 1 : 0)
             .allowsHitTesting(active)
             .accessibilityHidden(!active)
-            .animation(.easeOut(duration: 0.18), value: selectedTab)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : .interpolatingSpring(mass: 0.88, stiffness: 300, damping: 27, initialVelocity: 0), value: selectedTab)
     }
 
+    @StateObject private var tabLensPhysics = LiquidLensPhysics()
     @State private var lensDraggingNow = false
-    @State private var lensDragX: CGFloat = 0
-    @State private var tabLensStretch: CGFloat = 0
     @Environment(\.colorScheme) private var shellCS
-    private var macTabSpring: Animation { .interpolatingSpring(mass: 0.86, stiffness: 330, damping: 23, initialVelocity: 0) }
 
     private var bottomBarBody: some View {
         GeometryReader { geo in
-            let innerW = max(1, geo.size.width - 8)
+            let innerW = max(1, geo.size.width)
             let slotW = innerW / 5
-            let lensW = max(40, slotW - 4)
-            let selCenter = 4 + slotW * (CGFloat(selectedTab) + 0.5)
-            let cx = lensDraggingNow ? lensDragX : selCenter
+            let lensW = max(40, slotW - 6)
+            let selCenter = slotW * (CGFloat(selectedTab) + 0.5)
+            let barH: CGFloat = 52
+            let b = tabLensPhysics.bounds
             ZStack(alignment: .topLeading) {
                 MacLensCapsule()
-                    .modifier(MacLiquidStretchLens(x: cx, y: 28, w: lensW, h: 44, stretch: tabLensStretch))
+                    .modifier(MacLiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 44))
                     .allowsHitTesting(false)
-                    .animation(lensDraggingNow ? nil : macTabSpring, value: cx)
 
                 HStack(spacing: 0) {
                     ForEach(0..<5, id: \.self) { idx in
                         let sel = selectedTab == idx
                         Button {
-                            withAnimation(macTabSpring) { selectedTab = idx }
+                            selectedTab = idx
                         } label: {
                             VStack(spacing: 2) {
                                 Image(systemName: tabItems[idx].icon)
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(size: 15, weight: sel ? .semibold : .medium))
                                     .symbolRenderingMode(.hierarchical)
+                                    .contentTransition(.symbolEffect(.replace))
                                 Text(tabItems[idx].title)
                                     .font(.system(size: 10.5, weight: sel ? .semibold : .medium))
                             }
                             .foregroundColor(sel ? Color.primary : Color.secondary)
-                            .frame(width: slotW, height: 48)
+                            .frame(width: slotW, height: barH)
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MacChipPressStyle())
                     }
                 }
-                .padding(.horizontal, 4)
+                .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.9), value: selectedTab)
             }
-            .frame(width: innerW, height: 52)
+            .frame(width: innerW, height: barH)
             .contentShape(Capsule())
-            .onChange(of: selectedTab) { _, _ in
-                withAnimation(.easeOut(duration: 0.12)) { tabLensStretch = 0.14 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { tabLensStretch = 0 } }
+            .onAppear {
+                if !tabLensPhysics.isRunning { tabLensPhysics.placeImmediately(center: selCenter, width: lensW) }
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+            .onChange(of: selCenter) { _, nc in
+                guard !lensDraggingNow else { return }
+                if reduceMotion { tabLensPhysics.placeImmediately(center: nc, width: lensW) }
+                else { tabLensPhysics.moveTarget(center: nc, width: lensW) }
+            }
+            .onChange(of: innerW) { _, _ in
+                tabLensPhysics.placeImmediately(center: selCenter, width: lensW)
+            }
+            .onChange(of: lensDraggingNow) { _, dragging in
+                guard !dragging else { return }
+                if reduceMotion { tabLensPhysics.placeImmediately(center: selCenter, width: lensW) }
+                else { tabLensPhysics.moveTarget(center: selCenter, width: lensW) }
+            }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .local)
                     .onChanged { g in
-                        let minX = 4 + lensW * 0.5
-                        let maxX = max(minX, geo.size.width - 4 - lensW * 0.5)
-                        lensDraggingNow = true
-                        lensDragX = min(maxX, max(minX, g.location.x))
-                        let idx = max(0, min(4, Int(((g.location.x - 4) / max(1, slotW)).rounded(.down))))
+                        let minX = slotW * 0.5 + 3
+                        let maxX = max(minX, innerW - slotW * 0.5 - 3)
+                        let fx = min(maxX, max(minX, g.location.x))
+                        if !lensDraggingNow { lensDraggingNow = true }
+                        if reduceMotion { tabLensPhysics.placeImmediately(center: fx, width: lensW) }
+                        else { tabLensPhysics.moveTarget(center: fx, width: lensW) }
+                        let idx = max(0, min(4, Int((fx / max(1, slotW)).rounded(.down))))
                         if idx != selectedTab { selectedTab = idx }
                     }
-                    .onEnded { _ in withAnimation(macTabSpring) { lensDraggingNow = false } }
+                    .onEnded { _ in lensDraggingNow = false }
             )
         }
         .padding(4)
         .background(
             Capsule()
-                .fill(shellCS == .dark ? Color(white: 0.11) : Color(white: 0.955))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.8))
+                .fill(shellCS == .dark ? Color(white: 0.10) : Color(white: 0.945))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6))
         )
-        .shadow(color: Color.black.opacity(shellCS == .dark ? 0.4 : 0.09), radius: 16, x: 0, y: 5)
+        .shadow(color: Color.black.opacity(shellCS == .dark ? 0.4 : 0.08), radius: 18, x: 0, y: 6)
         .frame(height: 60)
         .frame(maxWidth: 580)
     }

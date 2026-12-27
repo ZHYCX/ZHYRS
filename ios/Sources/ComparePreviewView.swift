@@ -171,7 +171,7 @@ struct BeforeAfterCompareView: View {
             Button { stepZoom(-0.5) } label: {
                 Image(systemName: "minus").font(.system(size: 11, weight: .bold))
                     .frame(width: 26, height: 24).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(CleanPressStyle())
 
             Text("\(Int((scale * 100).rounded()))%")
                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -180,12 +180,12 @@ struct BeforeAfterCompareView: View {
             Button { stepZoom(0.5) } label: {
                 Image(systemName: "plus").font(.system(size: 11, weight: .bold))
                     .frame(width: 26, height: 24).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(CleanPressStyle())
 
             Button { resetZoom() } label: {
                 Image(systemName: "arrow.counterclockwise").font(.system(size: 10, weight: .bold))
                     .frame(width: 26, height: 24).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(CleanPressStyle())
         }
         .foregroundColor(.primary)
         .background(Capsule().fill(Color.primary.opacity(0.08)))

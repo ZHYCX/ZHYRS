@@ -41,12 +41,11 @@ struct ProPrankSheet: View {
                 }
                 HStack(spacing: 10) {
                     Button("再看看") { dismiss() }
-                        .buttonStyle(.bordered)
-                        .frame(maxWidth: .infinity)
+                        .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 44)
+                        .buttonStyle(CleanPressStyle()).cleanLiquidButton()
                     Button("立即开通（¥0）") { startFakePay() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.primary)
-                        .frame(maxWidth: .infinity)
+                        .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 44)
+                        .buttonStyle(CleanPressStyle()).vsrApplePrimaryGlass(enabled: true)
                 }
             } else if phase == 1 {
                 Text("正在安全支付…").font(.title3.weight(.bold))
@@ -61,7 +60,7 @@ struct ProPrankSheet: View {
                 } label: {
                     Text("老板大气！").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 36)
                 }
-                .buttonStyle(.borderedProminent).tint(.primary)
+                .buttonStyle(CleanPressStyle()).vsrApplePrimaryGlass(enabled: true)
             }
             Spacer(minLength: 0)
         }

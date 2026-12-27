@@ -184,3 +184,121 @@ struct IOSLiquidLensMod: ViewModifier {
         }
     }
 }
+
+
+// MARK: - 双边缘弹簧液态透镜物理引擎（左/右边缘独立阻尼谐振子，120Hz 物理子步积分，静止精确归位无残留）
+@MainActor
+final class LiquidLensPhysics: ObservableObject {
+    @Published private(set) var bounds: CGPoint = CGPoint(x: 0, y: 0) // x=left, y=right
+
+    private var curL: CGFloat = 0, curR: CGFloat = 0
+    private var vL: CGFloat = 0, vR: CGFloat = 0
+    private var tgtL: CGFloat = 0, tgtR: CGFloat = 0
+    private var minW: CGFloat = 20
+    private var task: Task<Void, Never>? = nil
+    private var lastTime: CFTimeInterval = 0
+
+    var isRunning: Bool { task != nil }
+
+    func placeImmediately(center: CGFloat, width: CGFloat) {
+        task?.cancel()
+        task = nil
+        minW = width * 0.62
+        curL = center - width * 0.5
+        curR = center + width * 0.5
+        tgtL = curL; tgtR = curR
+        vL = 0; vR = 0
+        bounds = CGPoint(x: curL, y: curR)
+    }
+
+    func moveTarget(center: CGFloat, width: CGFloat) {
+        minW = max(12, width * 0.62)
+        let tl = center - width * 0.5, tr = center + width * 0.5
+        if task == nil && abs(tl - curL) < 0.05 && abs(tr - curR) < 0.05 { return }
+        tgtL = tl; tgtR = tr
+        startLoop()
+    }
+
+    private func startLoop() {
+        guard task == nil else { return }
+        lastTime = CACurrentMediaTime()
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 8_000_000)
+                if Task.isCancelled { break }
+                let now = CACurrentMediaTime()
+                var dt = CGFloat(now - self.lastTime)
+                self.lastTime = now
+                if dt <= 0 { dt = 1.0 / 120.0 }
+                if dt > 0.033 { dt = 0.033 }
+                self.integrate(dt)
+                self.bounds = CGPoint(x: self.curL, y: self.curR)
+                if self.isConverged() {
+                    self.curL = self.tgtL; self.curR = self.tgtR
+                    self.vL = 0; self.vR = 0
+                    self.bounds = CGPoint(x: self.curL, y: self.curR)
+                    self.task = nil
+                    break
+                }
+            }
+        }
+    }
+
+    private func integrate(_ dt: CGFloat) {
+        let movingRight = ((tgtL + tgtR) - (curL + curR)) >= 0
+        // 运动方向的前缘更紧、后缘柔和滞后：产生水滴拉伸尾迹，停下后精确回弹至原宽
+        let kLead: CGFloat = 580, cLead: CGFloat = 40
+        let kTrail: CGFloat = 380, cTrail: CGFloat = 29
+        let kL = movingRight ? kTrail : kLead
+        let cL = movingRight ? cTrail : cLead
+        let kR = movingRight ? kLead : kTrail
+        let cR = movingRight ? cLead : cTrail
+        let h = dt / 4
+        for _ in 0..<4 {
+            let aL = -kL * (curL - tgtL) - cL * vL
+            let aR = -kR * (curR - tgtR) - cR * vR
+            vL += aL * h; curL += vL * h
+            vR += aR * h; curR += vR * h
+        }
+        if curR - curL < minW {
+            let mid = (curL + curR) * 0.5
+            curL = mid - minW * 0.5
+            curR = mid + minW * 0.5
+            vL = min(vL, 0); vR = max(vR, 0)
+        }
+    }
+
+    private func isConverged() -> Bool {
+        abs(tgtL - curL) < 0.22 && abs(tgtR - curR) < 0.22 && abs(vL) < 6 && abs(vR) < 6
+    }
+}
+
+/// 直接消费物理引擎 bounds 的液态透镜定位（宽度来自双边缘间距，纵向按面积守恒微压，收敛时严格为 1）
+struct LiquidPhysicsLensFrame: ViewModifier {
+    var left: CGFloat
+    var right: CGFloat
+    var baseW: CGFloat
+    var centerY: CGFloat
+    var height: CGFloat
+
+    func body(content: Content) -> some View {
+        let w = max(max(16, baseW * 0.62), right - left)
+        let ratio = min(1.5, max(0.66, w / max(1, baseW)))
+        let sy = min(1.05, max(0.88, 1.0 / sqrt(ratio)))
+        content
+            .frame(width: w, height: height)
+            .scaleEffect(x: 1, y: sy, anchor: .center)
+            .position(x: (left + right) * 0.5, y: centerY)
+            .transaction { $0.animation = nil }
+    }
+}
+
+// MARK: - 分段/底栏内部选项统一按压样式：只做柔和透明度反馈，文字不单独缩放以免和移动透镜脱节
+struct ChipPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.52 : 1)
+            .animation(configuration.isPressed ? .easeOut(duration: 0.10) : VSRAnim.press, value: configuration.isPressed)
+    }
+}

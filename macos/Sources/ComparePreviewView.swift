@@ -139,10 +139,10 @@ struct BeforeAfterCompareView: View {
 
     private var zoomBar: some View {
         HStack(spacing: 2) {
-            Button { stepZoom(-0.25) } label: { Image(systemName: "minus").frame(width: 24, height: 22) }.buttonStyle(.plain)
+            Button { stepZoom(-0.25) } label: { Image(systemName: "minus").frame(width: 24, height: 22) }.buttonStyle(MacPressStyle())
             Text("\(Int((scale * 100).rounded()))%").font(.system(size: 10, weight: .semibold).monospacedDigit()).frame(minWidth: 34)
-            Button { stepZoom(0.25) } label: { Image(systemName: "plus").frame(width: 24, height: 22) }.buttonStyle(.plain)
-            Button { resetZoom() } label: { Image(systemName: "arrow.counterclockwise").frame(width: 24, height: 22) }.buttonStyle(.plain)
+            Button { stepZoom(0.25) } label: { Image(systemName: "plus").frame(width: 24, height: 22) }.buttonStyle(MacPressStyle())
+            Button { resetZoom() } label: { Image(systemName: "arrow.counterclockwise").frame(width: 24, height: 22) }.buttonStyle(MacPressStyle())
         }
         .foregroundColor(.primary)
         .padding(.horizontal, 4)

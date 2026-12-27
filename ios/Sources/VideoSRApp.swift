@@ -900,10 +900,7 @@ extension View {
 
 private struct LegacyPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.965 : 1)
-            .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(VSRAnim.snappy, value: configuration.isPressed)
+        CleanPressStyle().makeBody(configuration: configuration)
     }
 }
 
@@ -1144,7 +1141,7 @@ struct ContentView: View {
             .padding(.vertical, 6)
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CleanPressStyle())
         .modifier(AppearanceGlassButtonStyle())
         .accessibilityLabel("切换外观深浅色模式")
     }
@@ -1238,7 +1235,7 @@ struct ContentView: View {
                 Spacer(minLength: 4)
                 Button { withAnimation { vm.showResumeBanner = false } } label: {
                     Image(systemName: "xmark").font(.caption2)
-                }.buttonStyle(.plain)
+                }.buttonStyle(CleanPressStyle())
             }
             .padding(12)
             .vsrGlassCard(cornerRadius: 20)
@@ -1261,7 +1258,7 @@ struct ContentView: View {
                 .padding(.vertical, 7)
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CleanPressStyle())
         .modifier(PillGlassIfSelected(selected: sel, id: "vsr.scaleChoice", ns: scaleNS))
     }
 
@@ -1314,7 +1311,7 @@ struct ContentView: View {
                 .padding(.vertical, 10)
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CleanPressStyle())
         .modifier(ResolutionCapsuleModifier(isSelected: isSelected, namespace: resNS))
         .disabled(vm.isRunning)
         .opacity(vm.isRunning && !isSelected ? 0.72 : 1)
@@ -1360,7 +1357,7 @@ struct ContentView: View {
                             .padding(.horizontal, 8).padding(.vertical, 3)
                             .background(Capsule().fill(vm.forceCPUStable ? Color.gray.opacity(0.8) : Color.primary.opacity(0.07)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CleanPressStyle())
                     Spacer(minLength: 4)
                     Text(vm.estOutputText).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                 }
@@ -1429,7 +1426,7 @@ struct ContentView: View {
                         .foregroundColor(.primary)
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .vsrInteractiveCapsule(tint: Color.primary.opacity(0.12))
-                        .buttonStyle(.plain)
+                        .buttonStyle(CleanPressStyle())
                         .disabled(vm.isImportingModel || modelURLText.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
@@ -1491,7 +1488,7 @@ struct ContentView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CleanPressStyle())
 
             if isCustom {
                 Button {
@@ -1503,7 +1500,7 @@ struct ContentView: View {
                         .padding(10)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CleanPressStyle())
                 .disabled(vm.isRunning)
             }
         }
@@ -1555,7 +1552,7 @@ struct ContentView: View {
                 .padding(.vertical, 9)
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CleanPressStyle())
         .modifier(SelectedOnlyThumb(selected: selected, modifier: DurationThumbModifier(namespace: durNS)))
         .disabled(vm.isRunning)
     }
@@ -1580,7 +1577,7 @@ struct ContentView: View {
                 .frame(height: 56)
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CleanPressStyle())
             .vsrInteractiveCapsule(tint: canStart || vm.isRunning ? Color.primary : nil)
             .scaleEffect(vm.isRunning ? 0.99 : 1)
             .allowsHitTesting(canStart)
@@ -1705,7 +1702,7 @@ struct ContentView: View {
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CleanPressStyle())
         .modifier(PillGlassIfSelected(selected: selected, id: "vsr.previewMode", ns: previewNS))
     }
 
@@ -1727,7 +1724,7 @@ struct ContentView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CleanPressStyle())
 
             if vm.showLogs {
                 ScrollViewReader { proxy in

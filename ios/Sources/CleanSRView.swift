@@ -7,11 +7,11 @@ struct CleanPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         // 轻量缩放+透明度变换（不使用 .interactive() 玻璃形变，不会双重形变）
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
-            .opacity(configuration.isPressed ? 0.92 : 1)
+            .scaleEffect(configuration.isPressed ? 0.965 : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
             .animation(configuration.isPressed
-                ? Animation.spring(response: 0.16, dampingFraction: 0.88)
-                : Animation.spring(response: 0.38, dampingFraction: 0.62), value: configuration.isPressed)
+                ? Animation.spring(response: 0.20, dampingFraction: 0.86, blendDuration: 0)
+                : Animation.spring(response: 0.34, dampingFraction: 0.78, blendDuration: 0), value: configuration.isPressed)
     }
 }
 
@@ -48,7 +48,7 @@ private struct CleanLiquidButtonMod: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *), !lowPowerUI {
-            content.glassEffect(.regular, in: Capsule())
+            content.glassEffect(.regular.interactive(), in: Capsule())
         } else {
             content
                 .background(Capsule().fill(.ultraThinMaterial))
@@ -138,20 +138,11 @@ struct CleanChipGroup: View {
     @Binding var selection: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var cs
-    @State private var dragCenterX: CGFloat = 0
+    @StateObject private var lensPhysics = LiquidLensPhysics()
     @State private var draggingLens = false
-    @State private var lensStretch: CGFloat = 0
 
     private var lensSpring: Animation {
-        reduceMotion ? .easeOut(duration: 0.15) : .interpolatingSpring(mass: 0.86, stiffness: 330, damping: 23, initialVelocity: 0)
-    }
-
-    private func pulseLensStretch() {
-        guard !reduceMotion else { return }
-        withAnimation(.easeOut(duration: 0.12)) { lensStretch = 0.16 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
-            withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 300, damping: 18)) { lensStretch = 0 }
-        }
+        reduceMotion ? .easeOut(duration: 0.15) : .interpolatingSpring(mass: 0.86, stiffness: 330, damping: 24, initialVelocity: 0)
     }
 
     var body: some View {
@@ -166,31 +157,32 @@ struct CleanChipGroup: View {
             let selIdx = max(0, selIdxOpt ?? 0)
             let slotCenter = pad + slotW * 0.5 + CGFloat(selIdx) * strideW
             let lensW = max(12, slotW)
-            let centerX = draggingLens ? dragCenterX : slotCenter
+            let b = lensPhysics.bounds
 
             ZStack(alignment: .topLeading) {
                 GlassLensView()
-                    .modifier(LiquidStretchLens(x: centerX, y: 20, w: lensW, h: 32, stretchCap: 0.26, stretch: lensStretch))
+                    .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: 20, height: 32))
                     .allowsHitTesting(false)
                     .opacity(options.isEmpty || selIdxOpt == nil ? 0 : 1)
-                    .animation(draggingLens ? nil : lensSpring, value: centerX)
+                    .animation(reduceMotion ? .easeOut(duration: 0.12) : .easeOut(duration: 0.16), value: selIdxOpt == nil)
 
                 HStack(spacing: spacing) {
                     ForEach(options) { opt in
                         let isSelected = selection == opt.id
                         Button {
-                            withAnimation(lensSpring) { selection = opt.id }
+                            selection = opt.id
                         } label: {
                             Text(opt.title)
                                 .font(.caption.weight(isSelected ? .semibold : .medium))
                                 .foregroundColor(isSelected ? Color.primary : Color.secondary)
+                                .animation(VSRAnim.snappy, value: selection)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 34)
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(CleanPressStyle())
+                        .buttonStyle(ChipPressStyle())
                     }
                 }
                 .padding(.horizontal, pad)
@@ -198,28 +190,43 @@ struct CleanChipGroup: View {
             }
             .frame(width: geo.size.width, height: 40)
             .contentShape(Capsule())
-            .onChange(of: selection) { _, _ in pulseLensStretch() }
+            .onAppear {
+                if !lensPhysics.isRunning { lensPhysics.placeImmediately(center: slotCenter, width: lensW) }
+            }
+            .onChange(of: slotCenter) { _, newCenter in
+                if !draggingLens {
+                    if reduceMotion { lensPhysics.placeImmediately(center: newCenter, width: lensW) }
+                    else { lensPhysics.moveTarget(center: newCenter, width: lensW) }
+                }
+            }
+            .onChange(of: lensW) { _, newW in
+                lensPhysics.placeImmediately(center: slotCenter, width: newW)
+            }
+            .onChange(of: draggingLens) { _, isDrag in
+                guard !isDrag else { return }
+                lensPhysics.moveTarget(center: slotCenter, width: lensW)
+            }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 3, coordinateSpace: .local)
+                DragGesture(minimumDistance: 4, coordinateSpace: .local)
                     .onChanged { g in
-                        guard abs(g.translation.width) >= abs(g.translation.height) else { return }
+                        guard abs(g.translation.width) >= abs(g.translation.height) * 0.7, !options.isEmpty else { return }
                         let minX = pad + lensW * 0.5
                         let maxX = max(minX, geo.size.width - pad - lensW * 0.5)
-                        draggingLens = true
-                        dragCenterX = min(maxX, max(minX, g.location.x))
-                        let rawIdx = Int(((g.location.x - pad - lensW * 0.5) / max(1, strideW)).rounded())
+                        let fx = min(maxX, max(minX, g.location.x))
+                        if !draggingLens { draggingLens = true }
+                        if reduceMotion { lensPhysics.placeImmediately(center: fx, width: lensW) }
+                        else { lensPhysics.moveTarget(center: fx, width: lensW) }
+                        let rawIdx = Int(((fx - pad - slotW * 0.5) / max(1, strideW)).rounded())
                         let idx = min(n - 1, max(0, rawIdx))
                         if idx < options.count && options[idx].id != selection {
                             selection = options[idx].id
                         }
                     }
-                    .onEnded { _ in
-                        withAnimation(lensSpring) { draggingLens = false }
-                    }
+                    .onEnded { _ in draggingLens = false }
             )
         }
         .frame(height: 40)
-        .background(Capsule().fill(Color.primary.opacity(cs == .dark ? 0.13 : 0.065)))
+        .background(Capsule().fill(Color.primary.opacity(cs == .dark ? 0.10 : 0.055)))
     }
 }
 
@@ -364,7 +371,7 @@ struct CleanSRView: View {
                                 ProgressView().scaleEffect(0.75)
                                 Text(vm.mediaImportStatus).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                                 Spacer()
-                                Button("取消") { vm.cancelMediaImport() }.font(.caption2).buttonStyle(.plain)
+                                Button("取消") { vm.cancelMediaImport() }.font(.caption2).buttonStyle(CleanPressStyle())
                             }
                             .transition(.opacity.combined(with: .move(edge: .top)))
                         }
@@ -547,7 +554,7 @@ struct CleanSRView: View {
                             withAnimation(reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.snappy) { vm.showLogs.toggle() }
                         } label: {
                             Text(vm.showLogs ? "收起日志 ▴" : "运行日志 ▾").font(.caption2).foregroundColor(.secondary)
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(CleanPressStyle())
 
                         if vm.showLogs {
                             ScrollView {
@@ -643,7 +650,7 @@ struct CleanSRView: View {
                             }
                         }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(CleanPressStyle())
             }
         }
         .padding(2)

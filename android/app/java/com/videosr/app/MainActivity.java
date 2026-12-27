@@ -57,6 +57,9 @@ public class MainActivity extends Activity {
     private View srCompareBar;
     private View tabPill, tabBarFrame, tabRow;
     private android.animation.ValueAnimator tabStretchAnim;
+    private float pillCurL = 0f, pillCurR = 0f, pillVL = 0f, pillVR = 0f, pillTgtL = 0f, pillTgtR = 0f;
+    private boolean pillPlaced = false, pillAnimating = false, pillDragging = false;
+    private long pillLastNs = 0L;
     // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
     private static final android.animation.TimeInterpolator Q_SPRING = t -> {
         if (t <= 0f) return 0f;
@@ -237,7 +240,11 @@ public class MainActivity extends Activity {
                 plp.width = single;
                 tabPill.setLayoutParams(plp);
             }
-            tabPill.setTranslationX(currentTab * single);
+            if (!pillPlaced) {
+                tabPill.post(() -> { if (!pillPlaced) pillPlaceImmediate(dp(6) + single * (currentTab + 0.5f)); });
+            } else {
+                applyPillBounds();
+            }
         });
         setupBottomNavGlassDrag(tabFrame);
         root.addView(tabFrame);
@@ -349,7 +356,7 @@ public class MainActivity extends Activity {
         GlassWidgets.markChip(t, sel);
         t.setLayoutParams(new LinearLayout.LayoutParams(0, dp(34), 1f));
         t.setOnClickListener(l);
-        attachPressAnim(t);
+        attachPressAnim(t, false);
         return t;
     }
 
@@ -374,19 +381,45 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void attachPressAnim(View v) {
+    private void attachPressAnim(View v) { attachPressAnim(v, true); }
+
+    private static final android.view.animation.Interpolator PRESS_IN = new android.view.animation.PathInterpolator(0.2f, 0f, 0.2f, 1f);
+    private static final android.view.animation.Interpolator PRESS_OUT = new android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f);
+
+    private void attachPressAnim(View v, boolean withScale) {
         v.setOnTouchListener((view, event) -> {
             int action = event.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
+                float baseAlpha = view.getAlpha();
+                view.setTag(0x7f0f1001, baseAlpha);
                 view.animate().cancel();
-                view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(100).setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+                if (withScale) {
+                    view.animate().scaleX(0.965f).scaleY(0.965f).alpha(0.88f).setDuration(110)
+                            .setInterpolator(PRESS_IN).start();
+                } else {
+                    view.animate().alpha(Math.min(baseAlpha, baseAlpha * 0.56f)).setDuration(90)
+                            .setInterpolator(PRESS_IN).start();
+                }
             } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                Object tagA = view.getTag(0x7f0f1001);
+                float targetAlpha = (tagA instanceof Float) ? ((Float) tagA).floatValue() : 1f;
+                if (!withScale) targetAlpha = 1f;
                 view.animate().cancel();
-                view.animate().scaleX(1f).scaleY(1f).setDuration(240)
-                        .setInterpolator(new android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start();
+                if (withScale) {
+                    view.animate().scaleX(1f).scaleY(1f).alpha(targetAlpha).setDuration(260)
+                            .setInterpolator(PRESS_OUT).start();
+                } else {
+                    // 分段/底栏内选项松手恢复选中/未选中应有透明度，由刷新样式接管最终值
+                    view.animate().alpha(targetAlpha).setDuration(180).setInterpolator(PRESS_OUT).start();
+                }
             }
             return false; // 不拦截点击事件
         });
+    }
+
+    private float baseAlphaOf(View v) {
+        Object t = v.getTag(0x7f0f1002);
+        return (t instanceof Float) ? ((Float) t).floatValue() : 1f;
     }
 
     private void styleMainBtn(Button b, boolean enabled, boolean runningState) {
@@ -447,53 +480,56 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private void switchTab(int idx) {
+    private void switchTab(int idx) { switchTab(idx, true); }
+
+    private void switchTab(int idx, boolean animatePill) {
         int prev = currentTab;
         currentTab = Math.max(0, Math.min(TAB_COUNT - 1, idx));
+        final int dir = currentTab >= prev ? 1 : -1;
         for (int i = 0; i < TAB_COUNT; i++) {
+            final int pageIdx = i;
+            final View pg = pages[i];
             boolean show = i == currentTab;
             styleTabItem(i, show);
-            pages[i].animate().cancel();
-            pages[i].setTranslationY(0f);
-            pages[i].setScaleX(1f);
-            pages[i].setScaleY(1f);
+            pg.animate().cancel();
+            pg.setScaleX(1f);
+            pg.setScaleY(1f);
+            pg.setTranslationY(0f);
             if (!show) {
-                pages[i].setAlpha(1f);
-                pages[i].setVisibility(View.GONE);
+                if (pg.getVisibility() == View.VISIBLE && i != prev) {
+                    pg.setVisibility(View.GONE);
+                } else if (pg.getVisibility() == View.VISIBLE) {
+                    pg.animate().alpha(0f).translationX(-dir * dp(14)).setDuration(170)
+                            .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f))
+                            .withEndAction(() -> {
+                                if (pageIdx != currentTab) {
+                                    pg.setVisibility(View.GONE);
+                                    pg.setAlpha(1f);
+                                    pg.setTranslationX(0f);
+                                }
+                            }).start();
+                } else {
+                    pg.setAlpha(1f);
+                    pg.setTranslationX(0f);
+                }
             } else if (i != prev && pageContainer.getWindowToken() != null) {
-                pages[i].setAlpha(0f);
-                pages[i].setVisibility(View.VISIBLE);
-                pages[i].bringToFront();
-                pages[i].animate().alpha(1f).setDuration(180)
-                        .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+                pg.bringToFront();
+                pg.setAlpha(0f);
+                pg.setTranslationX(dir * dp(18));
+                pg.setVisibility(View.VISIBLE);
+                pg.animate().alpha(1f).translationX(0f).setDuration(280)
+                        .setInterpolator(new android.view.animation.PathInterpolator(0.16f, 1f, 0.3f, 1f)).start();
             } else {
-                pages[i].setAlpha(1f);
-                pages[i].setVisibility(View.VISIBLE);
+                pg.setAlpha(1f);
+                pg.setTranslationX(0f);
+                pg.setVisibility(View.VISIBLE);
             }
         }
         if (tabBarFrame != null) tabBarFrame.bringToFront();
-        if (tabRow != null && tabPill != null) {
+        if (tabRow != null && tabPill != null && animatePill) {
             int single = (tabRow.getWidth() - dp(12)) / TAB_COUNT;
             if (single > 0) {
-                float toX = currentTab * single;
-                tabPill.animate().cancel();
-                if (tabStretchAnim != null) tabStretchAnim.cancel();
-                tabPill.setPivotX(tabPill.getWidth() * 0.5f);
-                tabPill.setPivotY(tabPill.getHeight() * 0.5f);
-                tabPill.animate().translationX(toX).setDuration(300).setInterpolator(new android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start();
-                android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(0f, 1f);
-                va.setDuration(300);
-                va.setInterpolator(Q_SPRING);
-                va.addUpdateListener(animation -> {
-                    float f = (float) animation.getAnimatedValue();
-                    float env = (float) Math.sin(Math.min(1.0, Math.max(0.0, f)) * Math.PI);
-                    float sx = 1f + 0.18f * env;
-                    float sy = 1f - 0.04f * env;
-                    tabPill.setScaleX(sx);
-                    tabPill.setScaleY(sy);
-                });
-                tabStretchAnim = va;
-                va.start();
+                pillMoveTarget(dp(6) + single * (currentTab + 0.5f));
             }
         }
         if (currentTab == 4) refreshSettingsMaterialPreview();
@@ -558,7 +594,16 @@ public class MainActivity extends Activity {
         if (tabViews[i] == null) return;
         TextView t = tabViews[i];
         t.setBackgroundColor(Color.TRANSPARENT);
-        t.setTextColor(show ? TEXT : SUB);
+        if (t.getWidth() > 0) {
+            android.animation.ValueAnimator cv = android.animation.ValueAnimator.ofObject(
+                    new android.animation.ArgbEvaluator(), t.getCurrentTextColor(), show ? TEXT : SUB);
+            cv.setDuration(200);
+            cv.setInterpolator(PRESS_OUT);
+            cv.addUpdateListener(a -> t.setTextColor((Integer) a.getAnimatedValue()));
+            cv.start();
+        } else {
+            t.setTextColor(show ? TEXT : SUB);
+        }
         t.setTypeface(show ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         t.setCompoundDrawables(null, tabIcon(i, show ? TEXT : SUB), null, null);
     }
@@ -784,12 +829,15 @@ public class MainActivity extends Activity {
         srTabMode0 = tv("滑块对比", 12, TEXT, true);
         srTabMode0.setPadding(0, dp(4), dp(14), dp(4));
         srTabMode0.setOnClickListener(v -> setPreviewMode(0));
+        attachPressAnim(srTabMode0);
         srTabMode1 = tv("1:1 细节", 12, SUB, false);
         srTabMode1.setPadding(0, dp(4), dp(12), dp(4));
         srTabMode1.setOnClickListener(v -> setPreviewMode(1));
+        attachPressAnim(srTabMode1);
         srTabMode2 = tv("视频预览", 12, SUB, true);
         srTabMode2.setPadding(0, dp(4), dp(8), dp(4));
         srTabMode2.setOnClickListener(v -> setPreviewMode(2));
+        attachPressAnim(srTabMode2);
         modeRow.addView(srTabMode0); modeRow.addView(srTabMode1); modeRow.addView(srTabMode2);
         srEstTv = tv("", 11, SUB, false);
         srEstTv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
@@ -914,7 +962,8 @@ public class MainActivity extends Activity {
         if (t == null) return;
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setTextColor(sel ? TEXT : SUB);
-        t.setAlpha(sel ? 1f : 0.62f);
+        t.setTag(0x7f0f1002, sel ? 1f : 0.62f);
+        t.animate().alpha(sel ? 1f : 0.62f).setDuration(160).setInterpolator(PRESS_OUT).start();
     }
 
     private void setPreviewMode(int m) {
@@ -2539,8 +2588,6 @@ public class MainActivity extends Activity {
 
     private void setupBottomNavGlassDrag(final FrameLayout tabFrame) {
         final float touchSlop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
-        final Runnable[] pendingLong = new Runnable[1];
-        final boolean[] draggingLens = {false};
         final float[] downXY = new float[2];
 
         tabFrame.setOnTouchListener((v, ev) -> {
@@ -2548,40 +2595,24 @@ public class MainActivity extends Activity {
             int tw = tabRow != null ? tabRow.getWidth() : 0;
             int single = tw > dp(12) ? (tw - dp(12)) / TAB_COUNT : 1;
             float fingerX = ev.getX();
-            float tx = tabPill.getLeft() > 0 ? (fingerX - tabPill.getLeft() - single / 2f) : (fingerX - single / 2f);
-            tx = Math.max(0f, Math.min((TAB_COUNT - 1) * single, tx));
+            float minCX = dp(6) + single * 0.5f;
+            float maxCX = tw - dp(6) - single * 0.5f;
+            float cx = Math.max(minCX, Math.min(maxCX, fingerX));
 
             if (action == android.view.MotionEvent.ACTION_DOWN) {
-                draggingLens[0] = false;
+                pillDragging = false;
                 downXY[0] = fingerX; downXY[1] = ev.getY();
-                if (pendingLong[0] != null) tabFrame.removeCallbacks(pendingLong[0]);
-                pendingLong[0] = () -> {
-                    if (!draggingLens[0]) {
-                        draggingLens[0] = true;
-                        tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-                        tabPill.animate().cancel();
-                        if (tabStretchAnim != null) tabStretchAnim.cancel();
-                        tabPill.animate().scaleX(1.10f).scaleY(1.06f).setDuration(160).start();
-                        tabPill.setTranslationX(Math.max(0f, Math.min((TAB_COUNT - 1) * single,
-                                downXY[0] - tabPill.getLeft() - single / 2f)));
-                    }
-                };
-                tabFrame.postDelayed(pendingLong[0], 190);
                 return true;
             } else if (action == android.view.MotionEvent.ACTION_MOVE) {
                 float dx = Math.abs(fingerX - downXY[0]);
-                if (!draggingLens[0] && dx > Math.max(touchSlop, dp(10))) {
-                    draggingLens[0] = true;
-                    if (pendingLong[0] != null) tabFrame.removeCallbacks(pendingLong[0]);
-                    tabPill.animate().cancel();
-                    if (tabStretchAnim != null) tabStretchAnim.cancel();
-                    tabPill.animate().scaleX(1.10f).scaleY(1.06f).setDuration(150).start();
+                if (!pillDragging && dx > touchSlop) {
+                    pillDragging = true;
                     tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
                 }
-                if (draggingLens[0]) {
-                    tabPill.setTranslationX(tx);
-                    tabPill.setScaleX(1.10f); tabPill.setScaleY(1.06f);
-                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, Math.round(tx / single)));
+                if (pillDragging) {
+                    // 透镜以双边缘弹簧跟随手指：加速自然拉伸、减速柔和收拢
+                    pillMoveTarget(cx);
+                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) Math.round((cx - dp(6)) / Math.max(1, single) - 0.5f)));
                     if (idx != currentTab) {
                         updateTabHighlightDuringDrag(idx);
                         tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
@@ -2589,21 +2620,16 @@ public class MainActivity extends Activity {
                 }
                 return true;
             } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
-                if (pendingLong[0] != null) tabFrame.removeCallbacks(pendingLong[0]);
-                if (draggingLens[0] && action == android.view.MotionEvent.ACTION_UP) {
-                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, Math.round(tx / single)));
-                    draggingLens[0] = false;
-                    tabPill.animate().cancel();
-                    tabPill.setScaleX(1f); tabPill.setScaleY(1f);
-                    switchTab(idx);
+                boolean wasDrag = pillDragging;
+                pillDragging = false;
+                int idx = currentTab;
+                if (action == android.view.MotionEvent.ACTION_UP && wasDrag) {
+                    idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) Math.round((cx - dp(6)) / Math.max(1, single) - 0.5f)));
                 } else if (action == android.view.MotionEvent.ACTION_UP) {
-                    int idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) ((fingerX - dp(6)) / Math.max(1, single))));
-                    switchTab(idx);
-                } else if (draggingLens[0]) {
-                    draggingLens[0] = false;
-                    tabPill.setScaleX(1f); tabPill.setScaleY(1f);
-                    switchTab(currentTab);
+                    idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) ((fingerX - dp(6)) / Math.max(1, single))));
                 }
+                // 回到最终槽位中心：双边缘独立阻尼弹簧收敛，绝无硬跳 scale
+                switchTab(idx, true);
                 return true;
             }
             return true;
@@ -2611,13 +2637,93 @@ public class MainActivity extends Activity {
     }
 
     private void updateTabHighlightDuringDrag(int idx) {
-        currentTab = idx;
+        // 只更新底栏文字高亮，不提前硬切页面，也不改写 currentTab，保证松手时执行完整平滑切换
         for (int i = 0; i < TAB_COUNT; i++) {
-            pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
-            pages[i].animate().cancel();
-            pages[i].setAlpha(1f); pages[i].setTranslationY(0f);
-            pages[i].setScaleX(1f); pages[i].setScaleY(1f);
             styleTabItem(i, i == idx);
+        }
+        // 记录预览高亮索引，仅在松手未切换页面时恢复
+        tabFrameHighlightIdx = idx;
+    }
+
+    private int tabFrameHighlightIdx = -1;
+
+    // ==================== 底栏双边缘弹簧物理引擎（与 iOS/macOS 参数同源） ====================
+    private final android.view.Choreographer.FrameCallback pillFrameCb = new android.view.Choreographer.FrameCallback() {
+        @Override public void doFrame(long frameTimeNanos) {
+            if (!pillAnimating) return;
+            float dt = (frameTimeNanos - pillLastNs) / 1e9f;
+            pillLastNs = frameTimeNanos;
+            if (dt <= 0f) dt = 1f / 60f;
+            if (dt > 0.033f) dt = 0.033f;
+            float h = dt / 4f;
+            boolean movingRight = (pillTgtL + pillTgtR) - (pillCurL + pillCurR) >= 0f;
+            float kL = movingRight ? 380f : 580f, cL = movingRight ? 29f : 40f;
+            float kR = movingRight ? 580f : 380f, cR = movingRight ? 40f : 29f;
+            for (int i = 0; i < 4; i++) {
+                pillVL += (-kL * (pillCurL - pillTgtL) - cL * pillVL) * h;
+                pillCurL += pillVL * h;
+                pillVR += (-kR * (pillCurR - pillTgtR) - cR * pillVR) * h;
+                pillCurR += pillVR * h;
+            }
+            float minW = (pillTgtR - pillTgtL) * 0.62f;
+            if (pillCurR - pillCurL < minW) {
+                float mid = (pillCurL + pillCurR) * 0.5f;
+                pillCurL = mid - minW * 0.5f; pillCurR = mid + minW * 0.5f;
+            }
+            applyPillBounds();
+            if (Math.abs(pillTgtL - pillCurL) < 0.22f && Math.abs(pillTgtR - pillCurR) < 0.22f
+                    && Math.abs(pillVL) < 6f && Math.abs(pillVR) < 6f) {
+                pillCurL = pillTgtL; pillCurR = pillTgtR; pillVL = 0f; pillVR = 0f;
+                applyPillBounds();
+                pillAnimating = false;
+                android.view.Choreographer.getInstance().removeFrameCallback(pillFrameCb);
+            } else {
+                android.view.Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
+
+    private void applyPillBounds() {
+        if (tabPill == null) return;
+        int pw = tabPill.getWidth();
+        int tw = tabRow != null ? tabRow.getWidth() : 0;
+        if (pw <= 0 || tw <= 0) return;
+        float w = Math.max(pw * 0.62f, pillCurR - pillCurL);
+        float c = (pillCurL + pillCurR) * 0.5f;
+        float minBound = dp(4), maxBound = tw - dp(4);
+        c = Math.max(minBound + w * 0.5f, Math.min(maxBound - w * 0.5f, c));
+        float ratio = Math.max(0.66f, Math.min(1.5f, w / pw));
+        float sy = Math.max(0.88f, Math.min(1.05f, 1f / (float) Math.sqrt(ratio)));
+        tabPill.setPivotX(pw * 0.5f);
+        tabPill.setPivotY(tabPill.getHeight() * 0.5f);
+        tabPill.setScaleX(w / pw);
+        tabPill.setScaleY(sy);
+        tabPill.setTranslationX(c - (tabPill.getLeft() + pw * 0.5f));
+    }
+
+    private void pillPlaceImmediate(float centerX) {
+        android.view.Choreographer.getInstance().removeFrameCallback(pillFrameCb);
+        pillAnimating = false;
+        int tw = tabRow != null ? tabRow.getWidth() : 0;
+        int single = tw > dp(12) ? (tw - dp(12)) / TAB_COUNT : 60;
+        float w = Math.max(dp(20), single);
+        pillCurL = centerX - w * 0.5f; pillCurR = centerX + w * 0.5f;
+        pillTgtL = pillCurL; pillTgtR = pillCurR;
+        pillVL = 0f; pillVR = 0f;
+        pillPlaced = true;
+        applyPillBounds();
+    }
+
+    private void pillMoveTarget(float centerX) {
+        int tw = tabRow != null ? tabRow.getWidth() : 0;
+        int single = tw > dp(12) ? (tw - dp(12)) / TAB_COUNT : 60;
+        float w = Math.max(dp(20), single);
+        pillTgtL = centerX - w * 0.5f; pillTgtR = centerX + w * 0.5f;
+        pillPlaced = true;
+        if (!pillAnimating) {
+            pillAnimating = true;
+            pillLastNs = System.nanoTime();
+            android.view.Choreographer.getInstance().postFrameCallback(pillFrameCb);
         }
     }
 

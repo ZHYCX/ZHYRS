@@ -103,7 +103,7 @@ struct ComboTabView: View {
                         if let u = sharedVM.inputURL {
                             Button { adoptVideo(u, copyLocal: false) } label: {
                                 Text("使用超分辨率页的素材").font(.caption2).foregroundColor(.secondary)
-                            }.buttonStyle(.plain).disabled(isRunning)
+                            }.buttonStyle(ChipPressStyle()).disabled(isRunning)
                         }
                     }.cleanCard()
 
@@ -123,7 +123,7 @@ struct ComboTabView: View {
                                 }
                                 .padding(.horizontal, 10).padding(.vertical, 8)
                                 .cleanLiquidButton()
-                            }.buttonStyle(.plain).disabled(isRunning)
+                            }.buttonStyle(ChipPressStyle()).disabled(isRunning)
                         }
                         HStack(spacing: 8) {
                             Text("画质").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -214,9 +214,14 @@ struct ComboTabView: View {
                                 Image(uiImage: pimg).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12))
                                     .onTapGesture { showFullPreview = true }
                                 HStack(spacing: 10) {
-                                    Button("播放") { showPlayer = true }.buttonStyle(.bordered)
-                                    Button(saved ? "已存相册" : "保存相册") { saveToPhotos() }.buttonStyle(.bordered)
-                                    ShareLink(item: out) { Text("分享").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+                                    Button("播放") { showPlayer = true }
+                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38)
+                                        .buttonStyle(CleanPressStyle()).vsrApplePrimaryGlass(enabled: true)
+                                    Button(saved ? "已存相册" : "保存相册") { saveToPhotos() }
+                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38)
+                                        .buttonStyle(CleanPressStyle()).cleanLiquidButton()
+                                    ShareLink(item: out) { Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38) }
+                                        .buttonStyle(CleanPressStyle()).cleanLiquidButton()
                                 }.font(.caption.weight(.semibold))
                             }
                         } else if preview != nil {

@@ -1019,11 +1019,11 @@ struct MacVideoSRView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(RoundedRectangle(cornerRadius: 14))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(MacPressStyle())
                                 if m.customPath != nil {
                                     Button { vm.deleteCustomModel(m) } label: {
                                         Image(systemName: "trash").font(.system(size: 12)).foregroundColor(.secondary)
-                                    }.buttonStyle(.plain).padding(.trailing, 8).disabled(vm.isRunning)
+                                    }.buttonStyle(MacPressStyle()).padding(.trailing, 8).disabled(vm.isRunning)
                                 }
                             }
                             .modifier(ModelGlassModifier(selected: vm.selectedModel.id == m.id))
@@ -1041,7 +1041,7 @@ struct MacVideoSRView: View {
                             .font(.system(size: 12, weight: .medium))
                             .padding(.horizontal, 12).padding(.vertical, 8)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MacPressStyle())
                         .modifier(ImportGlassBtnStyle())
                         .disabled(vm.isImportingModel || vm.isRunning)
                         Text("支持 .mlmodelc / .mlpackage / .zip，自动识别倍率与瓦片尺寸").font(.caption2).foregroundColor(.secondary)
@@ -1242,7 +1242,7 @@ struct MacVideoSRView: View {
                         .foregroundColor(sel ? Color.primary : Color.secondary)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MacPressStyle())
                 .modifier(ResChipGlassModifier(selected: sel, ns: resNS))
             }
         }

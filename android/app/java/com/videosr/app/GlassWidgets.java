@@ -102,7 +102,7 @@ public class GlassWidgets {
             float cx = b.centerX(), cy = b.centerY(), rad = 10.8f * d;
             // 玻璃球悬浮柔影
             p.setShader(null);
-            p.setColor(0x14001E44); c.drawCircle(cx, cy + 2.2f * d, rad + 0.8f * d, p);
+            p.setColor(0x14000000); c.drawCircle(cx, cy + 2.2f * d, rad + 0.8f * d, p);
             // 清透玻璃球体（折射高光 + 冷蓝环境反射）
             p.setShader(new RadialGradient(cx - 3.5f * d, cy - 4.5f * d, rad * 1.7f,
                     new int[]{0xFFFFFFFF, night ? 0xFFE8E8EC : 0xFFFFFFFF, night ? 0xFFCFCFD6 : 0xFFECECEF}, null, Shader.TileMode.CLAMP));
@@ -120,7 +120,7 @@ public class GlassWidgets {
             p.setColor(0xF0FFFFFF);
             c.drawCircle(cx, cy, rad - 0.7f * d, p);
             p.setStrokeWidth(0.7f * d);
-            p.setColor(night ? 0x55FFFFFF : 0x2E1A4B7A);
+            p.setColor(night ? 0x55FFFFFF : 0x24000000);
             c.drawCircle(cx, cy, rad + 0.2f * d, p);
             p.setStyle(Paint.Style.FILL);
         }
@@ -197,11 +197,28 @@ public class GlassWidgets {
         }
     }
 
+    private static final WeakHashMap<TextView, Boolean> LAST_SEL = new WeakHashMap<>();
+    private static boolean isSelChanged(TextView t, boolean sel) {
+        Boolean prev = LAST_SEL.get(t);
+        LAST_SEL.put(t, sel);
+        return prev == null || prev.booleanValue() != sel;
+    }
     public static void styleChipInGlass(TextView t, boolean sel, boolean night) {
         t.setBackgroundColor(Color.TRANSPARENT);
-        t.setTextColor(sel ? (night ? 0xFFFFFFFF : 0xFF15171F) : (night ? 0xFFC9CCD8 : 0xFF5A5E6E));
+        int tc = sel ? (night ? 0xFFFFFFFF : 0xFF000000) : (night ? 0xFF9E9EA4 : 0xFF6E6E73);
+        if (t.getWidth() > 0 && isSelChanged(t, sel)) {
+            android.animation.ValueAnimator cv = android.animation.ValueAnimator.ofObject(new android.animation.ArgbEvaluator(), t.getCurrentTextColor(), tc);
+            cv.setDuration(200);
+            cv.addUpdateListener(a -> t.setTextColor((Integer) a.getAnimatedValue()));
+            cv.start();
+        } else { t.setTextColor(tc); }
         t.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         t.setElevation(0f);
+    }
+
+    private static float tWidthRatio(float curW, float tgtW) {
+        if (tgtW <= 1f) return 1f;
+        return Math.max(0.66f, Math.min(1.5f, curW / tgtW));
     }
 
     /** 双弹簧液态透镜分段器：左右边缘独立弹簧跟随，产生滑动拉长与回弹。 */
@@ -227,8 +244,8 @@ public class GlassWidgets {
                 // 前进方向前缘更紧、后缘滞后拉伸，形成液滴尾迹与回弹（与原生 glassEffectID 形变观感一致）
                 float dir = ((tgtL + tgtR) - (curL + curR)) >= 0f ? 1f : -1f;
                 float kL, cL, kR, cR;
-                if (dir > 0f) { kR = 560f; cR = 25f; kL = 360f; cL = 19f; }
-                else { kL = 560f; cL = 25f; kR = 360f; cR = 19f; }
+                if (dir > 0f) { kR = 580f; cR = 40f; kL = 380f; cL = 29f; }
+                else { kL = 580f; cL = 40f; kR = 380f; cR = 29f; }
                 for (int i = 0; i < 4; i++) {
                     float aL = -kL * (curL - tgtL) - cL * vL;
                     float aR = -kR * (curR - tgtR) - cR * vR;
@@ -238,13 +255,15 @@ public class GlassWidgets {
                 float minW = dp(getContext(), 20);
                 if (curR - curL < minW) { float mid = (curL + curR) * 0.5f; curL = mid - minW * 0.5f; curR = mid + minW * 0.5f; vL = vR = 0; }
                 applyBounds();
-                if (Math.abs(tgtL - curL) < 0.35f && Math.abs(tgtR - curR) < 0.35f
-                        && Math.abs(vL) < 8f && Math.abs(vR) < 8f) {
+                if (Math.abs(tgtL - curL) < 0.22f && Math.abs(tgtR - curR) < 0.22f
+                        && Math.abs(vL) < 6f && Math.abs(vR) < 6f) {
                     curL = tgtL; curR = tgtR; vL = vR = 0f;
                     lens.setScaleX(1f); lens.setScaleY(1f);
                     applyBounds();
                     animating = false;
                     Choreographer.getInstance().removeFrameCallback(frameCb);
+                } else {
+                    Choreographer.getInstance().postFrameCallback(this);
                 }
             }
         };
@@ -315,13 +334,12 @@ public class GlassWidgets {
             int bottom = row.getBottom();
             if (right > left && bottom > top) {
                 lens.layout(left, top, right, bottom);
-                // 速度越快水滴横向拉伸越明显，同时极轻微纵向压扁，停下自动复原
-                float vc = Math.abs(vL + vR) * 0.5f;
-                float sx = 1f + Math.min(0.48f, vc / 2600f);
-                float sy = 1f - (sx - 1f) * 0.16f;
+                // 透镜宽度已由双边缘弹簧自然拉伸/回弹，纵向微压按面积守恒，收敛时严格 1.0
+                float ratio = tWidthRatio(curR - curL, tgtR - tgtL);
+                float sy = Math.max(0.90f, Math.min(1.04f, 1f / (float) Math.sqrt(ratio)));
                 lens.setPivotX(lens.getWidth() * 0.5f);
                 lens.setPivotY(lens.getHeight() * 0.5f);
-                lens.setScaleX(sx);
+                lens.setScaleX(1f);
                 lens.setScaleY(sy);
                 lens.setVisibility(View.VISIBLE);
             }
