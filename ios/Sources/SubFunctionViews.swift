@@ -100,6 +100,18 @@ struct MaterialZoomSheet: View {
     }
 }
 
+private struct MainTabLiquidGlassMod: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        } else {
+            content
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+        }
+    }
+}
+
 struct MainTabView: View {
     @StateObject private var sharedVM = VideoSRViewModel()
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
@@ -164,8 +176,7 @@ struct MainTabView: View {
                 }
             }
             .padding(6)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+            .modifier(MainTabLiquidGlassMod())
             .shadow(color: Color.black.opacity(0.08), radius: 14, y: 4)
             .padding(.horizontal, 14)
             .padding(.bottom, 4)
@@ -228,6 +239,9 @@ struct InterpolationTabView: View {
     @State private var factor: Int = 2
     @AppStorage("vsr_interp_flow_model") private var flowModelId: String = "medium"
     @AppStorage("vsr_interp_motion_strength") private var motionStrength: Double = 1.0
+    @AppStorage("vsr_interp_fps_mode") private var fpsMode: String = "mult"
+    @AppStorage("vsr_interp_target_fps") private var targetFPSVal: Double = 120
+    @AppStorage("vsr_interp_short_edge") private var shortEdgeOpt: Int = 0
     @State private var durIndex: Int = 1
     @State private var isRunning = false
     @State private var percent: Double = 0
@@ -261,7 +275,7 @@ struct InterpolationTabView: View {
     ]
 
     private var targetFPSLabel: String {
-        let t = factor == 1 ? sourceFPS : min(120, sourceFPS * Double(factor))
+        let t = fpsMode == "fps" ? targetFPSVal : (factor == 1 ? sourceFPS : min(240, sourceFPS * Double(factor)))
         return String(format: "%.1f fps", t)
     }
 
@@ -329,8 +343,24 @@ struct InterpolationTabView: View {
 
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
-                                Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                CleanChipGroup(options: factorOptions, selection: Binding(get: { String(factor) }, set: { factor = Int($0) ?? 2 }))
+                                Text("方式").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                CleanChipGroup(options: [CleanChipOption(id: "mult", title: "按倍率"), CleanChipOption(id: "fps", title: "定帧率")], selection: $fpsMode)
+                            }
+                            if fpsMode == "mult" {
+                                HStack(spacing: 8) {
+                                    Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                    CleanChipGroup(options: factorOptions, selection: Binding(get: { String(factor) }, set: { factor = Int($0) ?? 2 }))
+                                }
+                            } else {
+                                HStack(spacing: 8) {
+                                    Text("帧率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                    CleanChipGroup(options: [60, 90, 120, 144, 240].map { CleanChipOption(id: String($0), title: "\($0)") }, selection: Binding(get: { String(Int(targetFPSVal.rounded())) }, set: { targetFPSVal = Double(Int($0) ?? 120) }))
+                                }
+                                HStack(spacing: 8) {
+                                    Text("微调").font(.caption2).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                    Slider(value: $targetFPSVal, in: 24...240, step: 1)
+                                    Text("\(Int(targetFPSVal.rounded()))fps").font(.caption.weight(.semibold)).monospacedDigit().frame(width: 44, alignment: .trailing)
+                                }
                             }
                             HStack(spacing: 8) {
                                 Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -359,7 +389,12 @@ struct InterpolationTabView: View {
                                 }
                                 Text("运动补偿强度：0% 纯叠化防变形 · 100% 标准物理轨迹 · 150% 强化跟随").font(.caption2).foregroundColor(.secondary).padding(.leading, 46)
                             }
-                            Text("目标帧率 \(targetFPSLabel)").font(.caption2).foregroundColor(.secondary)
+                            HStack(spacing: 8) {
+                                Text("画质").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
+                                CleanChipGroup(options: [CleanChipOption(id: "0", title: "原生"), CleanChipOption(id: "1080", title: "1080P"), CleanChipOption(id: "720", title: "720P")], selection: Binding(get: { String(shortEdgeOpt) }, set: { shortEdgeOpt = Int($0) ?? 0 }))
+                            }
+                            Text("目标帧率 \(targetFPSLabel)\(fpsMode == "fps" ? " · 按时间戳插值，24/30 源也能补到 60/120" : " · 1× 原帧直通最快")").font(.caption2).foregroundColor(.secondary)
+                            Text("大尺寸视频（如 2560×1916）选 1080P 输出更流畅不易拥塞；重复/近似帧自动跳算光流提速").font(.caption2).foregroundColor(.secondary)
                         }.cleanCard()
                         .disabled(isRunning).opacity(isRunning ? 0.75 : 1)
 
@@ -584,7 +619,9 @@ struct InterpolationTabView: View {
         let maxDuration = maxDur[min(max(0, durIndex), 3)]
         let outDir = MediaStorage.documentsDir().appendingPathComponent("VideoSR", isDirectory: true)
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let out = outDir.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_补帧\(factor)x_\(Int(Date().timeIntervalSince1970)).mp4")
+        let fpsModeSnapshot = fpsMode, targetFPSSnapshot = targetFPSVal, shortEdgeSnapshot = shortEdgeOpt
+        let tagSuffix = fpsModeSnapshot == "fps" ? "补帧\(Int(targetFPSSnapshot.rounded()))fps" : "补帧\(factor)x"
+        let out = outDir.appendingPathComponent("\(input.deletingPathExtension().lastPathComponent)_\(tagSuffix)_\(Int(Date().timeIntervalSince1970)).mp4")
         let engine = FrameInterpolator()
         interp = engine
         let runToken = UUID()
@@ -622,6 +659,7 @@ struct InterpolationTabView: View {
             operation: { progress in
                 try await engine.run(
                     input: input, output: out, factor: factor, maxDuration: maxDuration, flowAccuracy: flowAccuracy, motionStrength: motionStrength,
+                    targetFPSOverride: fpsModeSnapshot == "fps" ? targetFPSSnapshot : nil, targetShortEdge: shortEdgeSnapshot,
                     onMeta: { m in
                         Task { @MainActor in
                             if isRunning { statsLine = "原 \(String(format: "%.1f", m.sourceFPS)) → 目标 \(String(format: "%.1f", m.targetFPS)) fps · 约 \(m.estFrames) 帧" }

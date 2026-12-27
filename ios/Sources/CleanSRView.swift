@@ -130,6 +130,18 @@ struct UploadMediaButtons: View {
 
 
 /// 分段选项：单一选中胶囊通过 matchedGeometryEffect 连续滑动，文字色统一避免滑移途中黑白跳变
+private struct CleanChipGlassMod: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(Color.primary.opacity(0.04)), in: Capsule())
+        } else {
+            content
+                .background(Capsule().fill(Color.primary.opacity(0.045)))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5))
+        }
+    }
+}
+
 struct CleanChipGroup: View {
     let options: [CleanChipOption]
     @Binding var selection: String
@@ -164,8 +176,7 @@ struct CleanChipGroup: View {
             }
         }
         .padding(3)
-        .background(Capsule().fill(Color.primary.opacity(0.045)))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5))
+        .modifier(CleanChipGlassMod())
     }
 }
 

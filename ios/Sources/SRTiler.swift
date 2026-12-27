@@ -2,6 +2,28 @@ import Foundation
 import CoreML
 import Accelerate
 
+final class ZHYRSTimeoutBox<T>: @unchecked Sendable { var v: T? }
+
+/// 将不可控的系统同步阻塞调用放入独立串行队列并限时返回；超时后原阻塞任务不再拖住调用方。
+func zhyrsRunWithTimeout<T>(seconds: Double, queue: DispatchQueue, work: @escaping () -> T) -> (value: T?, timedOut: Bool) {
+    let sem = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var done = false
+    var result: T?
+    queue.async {
+        let r = work()
+        lock.lock()
+        let first = !done
+        if first { done = true; result = r }
+        lock.unlock()
+        if first { sem.signal() }
+    }
+    if sem.wait(timeout: .now() + seconds) == .timedOut { return (nil, true) }
+    lock.lock(); defer { lock.unlock() }
+    return (result, false)
+}
+
+
 /// 单个超分模型的描述（内置模型或外部导入模型）
 struct SRModelSpec: Identifiable, Hashable {
     let id: String
@@ -91,6 +113,11 @@ final class SRTiler {
     private let model: MLModel
     private let modelFileURL: URL
     private var cpuFallbackModel: MLModel?
+    private var gpuFallbackModel: MLModel?
+    private var predBackendBroken = false
+    private let predLock = NSLock()
+    private let predQueue = DispatchQueue(label: "zhyrs.sr.pred")
+    private let fbQueue = DispatchQueue(label: "zhyrs.sr.fallback")
     private let inputName: String
     private let outputName: String
     private let provider: SRInputProvider
@@ -275,40 +302,62 @@ final class SRTiler {
         return x < n ? x : period - x
     }
 
+    private func loadGPUBackend() -> MLModel? {
+        if let m = gpuFallbackModel { return m }
+        let cfgGPU = MLModelConfiguration()
+        cfgGPU.computeUnits = .cpuAndGPU
+        if let m = try? MLModel(contentsOf: modelFileURL, configuration: cfgGPU) {
+            gpuFallbackModel = m
+            return m
+        }
+        let cfgCPU = MLModelConfiguration()
+        cfgCPU.computeUnits = .cpuOnly
+        let m = try? MLModel(contentsOf: modelFileURL, configuration: cfgCPU)
+        gpuFallbackModel = m
+        return m
+    }
+
     private func predictTile(provider: SRInputProvider) -> (arr: MLMultiArray?, msg: String) {
-        var tmpOut: MLMultiArray? = nil
-        var swiftErr: Error? = nil
-        let objcErr = ZHYRSRunGuarded("CoreML 模型推理") {
-            do { tmpOut = try model.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue }
-            catch { swiftErr = error }
-        }
-        if objcErr == nil, swiftErr == nil, let o = tmpOut { return (o, "") }
-        let msg1 = objcErr ?? swiftErr?.localizedDescription ?? "模型未返回输出"
+        // 主推理：最多等 20 秒。若 ANE/驱动内部挂死不返回，切到独立队列上的 GPU/CPU 备用模型继续跑完剩余帧。
+        predLock.lock()
+        let broken = predBackendBroken
+        predLock.unlock()
 
-        // 第二次尝试主模型（不立即休眠，仅在异常时给硬件一次恢复机会）
-        tmpOut = nil; swiftErr = nil
-        let objcErr2 = ZHYRSRunGuarded("CoreML 模型重试") {
-            do { tmpOut = try model.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue }
-            catch { swiftErr = error }
-        }
-        if objcErr2 == nil, swiftErr2OK(swiftErr), let o = tmpOut { return (o, "") }
-
-        if cpuFallbackModel == nil {
-            let cfg = MLModelConfiguration()
-            cfg.computeUnits = .cpuOnly
-            cpuFallbackModel = try? MLModel(contentsOf: modelFileURL, configuration: cfg)
-        }
-        if let cm = cpuFallbackModel {
-            var fbOut: MLMultiArray? = nil
-            var fbErr: Error? = nil
-            let fbObjc = ZHYRSRunGuarded("CPU 回退推理") {
-                do { fbOut = try cm.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue }
-                catch { fbErr = error }
+        if !broken {
+            let (res, timedOut) = zhyrsRunWithTimeout(seconds: 20.0, queue: predQueue) { () -> (MLMultiArray?, String) in
+                var tmpOut: MLMultiArray? = nil
+                var swiftErr: Error? = nil
+                let objcErr = ZHYRSRunGuarded("CoreML 模型推理") {
+                    do { tmpOut = try self.model.prediction(from: provider).featureValue(for: self.outputName)?.multiArrayValue }
+                    catch { swiftErr = error }
+                }
+                if objcErr == nil, swiftErr == nil, let o = tmpOut { return (o, "") }
+                return (nil, objcErr ?? swiftErr?.localizedDescription ?? "模型未返回输出")
             }
-            if fbObjc == nil, fbErr == nil, let o = fbOut { return (o, "fallback_cpu") }
-            return (nil, msg1 + "；CPU 回退失败：" + (fbObjc ?? fbErr?.localizedDescription ?? "未知"))
+            if !timedOut, let val = res, let arr = val.0 { return (arr, "") }
+            predLock.lock()
+            predBackendBroken = true
+            predLock.unlock()
+            NSLog("[SRTiler] 主推理后端%@，已切换独立 GPU/CPU 备用通道", timedOut ? "20秒超时未返回" : "异常")
         }
-        return (nil, msg1)
+
+        // 备用通道在独立 fbQueue 执行（主 predQueue 即使残留挂死线程也不会阻塞这里）
+        let (fbRes, fbTimeout) = zhyrsRunWithTimeout(seconds: 45.0, queue: fbQueue) { () -> (MLMultiArray?, String) in
+            guard let m = self.loadGPUBackend() else { return (nil, "备用模型加载失败") }
+            var out: MLMultiArray? = nil
+            var err: Error? = nil
+            let oErr = ZHYRSRunGuarded("备用通道推理") {
+                do { out = try m.prediction(from: provider).featureValue(for: self.outputName)?.multiArrayValue }
+                catch { err = error }
+            }
+            if oErr == nil, err == nil, let o = out { return (o, "fallback_gpu") }
+            return (nil, oErr ?? err?.localizedDescription ?? "备用推理失败")
+        }
+        if !fbTimeout, let val = fbRes, let arr = val.0 { return (arr, val.1) }
+        if let cm = cpuFallbackModel, let o = try? cm.prediction(from: provider).featureValue(for: outputName)?.multiArrayValue {
+            return (o, "fallback_cpu")
+        }
+        return (nil, fbRes?.1 ?? "推理超时或失败")
     }
 
     @inline(__always)
@@ -386,9 +435,9 @@ final class SRTiler {
                 guard let outArr = outOpt else {
                     throw VideoSRError.modelIncompatible("第 \(tileIdx + 1) 块瓦片推理失败：\(predMsg)")
                 }
-                if predMsg == "fallback_cpu", !cpuFallbackLogged {
+                if predMsg.hasPrefix("fallback"), !cpuFallbackLogged {
                     cpuFallbackLogged = true
-                    onLog?("[推理] 硬件加速后端异常，已切换纯 CPU 兜底完成剩余瓦片")
+                    onLog?("[推理] 硬件推理后端超时/异常，已自动切换 GPU/CPU 备用加速通道，继续跑完剩余帧不卡死")
                 }
 
                 let oShape = outArr.shape.map { $0.intValue }

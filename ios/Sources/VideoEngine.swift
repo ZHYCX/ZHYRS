@@ -246,8 +246,8 @@ final class VideoEngine {
                 ]
             )
             if w.canAdd(vi) { w.add(vi) }
-            var ai: AVAssetWriterInput? = nil
-            if let fmt = audioFormatHint {
+            var ai: AVAssetWriterInput? = nil // 纯视频编码，收尾后无损 Passthrough 合音轨，消除音频泵卡死
+            if false, let fmt = audioFormatHint {
                 let a = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: fmt)
                 a.expectsMediaDataInRealTime = false
                 if w.canAdd(a) { w.add(a); ai = a }
@@ -285,6 +285,7 @@ final class VideoEngine {
         let stage = "AI 超分推理中"
         onStage(stage)
 
+        let appendQueue = DispatchQueue(label: "zhyrs.sr.append")
         var idx = 0
         var lastReportedPct: Double = 0
         var lastPreview = -100
@@ -413,9 +414,9 @@ final class VideoEngine {
                 while !vInput.isReadyForMoreMediaData && writer.status == .writing && !isCancelled {
                     usleep(2000)
                     encodeWaitUs += 2000
-                    if encodeWaitUs > 60_000_000 {
+                    if encodeWaitUs > 20_000_000 {
                         audioTask?.cancel()
-                        throw VideoSRError.writerFailed("视频编码器持续繁忙超时")
+                        throw VideoSRError.writerFailed("视频编码器持续繁忙超过 20 秒，已自动中止防止假死；可降低输出分辨率重试")
                     }
                 }
                 let encWaitMs = Date().timeIntervalSince(tEncWaitStart) * 1000
@@ -442,8 +443,16 @@ final class VideoEngine {
                     }
                 }
                 CVPixelBufferUnlockBaseAddress(opb, [])
-                var appendOK = false
-                let appErr = ZHYRSRunGuarded("视频编码帧写入") { appendOK = adaptor.append(opb, withPresentationTime: pts) }
+                let appendRes = zhyrsRunWithTimeout(seconds: 20.0, queue: appendQueue) { () -> (Bool, String?) in
+                    var okFlag = false
+                    let errStr = ZHYRSRunGuarded("视频编码帧写入") { okFlag = adaptor.append(opb, withPresentationTime: pts) }
+                    return (okFlag, errStr)
+                }
+                if appendRes.timedOut {
+                    throw VideoSRError.writerFailed("编码器写入阻塞超过 20 秒，已自动中止防止进度卡死")
+                }
+                let appendTuple = appendRes.value ?? (false, "编码写入异常")
+                let appendOK = appendTuple.0, appErr = appendTuple.1
                 if let appErr { throw VideoSRError.writerFailed("写入编码器被系统拒绝：\(appErr)") }
                 if !appendOK {
                     throw VideoSRError.writerFailed(writer.error?.localizedDescription ?? "编码器写入状态异常")
@@ -535,7 +544,8 @@ final class VideoEngine {
         if FileManager.default.fileExists(atPath: output.path) {
             try? FileManager.default.removeItem(at: output)
         }
-        try FileManager.default.moveItem(at: partURL, to: output)
+        onStage("正在无损合并原音轨…")
+        try await ZHYRSFinalMux.mergeAudio(videoPart: partURL, sourceAsset: asset, output: output, audioEndLimit: audioEndLimit)
         let finalSize = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0
         guard finalSize > 0 else { throw VideoSRError.writerFailed("输出文件为空") }
 

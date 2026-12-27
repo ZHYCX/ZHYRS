@@ -5,6 +5,7 @@ import CoreVideo
 import CoreGraphics
 import Vision
 import UIKit
+import Accelerate
 
 private final class InterpFinishOnceBox {
     let lock = NSLock()
@@ -45,6 +46,8 @@ final class FrameInterpolator {
              maxDuration: Double,
              flowAccuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy = .medium,
              motionStrength: Double = 1.0,
+             targetFPSOverride: Double? = nil,
+             targetShortEdge: Int = 0,
              onMeta: (Meta) -> Void,
              onStage: (String) -> Void,
              onLog: (String) -> Void,
@@ -60,14 +63,19 @@ final class FrameInterpolator {
         let transform = try await vTrack.load(.preferredTransform)
         let nominal = try await vTrack.load(.nominalFrameRate)
         let sourceFPS = nominal >= 1 ? Double(nominal) : 30.0
-        let w = max(2, Int(nSize.width) & ~1), h = max(2, Int(nSize.height) & ~1)
-        let rawTargetFPS = sourceFPS * Double(factor)
-        let targetFPS = factor == 1 ? sourceFPS : min(120.0, rawTargetFPS)
+        let baseW = max(2, Int(nSize.width) & ~1), baseH = max(2, Int(nSize.height) & ~1)
+        var scaleOut = 1.0
+        if targetShortEdge > 0, min(baseW, baseH) > targetShortEdge {
+            scaleOut = Double(targetShortEdge) / Double(min(baseW, baseH))
+        }
+        let w = max(2, (Int((Double(baseW) * scaleOut).rounded())) & ~1)
+        let h = max(2, (Int((Double(baseH) * scaleOut).rounded())) & ~1)
+        let targetFPS = targetFPSOverride != nil ? max(1.0, min(240.0, targetFPSOverride!)) : (factor == 1 ? sourceFPS : min(240.0, sourceFPS * Double(factor)))
         let rawDur = (try? await asset.load(.duration).seconds) ?? 0
         let duration = (rawDur.isFinite && rawDur > 0) ? rawDur : 0
         let effDur = maxDuration > 0 ? (duration > 0 ? min(maxDuration, duration) : maxDuration) : duration
         let estSrcFrames = effDur > 0 ? max(1, Int((effDur * sourceFPS).rounded())) : 0
-        let estFrames = estSrcFrames > 0 ? (factor == 1 ? estSrcFrames : max(1, (estSrcFrames - 1) * factor + 1)) : 0
+        let estFrames = effDur > 0 ? max(1, Int((effDur * targetFPS).rounded())) : max(1, estSrcFrames)
 
         onMeta(Meta(srcW: w, srcH: h, sourceFPS: sourceFPS, targetFPS: targetFPS, estFrames: estFrames, factor: factor))
         onLog("[补帧] 原始 \(w)×\(h) @ \(String(format: "%.2f", sourceFPS))fps → \(factor)× 目标 \(String(format: "%.1f", targetFPS))fps（基于 Vision 光流运动插值）")
@@ -111,8 +119,8 @@ final class FrameInterpolator {
                     kCVPixelBufferHeightKey as String: h,
                 ])
             if wr.canAdd(vi) { wr.add(vi) }
-            var ai: AVAssetWriterInput? = nil
-            if let fmt = audioHint {
+            var ai: AVAssetWriterInput? = nil // 纯视频编码：音轨后期无损 Passthrough 合并，根除交错反压死锁
+            if false, let fmt = audioHint {
                 let a = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: fmt)
                 a.expectsMediaDataInRealTime = false
                 if wr.canAdd(a) { wr.add(a); ai = a }
@@ -138,13 +146,39 @@ final class FrameInterpolator {
         var sessionStartPTS = CMTime.zero
         guard reader.startReading() else { throw FrameInterpError.readerFailed(reader.error?.localizedDescription ?? "解码启动失败") }
 
-        onStage("光流插值计算中")
+        let isPassthrough = (targetFPSOverride == nil && factor == 1) || abs(targetFPS - sourceFPS) < 0.4
+        if isPassthrough {
+            onStage("原帧率直通编码中（1× 不空算光流）")
+        } else {
+            onStage("光流插值计算中")
+        }
         let tStart = Date()
         var outIdx = 0
         var lastPreviewIdx = -100
         var flowWarned = false
+        var lastPtsSec = -Double.greatestFiniteMagnitude
 
         var frameBuf = [UInt8](repeating: 255, count: w * h * 4)
+        let appendQueue = DispatchQueue(label: "zhyrs.interp.append")
+
+        func copyFrameToBuf(_ srcPB: CVPixelBuffer) {
+            CVPixelBufferLockBaseAddress(srcPB, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(srcPB, .readOnly) }
+            let swp = CVPixelBufferGetWidth(srcPB), shp = CVPixelBufferGetHeight(srcPB)
+            let br = CVPixelBufferGetBytesPerRow(srcPB)
+            guard let base = CVPixelBufferGetBaseAddress(srcPB) else { return }
+            frameBuf.withUnsafeMutableBufferPointer { dst in
+                guard let d = dst.baseAddress else { return }
+                if swp == w && shp == h {
+                    let rb = min(w * 4, br)
+                    for r in 0..<h { memcpy(d + r * w * 4, base.assumingMemoryBound(to: UInt8.self) + r * br, rb) }
+                } else {
+                    var srcV = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: base), height: vImagePixelCount(shp), width: vImagePixelCount(swp), rowBytes: br)
+                    var dstV = vImage_Buffer(data: d, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                    vImageScale_ARGB8888(&srcV, &dstV, nil, vImage_Flags(kvImageHighQualityResampling))
+                }
+            }
+        }
 
         func appendCurrentBuf(at pts: CMTime) throws {
             if !sessionStarted {
@@ -153,9 +187,14 @@ final class FrameInterpolator {
                 sessionStartPTS = startPts
                 sessionStarted = true
             }
+            var waitUs = 0
             while !vInput.isReadyForMoreMediaData && writer.status == .writing {
                 if cancelled { throw FrameInterpError.cancelled }
                 usleep(2000)
+                waitUs += 2000
+                if waitUs > 20_000_000 {
+                    throw FrameInterpError.writerFailed("编码器繁忙超过 20 秒（已写 \(outIdx) 帧，尺寸 \(w)×\(h)），已自动中止防止假死；建议输出分辨率选 1080P")
+                }
             }
             guard writer.status == .writing, let pool = adaptor.pixelBufferPool else {
                 throw FrameInterpError.writerFailed(writer.error?.localizedDescription ?? "编码器已退出")
@@ -175,10 +214,20 @@ final class FrameInterpolator {
                 }
             }
             CVPixelBufferUnlockBaseAddress(opb, [])
-            var ok = false
-            let e = ZHYRSRunGuarded("补帧帧写入") { ok = adaptor.append(opb, withPresentationTime: pts) }
-            if let e { throw FrameInterpError.writerFailed(e) }
-            if !ok { throw FrameInterpError.writerFailed("编码器拒绝写入帧") }
+            var outPTS = pts
+            if pts.seconds.isFinite {
+                if pts.seconds <= lastPtsSec { outPTS = CMTime(seconds: lastPtsSec + 1.0 / max(1.0, targetFPS), preferredTimescale: 600) }
+                lastPtsSec = outPTS.seconds
+            }
+            let appRes = zhyrsRunWithTimeout(seconds: 20.0, queue: appendQueue) { () -> (Bool, String?) in
+                var ok = false
+                let err = ZHYRSRunGuarded("补帧帧写入") { ok = adaptor.append(opb, withPresentationTime: outPTS) }
+                return (ok, err)
+            }
+            if appRes.timedOut { throw FrameInterpError.writerFailed("编码写入阻塞超时，已自动中止防卡死") }
+            let tuple = appRes.value ?? (false, "写入异常")
+            if let e = tuple.1 { throw FrameInterpError.writerFailed(e) }
+            if !tuple.0 { throw FrameInterpError.writerFailed("编码器拒绝写入帧") }
 
             outIdx += 1
             if outIdx == 1 || outIdx - lastPreviewIdx >= 6 {
@@ -190,108 +239,167 @@ final class FrameInterpolator {
             if outIdx % 3 == 0 || outIdx == 1 {
                 let el = Date().timeIntervalSince(tStart)
                 let fpsOut = el > 0 ? Double(outIdx) / el : 0
-                onProgress(outIdx, estFrames, fpsOut, estFrames > outIdx && fpsOut > 0 ? Double(estFrames - outIdx) / fpsOut : 0)
+                onProgress(outIdx, max(1, estFrames), fpsOut, estFrames > outIdx && fpsOut > 0 ? Double(estFrames - outIdx) / fpsOut : 0)
             }
         }
 
-        var prevPB: CVPixelBuffer? = nil
-        var prevPTS = CMTime.zero
-
-        while !cancelled && reader.status == .reading {
-            let stopOuter: Bool = try autoreleasepool {
-                guard let sample = vOut.copyNextSampleBuffer() else { return true }
-                guard let pb = CMSampleBufferGetImageBuffer(sample) else { return false }
-                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-
-                if let p = prevPB {
-                    // 光流：以 p (frame0) 为索引导出的前向运动向量（已实测 p0 + F 指向 frame1）
-                    var flowArr: [Float]? = nil
-                    do {
-                        flowArr = try autoreleasepool { () -> [Float]? in
-                            let req = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: pb, options: [:])
-                            req.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
-                            req.computationAccuracy = flowAccuracy
-                            let handler = VNImageRequestHandler(cvPixelBuffer: p, options: [:])
-                            try handler.perform([req])
-                            guard let fp = req.results?.first?.pixelBuffer else { return nil }
-                            CVPixelBufferLockBaseAddress(fp, .readOnly)
-                            defer { CVPixelBufferUnlockBaseAddress(fp, .readOnly) }
-                            guard CVPixelBufferGetWidth(fp) == w, CVPixelBufferGetHeight(fp) == h,
-                                  let base = CVPixelBufferGetBaseAddress(fp) else { return nil }
-                            let bpr = CVPixelBufferGetBytesPerRow(fp)
-                            var tmp = [Float](repeating: 0, count: w * h * 2)
-                            tmp.withUnsafeMutableBufferPointer { dst in
-                                for row in 0..<h {
-                                    memcpy(dst.baseAddress! + row * w * 2,
-                                           base.assumingMemoryBound(to: UInt8.self) + row * bpr,
-                                           w * 2 * MemoryLayout<Float>.size)
-                                }
-                            }
-                            return tmp
-                        }
-                    } catch {
-                        if !flowWarned {
-                            flowWarned = true
-                            onLog("[补帧] 光流计算回退平滑过渡插值（不影响编码输出）")
-                        }
-                    }
-
-                    var dt = CMTimeGetSeconds(CMTimeSubtract(pts, prevPTS))
-                    if dt <= 0 || dt.isNaN { dt = 1.0 / sourceFPS }
-
-                    for k in 0..<factor {
-                        if cancelled { break }
-                        if k == 0 {
-                            CVPixelBufferLockBaseAddress(p, .readOnly)
-                            if let b0 = CVPixelBufferGetBaseAddress(p)?.assumingMemoryBound(to: UInt8.self) {
-                                let br0 = CVPixelBufferGetBytesPerRow(p)
-                                frameBuf.withUnsafeMutableBufferPointer { dst in
-                                    if let d = dst.baseAddress {
-                                        for r in 0..<h { memcpy(d + r * w * 4, b0 + r * br0, w * 4) }
-                                    }
-                                }
-                            }
-                            CVPixelBufferUnlockBaseAddress(p, .readOnly)
-                        } else {
-                            let alpha = Double(k) / Double(factor)
-                            CVPixelBufferLockBaseAddress(p, .readOnly)
-                            CVPixelBufferLockBaseAddress(pb, .readOnly)
-                            if let b0 = CVPixelBufferGetBaseAddress(p)?.assumingMemoryBound(to: UInt8.self),
-                               let b1 = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
-                                let br0 = CVPixelBufferGetBytesPerRow(p), br1 = CVPixelBufferGetBytesPerRow(pb)
-                                Self.blendWarp(alpha: alpha, b0: b0, br0: br0, srcW: w, srcH: h,
-                                               b1: b1, br1: br1, flow: flowArr, motionScale: motionStrength, into: &frameBuf)
-                            }
-                            CVPixelBufferUnlockBaseAddress(p, .readOnly)
-                            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-                        }
-                        let outPTS = CMTimeAdd(prevPTS, CMTime(seconds: dt * Double(k) / Double(factor), preferredTimescale: 600))
-                        try appendCurrentBuf(at: outPTS)
-                    }
-                    prevPTS = pts
+        if isPassthrough {
+            while !cancelled && reader.status == .reading {
+                let stopOuter: Bool = try autoreleasepool {
+                    guard let sample = vOut.copyNextSampleBuffer() else { return true }
+                    guard let pb = CMSampleBufferGetImageBuffer(sample) else { return false }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                    copyFrameToBuf(pb)
+                    try appendCurrentBuf(at: pts)
+                    return false
                 }
-                prevPB = pb // Swift ARC 自动持有 pixel buffer，无需手动 retain/release
-                return false
+                if stopOuter { break }
             }
-            if stopOuter { break }
-        }
-
-        // 写出最后一帧，保证与原视频时长一致且时间戳严格递增
-        if let last = prevPB, !cancelled {
-            CVPixelBufferLockBaseAddress(last, .readOnly)
-            if let b0 = CVPixelBufferGetBaseAddress(last)?.assumingMemoryBound(to: UInt8.self) {
-                let br = CVPixelBufferGetBytesPerRow(last)
-                frameBuf.withUnsafeMutableBufferPointer { dst in
-                    if let d = dst.baseAddress {
-                        for r in 0..<h { memcpy(d + r * w * 4, b0 + r * br, w * 4) }
+        } else {
+            let flowInScale = min(1.0, 960.0 / Double(max(w, h)))
+            let flowInW = max(32, Int((Double(w) * flowInScale).rounded()) & ~1)
+            let flowInH = max(32, Int((Double(h) * flowInScale).rounded()) & ~1)
+            func makeSmallBuf() -> CVPixelBuffer? {
+                var b: CVPixelBuffer?
+                CVPixelBufferCreate(kCFAllocatorDefault, flowInW, flowInH, kCVPixelFormatType_32BGRA,
+                                    [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &b)
+                return b
+            }
+            let smallA = makeSmallBuf(), smallB = makeSmallBuf()
+            let flowQueue = DispatchQueue(label: "zhyrs.vision.flow")
+            func fillSmall(_ src: CVPixelBuffer, into dst: CVPixelBuffer) {
+                CVPixelBufferLockBaseAddress(src, .readOnly)
+                CVPixelBufferLockBaseAddress(dst, [])
+                defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+                guard let sBase = CVPixelBufferGetBaseAddress(src), let dBase = CVPixelBufferGetBaseAddress(dst) else { return }
+                var srcV = vImage_Buffer(data: sBase, height: vImagePixelCount(CVPixelBufferGetHeight(src)), width: vImagePixelCount(CVPixelBufferGetWidth(src)), rowBytes: CVPixelBufferGetBytesPerRow(src))
+                var dstV = vImage_Buffer(data: dBase, height: vImagePixelCount(flowInH), width: vImagePixelCount(flowInW), rowBytes: CVPixelBufferGetBytesPerRow(dst))
+                vImageScale_ARGB8888(&srcV, &dstV, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+            func tinyMeanDiff() -> Float {
+                guard let sa = smallA, let sb = smallB else { return 100 }
+                CVPixelBufferLockBaseAddress(sa, .readOnly); CVPixelBufferLockBaseAddress(sb, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(sa, .readOnly); CVPixelBufferUnlockBaseAddress(sb, .readOnly) }
+                guard let pa = CVPixelBufferGetBaseAddress(sa)?.assumingMemoryBound(to: UInt8.self),
+                      let pb = CVPixelBufferGetBaseAddress(sb)?.assumingMemoryBound(to: UInt8.self) else { return 100 }
+                let ba = CVPixelBufferGetBytesPerRow(sa), bb = CVPixelBufferGetBytesPerRow(sb)
+                var sum: Float = 0
+                for gy in 0..<12 {
+                    let y = gy * flowInH / 12
+                    for gx in 0..<16 {
+                        let x = gx * flowInW / 16
+                        let ia = y * ba + x * 4, ib = y * bb + x * 4
+                        sum += abs(Float(pa[ia]) - Float(pb[ib])) + abs(Float(pa[ia+1]) - Float(pb[ib+1])) + abs(Float(pa[ia+2]) - Float(pb[ib+2]))
                     }
                 }
+                return sum / Float(12 * 16 * 3)
             }
-            CVPixelBufferUnlockBaseAddress(last, .readOnly)
-            try appendCurrentBuf(at: prevPTS)
-        }
-        prevPB = nil
+            func estimateFlow(_ pA: CVPixelBuffer, _ pB: CVPixelBuffer) -> ([Float], Int, Int)? {
+                let res = zhyrsRunWithTimeout(seconds: 20.0, queue: flowQueue) { () -> ([Float], Int, Int)? in
+                    let req = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: pB, options: [:])
+                    req.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
+                    req.computationAccuracy = flowAccuracy
+                    let handler = VNImageRequestHandler(cvPixelBuffer: pA, options: [:])
+                    do { try handler.perform([req]) } catch { return nil }
+                    guard let fp = req.results?.first?.pixelBuffer else { return nil }
+                    CVPixelBufferLockBaseAddress(fp, .readOnly)
+                    defer { CVPixelBufferUnlockBaseAddress(fp, .readOnly) }
+                    let fw = CVPixelBufferGetWidth(fp), fh = CVPixelBufferGetHeight(fp)
+                    guard fw > 0, fh > 0, let base = CVPixelBufferGetBaseAddress(fp) else { return nil }
+                    let bpr = CVPixelBufferGetBytesPerRow(fp)
+                    var tmp = [Float](repeating: 0, count: fw * fh * 2)
+                    tmp.withUnsafeMutableBufferPointer { dst in
+                        if let d = dst.baseAddress {
+                            for row in 0..<fh { memcpy(d + row * fw * 2, base.assumingMemoryBound(to: UInt8.self) + row * bpr, fw * 2 * MemoryLayout<Float>.size) }
+                        }
+                    }
+                    return (tmp, fw, fh)
+                }
+                if res.timedOut { return nil }
+                return res.value ?? nil
+            }
 
+            var q: [(t: Double, pb: CVPixelBuffer)] = []
+            var eof = false
+            var firstT: Double? = nil
+            var nextOut = 0
+            var lastFlowKey = ""
+            var cachedFlow: [Float]? = nil
+            var cachedFW = 0, cachedFH = 0
+            var dupSkipped = 0
+            let maxOutGuard = max(estFrames + Int(targetFPS * 5), 1200)
+
+            while !cancelled && reader.status == .reading {
+                let cont: Bool = try autoreleasepool {
+                    while !eof && q.count < 2 {
+                        guard let sample = vOut.copyNextSampleBuffer() else { eof = true; break }
+                        guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
+                        let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                        let tv = t.isFinite ? t : (q.last?.t ?? 0) + 1.0 / sourceFPS
+                        if firstT == nil { firstT = tv }
+                        q.append((tv, pb))
+                    }
+                    guard let f0 = firstT, !q.isEmpty else { return true }
+                    let relT = Double(nextOut) / targetFPS
+                    if maxDuration > 0, relT >= maxDuration { return true }
+                    let targetAbs = f0 + relT
+                    if eof && targetAbs > (q.last?.t ?? f0) + 1e-4 { return true }
+
+                    while q.count >= 2 && q[1].t <= targetAbs { q.removeFirst() }
+                    let fa = q[0]
+                    let fb: CVPixelBuffer? = q.count >= 2 ? q[1].pb : nil
+                    var alpha: Double = 0
+                    if let fbq = q.count >= 2 ? q[1] : nil {
+                        let dt = max(1e-4, fbq.t - fa.t)
+                        alpha = max(0.0, min(1.0, (targetAbs - fa.t) / dt))
+                    }
+
+                    if alpha <= 0.001 {
+                        copyFrameToBuf(fa.pb)
+                    } else if alpha >= 0.999, let fbn = fb {
+                        copyFrameToBuf(fbn)
+                    } else if let fbn = fb {
+                        if let sa = smallA, let sb = smallB { fillSmall(fa.pb, into: sa); fillSmall(fbn, into: sb) }
+                        let flowKey = String(format: "%.6f|%.6f", fa.t, q.count >= 2 ? q[1].t : 0)
+                        if flowKey != lastFlowKey {
+                            lastFlowKey = flowKey
+                            let md = tinyMeanDiff()
+                            if md < 1.2 {
+                                cachedFlow = nil; dupSkipped += 1
+                            } else if let fl = estimateFlow(fa.pb, fbn) {
+                                cachedFlow = fl.0; cachedFW = fl.1; cachedFH = fl.2
+                            } else {
+                                if !flowWarned { flowWarned = true; onLog("[补帧] 光流超时/不可用，本段自动降级平滑插值，流程继续不卡死") }
+                                cachedFlow = nil
+                            }
+                        }
+                        CVPixelBufferLockBaseAddress(fa.pb, .readOnly)
+                        CVPixelBufferLockBaseAddress(fbn, .readOnly)
+                        if let b0 = CVPixelBufferGetBaseAddress(fa.pb)?.assumingMemoryBound(to: UInt8.self),
+                           let b1 = CVPixelBufferGetBaseAddress(fbn)?.assumingMemoryBound(to: UInt8.self) {
+                            Self.blendWarp(alpha: alpha, b0: b0, br0: CVPixelBufferGetBytesPerRow(fa.pb), srcW: w, srcH: h,
+                                           b1: b1, br1: CVPixelBufferGetBytesPerRow(fbn), flow: cachedFlow, flowW: cachedFW, flowH: cachedFH,
+                                           flowVecScale: 1.0 / flowInScale, maxDisp: max(48.0, 96.0 / flowInScale),
+                                           motionScale: motionStrength, into: &frameBuf)
+                        }
+                        CVPixelBufferUnlockBaseAddress(fa.pb, .readOnly)
+                        CVPixelBufferUnlockBaseAddress(fbn, .readOnly)
+                    } else {
+                        copyFrameToBuf(fa.pb)
+                    }
+                    try appendCurrentBuf(at: CMTime(seconds: f0 + Double(nextOut) / targetFPS, preferredTimescale: 600))
+                    nextOut += 1
+                    return nextOut <= maxOutGuard
+                }
+                if !cont { break }
+            }
+            if dupSkipped > 0 { onLog("[补帧] 已智能跳过 \(dupSkipped) 次重复/近似帧光流计算（动画保持帧提速）") }
+        }
+
+        if reader.status == .failed {
+            reader.cancelReading(); writer.cancelWriting()
+            throw FrameInterpError.readerFailed(reader.error?.localizedDescription ?? "解码器异常退出")
+        }
         if cancelled {
             reader.cancelReading(); writer.cancelWriting()
             throw FrameInterpError.cancelled
@@ -371,39 +479,56 @@ final class FrameInterpolator {
         if FileManager.default.fileExists(atPath: output.path) {
             try? FileManager.default.removeItem(at: output)
         }
-        try FileManager.default.moveItem(at: partURL, to: output)
+        onStage("正在无损合并原音轨…")
+        try await ZHYRSFinalMux.mergeAudio(videoPart: partURL, sourceAsset: asset, output: output,
+                                           audioEndLimit: effDur > 0 ? effDur : 0,
+                                           audioStartSec: sessionStartPTS.seconds.isFinite ? max(0, sessionStartPTS.seconds) : 0)
         let outBytes = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0
         onLog("[完成] 补帧完成，共输出 \(outIdx) 帧，文件大小 \(String(format: "%.1f", Double(outBytes) / 1048576.0)) MB")
     }
 
     private static func blendWarp(alpha: Double, b0: UnsafePointer<UInt8>, br0: Int, srcW: Int, srcH: Int,
-                                  b1: UnsafePointer<UInt8>, br1: Int, flow: [Float]?, motionScale: Double, into dst: inout [UInt8]) {
+                                  b1: UnsafePointer<UInt8>, br1: Int, flow: [Float]?, flowW: Int, flowH: Int,
+                                  flowVecScale: Double, maxDisp: Double, motionScale: Double, into dst: inout [UInt8]) {
         dst.withUnsafeMutableBufferPointer { dstBuf in
             guard let dp = dstBuf.baseAddress else { return }
-            let invA = 1.0 - alpha
+            let dpBits = UInt(bitPattern: dp), b0Bits = UInt(bitPattern: b0), b1Bits = UInt(bitPattern: b1)
             flow?.withUnsafeBufferPointer { fbuf in
-                let fp = fbuf.baseAddress
-                for y in 0..<srcH {
-                    let rowF = y * srcW * 2
-                    let outRow = y * srcW * 4
-                    for x in 0..<srcW {
-                        var fx = 0.0, fy = 0.0
-                        if let fp = fp {
-                            let idx = rowF + x * 2
-                            fx = max(-96, min(96, Double(fp[idx]) * motionScale))
-                            fy = max(-96, min(96, Double(fp[idx + 1]) * motionScale))
+                let fpBits = fbuf.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+                let chunks = max(1, min(16, srcH / 16))
+                DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                    let dp = UnsafeMutablePointer<UInt8>(bitPattern: dpBits)!
+                    let b0p = UnsafePointer<UInt8>(bitPattern: b0Bits)!
+                    let b1p = UnsafePointer<UInt8>(bitPattern: b1Bits)!
+                    let y0 = c * srcH / chunks, y1 = (c + 1) * srcH / chunks
+                    let invA = 1.0 - alpha
+                    let sxRatio = flowW > 0 ? Double(flowW) / Double(srcW) : 0
+                    let syRatio = flowH > 0 ? Double(flowH) / Double(srcH) : 0
+                    for y in y0..<y1 {
+                        let rowF = Int(Double(y) * syRatio) * flowW * 2
+                        let outRow = y * srcW * 4
+                        let fyPos = Double(y)
+                        for x in 0..<srcW {
+                            var fx = 0.0, fy = 0.0
+                            if fpBits != 0, flowW > 0 {
+                                let gx = min(flowW - 1, Int(Double(x) * sxRatio))
+                                let idx = rowF + gx * 2
+                                let fp = UnsafePointer<Float>(bitPattern: fpBits)!
+                                fx = max(-maxDisp, min(maxDisp, Double(fp[idx]) * motionScale * flowVecScale))
+                                fy = max(-maxDisp, min(maxDisp, Double(fp[idx + 1]) * motionScale * flowVecScale))
+                            }
+                            let fx0 = min(Double(srcW - 1), max(0, Double(x) - alpha * fx))
+                            let fy0 = min(Double(srcH - 1), max(0, fyPos - alpha * fy))
+                            let fx1 = min(Double(srcW - 1), max(0, Double(x) + invA * fx))
+                            let fy1 = min(Double(srcH - 1), max(0, fyPos + invA * fy))
+                            let c0 = bilinear(b0p, br: br0, maxX: srcW - 1, maxY: srcH - 1, x: fx0, y: fy0)
+                            let c1 = bilinear(b1p, br: br1, maxX: srcW - 1, maxY: srcH - 1, x: fx1, y: fy1)
+                            let di = outRow + x * 4
+                            dp[di]     = UInt8(max(0, min(255, (c0.0 * invA + c1.0 * alpha) + 0.5)))
+                            dp[di + 1] = UInt8(max(0, min(255, (c0.1 * invA + c1.0 * alpha) + 0.5)))
+                            dp[di + 2] = UInt8(max(0, min(255, (c0.2 * invA + c1.2 * alpha) + 0.5)))
+                            dp[di + 3] = 255
                         }
-                        let x0 = min(Double(srcW - 1), max(0, Double(x) - alpha * fx))
-                        let y0 = min(Double(srcH - 1), max(0, Double(y) - alpha * fy))
-                        let x1 = min(Double(srcW - 1), max(0, Double(x) + invA * fx))
-                        let y1 = min(Double(srcH - 1), max(0, Double(y) + invA * fy))
-                        let c0 = bilinear(b0, br: br0, maxX: srcW - 1, maxY: srcH - 1, x: x0, y: y0)
-                        let c1 = bilinear(b1, br: br1, maxX: srcW - 1, maxY: srcH - 1, x: x1, y: y1)
-                        let di = outRow + x * 4
-                        dp[di]     = UInt8(max(0, min(255, (c0.0 * invA + c1.0 * alpha) + 0.5)))
-                        dp[di + 1] = UInt8(max(0, min(255, (c0.1 * invA + c1.1 * alpha) + 0.5)))
-                        dp[di + 2] = UInt8(max(0, min(255, (c0.2 * invA + c1.2 * alpha) + 0.5)))
-                        dp[di + 3] = 255
                     }
                 }
             }
@@ -428,7 +553,6 @@ final class FrameInterpolator {
         let rt = r * (1 - wy) + (Double(p10[2]) * (1 - wx) + Double(p11[2]) * wx) * wy
         return (bt, gt, rt)
     }
-
     private static func sampledThumb(from bgra: [UInt8], w: Int, h: Int, maxW: Int) -> UIImage? {
         let outW = min(maxW, w)
         let outH = max(2, Int(Double(h) * Double(outW) / Double(w)))
@@ -457,3 +581,78 @@ final class FrameInterpolator {
         return UIImage(cgImage: cg)
     }
 }
+
+/// 两阶段封装：第一阶段编码器只写视频轨，彻底避免音视频复用器因音轨未交错而反压死锁；
+/// 视频完成后再用 Passthrough 原码无损合并原音轨（不重编码画面），音轨格式异常时保底保留纯画面成片。
+enum ZHYRSFinalMux {
+    static func mergeAudio(videoPart: URL, sourceAsset: AVURLAsset, output: URL,
+                           audioEndLimit: Double, audioStartSec: Double = 0) async throws {
+        let fm = FileManager.default
+        let vidAsset = AVURLAsset(url: videoPart)
+        let vidDurCM = (try? await vidAsset.load(.duration)) ?? CMTime.zero
+        let vidDurSec = max(0.01, vidDurCM.seconds)
+        guard let aTrack = try? await sourceAsset.loadTracks(withMediaType: .audio).first else {
+            if fm.fileExists(atPath: output.path) { try? fm.removeItem(at: output) }
+            try fm.moveItem(at: videoPart, to: output)
+            return
+        }
+        let comp = AVMutableComposition()
+        guard let cv = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw FrameInterpError.writerFailed("无法创建合成视频轨")
+        }
+        guard let srcV = try? await vidAsset.loadTracks(withMediaType: .video).first else {
+            throw FrameInterpError.writerFailed("临时纯视频文件缺少视频轨")
+        }
+        try cv.insertTimeRange(CMTimeRange(start: .zero, duration: vidDurCM), of: srcV, at: .zero)
+        cv.preferredTransform = (try? await srcV.load(.preferredTransform)) ?? .identity
+        let aDurSec = (try? await sourceAsset.load(.duration).seconds) ?? vidDurSec
+        let aStart = max(0.0, min(audioStartSec, max(0.0, aDurSec - 0.05)))
+        let capSec = audioEndLimit > 0 ? audioEndLimit : vidDurSec
+        let aDur = max(0.01, min(min(vidDurSec, capSec), max(0.0, aDurSec - aStart)))
+        if let ca = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try? ca.insertTimeRange(CMTimeRange(start: CMTime(seconds: aStart, preferredTimescale: 600),
+                                               duration: CMTime(seconds: aDur, preferredTimescale: 600)), of: aTrack, at: .zero)
+        }
+        if fm.fileExists(atPath: output.path) { try? fm.removeItem(at: output) }
+        guard let session = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
+            if fm.fileExists(atPath: output.path) { try? fm.removeItem(at: output) }
+            try fm.moveItem(at: videoPart, to: output)
+            return
+        }
+        session.outputURL = output
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = true
+        let onceLock = NSLock()
+        var resumed = false
+        let expStatus: AVAssetExportSession.Status = await withCheckedContinuation { cont in
+            session.exportAsynchronously {
+                onceLock.lock()
+                let first = !resumed
+                if first { resumed = true }
+                onceLock.unlock()
+                if first { cont.resume(returning: session.status) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 60) {
+                onceLock.lock()
+                let first = !resumed
+                if first { resumed = true }
+                onceLock.unlock()
+                if first {
+                    session.cancelExport()
+                    cont.resume(returning: .failed)
+                }
+            }
+        }
+        try? fm.removeItem(at: videoPart)
+        if expStatus == .completed, fm.fileExists(atPath: output.path),
+           ((try? fm.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0) > 0 {
+            return
+        }
+        // Passthrough 对个别非标准音轨不兼容：无损把纯画面 MP4 落盘，避免整段计算白跑
+        try? fm.removeItem(at: output)
+        if fm.fileExists(atPath: videoPart.path) {
+            try fm.moveItem(at: videoPart, to: output)
+        }
+    }
+}
+
