@@ -59,6 +59,9 @@ public class MainActivity extends Activity {
     private android.animation.ValueAnimator tabStretchAnim;
     private float pillCurL = 0f, pillCurR = 0f, pillVL = 0f, pillVR = 0f, pillTgtL = 0f, pillTgtR = 0f;
     private float pillTargetCenter = 0f, pillBaseW = 60f;
+    private float pillBoost = 1f, pillBoostV = 0f, pillBoostTarget = 1f;
+    private boolean pillLongPressFired = false;
+    private Runnable pillLongPressTask = null;
     private boolean pillPlaced = false, pillAnimating = false, pillDragging = false;
     private long pillLastNs = 0L;
     // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
@@ -2645,35 +2648,61 @@ public class MainActivity extends Activity {
 
             if (action == android.view.MotionEvent.ACTION_DOWN) {
                 pillDragging = false;
+                pillLongPressFired = false;
                 downXY[0] = fingerX; downXY[1] = ev.getY();
+                if (pillLongPressTask != null) tabFrame.removeCallbacks(pillLongPressTask);
+                final float lpCx = cx;
+                pillLongPressTask = () -> {
+                    if (!pillDragging) {
+                        pillLongPressFired = true;
+                        pillBoostTarget = 1.15f;
+                        tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                        updateTabHighlightDuringDrag(Math.max(0, Math.min(TAB_COUNT - 1, (int) Math.round((lpCx - dp(6)) / Math.max(1, single) - 0.5f))));
+                        pillMoveTarget(lpCx);
+                    }
+                };
+                tabFrame.postDelayed(pillLongPressTask, 240);
                 return true;
             } else if (action == android.view.MotionEvent.ACTION_MOVE) {
                 float dx = Math.abs(fingerX - downXY[0]);
                 if (!pillDragging && dx > touchSlop) {
                     pillDragging = true;
+                    if (pillLongPressTask != null) tabFrame.removeCallbacks(pillLongPressTask);
+                    if (!pillLongPressFired) pillBoostTarget = 1.06f;
                     tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
                 }
                 if (pillDragging) {
-                    // 透镜以双边缘弹簧跟随手指：加速自然拉伸、减速柔和收拢
                     pillMoveTarget(cx);
                     int idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) Math.round((cx - dp(6)) / Math.max(1, single) - 0.5f)));
                     if (idx != currentTab) {
                         updateTabHighlightDuringDrag(idx);
-                        tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
                     }
+                } else if (pillLongPressFired) {
+                    pillMoveTarget(cx);
                 }
                 return true;
             } else if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
-                boolean wasDrag = pillDragging;
+                boolean wasDrag = pillDragging || pillLongPressFired;
                 pillDragging = false;
+                pillLongPressFired = false;
+                pillBoostTarget = 1f;
+                if (pillLongPressTask != null) { tabFrame.removeCallbacks(pillLongPressTask); pillLongPressTask = null; }
                 int idx = currentTab;
                 if (action == android.view.MotionEvent.ACTION_UP && wasDrag) {
                     idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) Math.round((cx - dp(6)) / Math.max(1, single) - 0.5f)));
+                    tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
                 } else if (action == android.view.MotionEvent.ACTION_UP) {
                     idx = Math.max(0, Math.min(TAB_COUNT - 1, (int) ((fingerX - dp(6)) / Math.max(1, single))));
+                } else {
+                    // 取消时恢复当前选中页高亮并让气泡回原位
+                    for (int i = 0; i < TAB_COUNT; i++) styleTabItem(i, i == currentTab);
                 }
-                // 回到最终槽位中心：双边缘独立阻尼弹簧收敛，绝无硬跳 scale
                 switchTab(idx, true);
+                if (!pillAnimating && (Math.abs(pillBoost - 1f) > 0.001f || Math.abs(pillBoostV) > 0.002f)) {
+                    pillAnimating = true;
+                    pillLastNs = System.nanoTime();
+                    android.view.Choreographer.getInstance().postFrameCallback(pillFrameCb);
+                }
                 return true;
             }
             return true;
@@ -2717,6 +2746,8 @@ public class MainActivity extends Activity {
                 pillCurL += pillVL * h;
                 pillVR += (-kR * (pillCurR - pillTgtR) - cR * pillVR) * h;
                 pillCurR += pillVR * h;
+                pillBoostV += (-560f * (pillBoost - pillBoostTarget) - 28f * pillBoostV) * h;
+                pillBoost += pillBoostV * h;
             }
             float minW = pillBaseW * 0.56f;
             if (pillCurR - pillCurL < minW) {
@@ -2726,10 +2757,12 @@ public class MainActivity extends Activity {
             applyPillBounds();
             float curC = (pillCurL + pillCurR) * 0.5f;
             if (Math.abs(pillTargetCenter - curC) < 0.22f && Math.abs((pillCurR - pillCurL) - pillBaseW) < 0.3f
-                    && Math.abs(pillVL) < 6f && Math.abs(pillVR) < 6f) {
+                    && Math.abs(pillVL) < 6f && Math.abs(pillVR) < 6f
+                    && Math.abs(pillBoost - pillBoostTarget) < 0.0015f && Math.abs(pillBoostV) < 0.01f) {
                 pillCurL = pillTargetCenter - pillBaseW * 0.5f;
                 pillCurR = pillTargetCenter + pillBaseW * 0.5f;
                 pillVL = 0f; pillVR = 0f;
+                pillBoost = pillBoostTarget; pillBoostV = 0f;
                 applyPillBounds();
                 pillAnimating = false;
                 android.view.Choreographer.getInstance().removeFrameCallback(pillFrameCb);
@@ -2752,8 +2785,8 @@ public class MainActivity extends Activity {
         float sy = Math.max(0.88f, Math.min(1.05f, 1f / (float) Math.sqrt(ratio)));
         tabPill.setPivotX(pw * 0.5f);
         tabPill.setPivotY(tabPill.getHeight() * 0.5f);
-        tabPill.setScaleX(w / pw);
-        tabPill.setScaleY(sy);
+        tabPill.setScaleX((w / pw) * pillBoost);
+        tabPill.setScaleY(sy * pillBoost);
         tabPill.setTranslationX(c - (tabPill.getLeft() + pw * 0.5f));
     }
 

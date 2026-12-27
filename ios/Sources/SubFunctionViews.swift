@@ -184,10 +184,11 @@ struct MainTabView: View {
             let b = tabLensPhysics.bounds
             let barH: CGFloat = 58
 
+            let liftScaleValue = tabLensPhysics.liftScale
             let lw = max(lensW * 0.56, b.y - b.x)
             let cx = (b.x + b.y) * 0.5
             let ratio = lw / max(1, lensW)
-            let mag = 1.0 + 0.16 * max(0.0, min(0.65, ratio - 1.0))
+            let mag = 1.0 + 0.16 * max(0.0, min(0.65, ratio - 1.0)) + (liftScaleValue > 1.01 ? 0.03 : 0)
 
             ZStack(alignment: .topLeading) {
                 // 1. 常规图标行（可点击；在玻璃气泡覆盖区域挖空，避免与气泡内放大图标叠出重影）
@@ -210,7 +211,7 @@ struct MainTabView: View {
                     ZStack {
                         Color.white
                         Capsule()
-                            .frame(width: lw, height: 44)
+                            .frame(width: lw * liftScaleValue, height: 44 * liftScaleValue)
                             .position(x: cx, y: barH * 0.5)
                             .blendMode(.destinationOut)
                     }
@@ -219,7 +220,7 @@ struct MainTabView: View {
 
                 // 2. 原生液态玻璃透镜（置于背景与图标层之间，折射背景内容并提供真实水滴边缘，不磨砂图标）
                 GlassLensView()
-                    .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 46))
+                    .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 46, liftScale: liftScaleValue))
                     .allowsHitTesting(false)
 
                 // 3. 透镜内高清放大图标层：与玻璃气泡同中心同步拉伸裁切，途经图标清晰高亮并随透镜光学放大
@@ -234,10 +235,49 @@ struct MainTabView: View {
                 .frame(width: innerW, height: barH)
                 .mask(
                     Capsule()
-                        .frame(width: max(10, lw - 2), height: 43)
+                        .frame(width: max(10, (lw - 2) * liftScaleValue), height: 43 * liftScaleValue)
                         .position(x: cx, y: barH * 0.5)
                 )
                 .allowsHitTesting(false)
+
+                // 4. 统一触摸层：短按立即切页 / 直接拖动跟手 / 长按 0.24s 气泡浮起+震动，按住可拖，松手吸附
+                BarTouchSurface(
+                    onTouchDown: { _ in },
+                    onLongPress: { x in
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        tabLensDragging = true
+                        tabLensPhysics.setLift(1.15)
+                        let fx = min(innerW - slotW * 0.5 - 2, max(slotW * 0.5 + 2, x))
+                        tabLensPhysics.moveTarget(center: fx, width: lensW)
+                    },
+                    onDragBegin: { x in
+                        tabLensDragging = true
+                        tabLensPhysics.setLift(1.06)
+                        let fx = min(innerW - slotW * 0.5 - 2, max(slotW * 0.5 + 2, x))
+                        tabLensPhysics.moveTarget(center: fx, width: lensW)
+                    },
+                    onDragMove: { x in
+                        tabLensDragging = true
+                        let fx = min(innerW - slotW * 0.5 - 2, max(slotW * 0.5 + 2, x))
+                        tabLensPhysics.moveTarget(center: fx, width: lensW)
+                    },
+                    onTouchEnd: { x, special in
+                        let fx = min(innerW, max(0, x))
+                        let idx = max(0, min(4, Int(fx / max(1, slotW))))
+                        tabLensDragging = false
+                        if reduceTabMotion { tabLensPhysics.placeImmediately(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
+                        else { tabLensPhysics.moveTarget(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
+                        tabLensPhysics.setLift(1.0)
+                        if idx != selectedTab { selectedTab = idx }
+                        if special { UISelectionFeedbackGenerator().selectionChanged() }
+                    },
+                    onTouchCancel: {
+                        tabLensDragging = false
+                        tabLensPhysics.setLift(1.0)
+                        tabLensPhysics.moveTarget(center: selectedCenter, width: lensW)
+                    }
+                )
+                .frame(width: innerW, height: barH)
             }
             .frame(width: innerW, height: barH)
             .contentShape(Capsule())
@@ -257,23 +297,6 @@ struct MainTabView: View {
                 if reduceTabMotion { tabLensPhysics.placeImmediately(center: selectedCenter, width: lensW) }
                 else { tabLensPhysics.moveTarget(center: selectedCenter, width: lensW) }
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 4, coordinateSpace: .local)
-                    .onChanged { g in
-                        let minX = slotW * 0.5 + 2
-                        let maxX = max(minX, innerW - slotW * 0.5 - 2)
-                        let fx = min(maxX, max(minX, g.location.x))
-                        if !tabLensDragging { tabLensDragging = true }
-                        tabDragX = fx
-                        if reduceTabMotion { tabLensPhysics.placeImmediately(center: fx, width: lensW) }
-                        else { tabLensPhysics.moveTarget(center: fx, width: lensW) }
-                    }
-                    .onEnded { _ in
-                        let idx = max(0, min(4, Int(tabDragX / max(1, slotW))))
-                        tabLensDragging = false
-                        if idx != selectedTab { selectedTab = idx }
-                    }
-            )
         }
         .frame(height: 58)
         .padding(4)

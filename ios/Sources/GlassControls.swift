@@ -196,6 +196,7 @@ private final class LensFrameTarget: NSObject {
 @MainActor
 final class LiquidLensPhysics: ObservableObject {
     @Published private(set) var bounds: CGPoint = CGPoint(x: 0, y: 0) // x=left, y=right
+    @Published private(set) var liftScale: CGFloat = 1.0
 
     private var curL: CGFloat = 0, curR: CGFloat = 0
     private var vL: CGFloat = 0, vR: CGFloat = 0
@@ -204,14 +205,22 @@ final class LiquidLensPhysics: ObservableObject {
     private var baseW: CGFloat = 20
     private var maxStretchW: CGFloat = 60
     private var minW: CGFloat = 20
+    private var curLift: CGFloat = 1.0, vLift: CGFloat = 0, tgtLift: CGFloat = 1.0
     private var displayLink: CADisplayLink? = nil
     private let frameTarget = LensFrameTarget()
     private var lastTimestamp: CFTimeInterval = 0
 
     var isRunning: Bool { displayLink != nil }
 
+    func setLift(_ s: CGFloat) {
+        tgtLift = s
+        if displayLink == nil && abs(curLift - s) < 0.0005 { return }
+        startLoop()
+    }
+
     func placeImmediately(center: CGFloat, width: CGFloat) {
         stopLink()
+        curLift = 1.0; vLift = 0; tgtLift = 1.0; liftScale = 1.0
         minW = width * 0.56
         baseW = width
         maxStretchW = width * 2.8
@@ -268,13 +277,16 @@ final class LiquidLensPhysics: ObservableObject {
             integrate(h)
         }
         bounds = CGPoint(x: self.curL, y: self.curR)
+        liftScale = self.curLift
         if isConverged() {
             updateDynamicTargets()
             tgtL = targetCenter - baseW * 0.5
             tgtR = targetCenter + baseW * 0.5
             curL = tgtL; curR = tgtR
             vL = 0; vR = 0
+            curLift = tgtLift; vLift = 0
             bounds = CGPoint(x: curL, y: curR)
+            liftScale = curLift
             stopLink()
         }
     }
@@ -298,30 +310,123 @@ final class LiquidLensPhysics: ObservableObject {
             curR = mid + minW * 0.5
             vL = min(vL, 0); vR = max(vR, 0)
         }
+        let aLift = -560 * (curLift - tgtLift) - 28 * vLift
+        vLift += aLift * dt; curLift += vLift * dt
     }
 
     private func isConverged() -> Bool {
         abs(targetCenter - (curL + curR) * 0.5) < 0.22 && abs(curR - curL - baseW) < 0.3 && abs(vL) < 6 && abs(vR) < 6
+            && abs(tgtLift - curLift) < 0.0015 && abs(vLift) < 0.01
     }
 }
 
-/// 直接消费物理引擎 bounds 的液态透镜定位（宽度来自双边缘间距，纵向按面积守恒微压，收敛时严格为 1）
+/// 直接消费物理引擎 bounds 的液态透镜定位（宽度来自双边缘间距，纵向按面积守恒微压，叠加逐帧长按浮起缩放）
 struct LiquidPhysicsLensFrame: ViewModifier {
     var left: CGFloat
     var right: CGFloat
     var baseW: CGFloat
     var centerY: CGFloat
     var height: CGFloat
+    var liftScale: CGFloat = 1.0
 
     func body(content: Content) -> some View {
         let w = max(max(16, baseW * 0.56), right - left)
         let ratio = min(1.5, max(0.66, w / max(1, baseW)))
-        let sy = min(1.05, max(0.88, 1.0 / sqrt(ratio)))
+        let sy = min(1.05, max(0.88, 1.0 / sqrt(ratio))) * liftScale
         content
             .frame(width: w, height: height)
-            .scaleEffect(x: 1, y: sy, anchor: .center)
+            .scaleEffect(x: liftScale, y: sy, anchor: .center)
             .position(x: (left + right) * 0.5, y: centerY)
             .transaction { $0.animation = nil }
+    }
+}
+
+// MARK: - 底栏统一连续触摸层（短按 / 直接拖动 / 长按 0.24s 浮起再拖 互不冲突）
+struct BarTouchSurface: UIViewRepresentable {
+    var onTouchDown: (CGFloat) -> Void
+    var onLongPress: (CGFloat) -> Void
+    var onDragBegin: (CGFloat) -> Void
+    var onDragMove: (CGFloat) -> Void
+    var onTouchEnd: (CGFloat, Bool) -> Void // (localX, 是否发生过拖动或长按)
+    var onTouchCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        v.backgroundColor = .clear
+        v.isAccessibilityElement = false
+        let g = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handle(_:)))
+        g.minimumPressDuration = 0
+        g.cancelsTouchesInView = true
+        g.allowableMovement = 500
+        v.addGestureRecognizer(g)
+        context.coordinator.view = v
+        context.coordinator.coord = self
+        return v
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.coord = self
+    }
+
+    final class Coordinator: NSObject {
+        weak var view: UIView?
+        var coord: BarTouchSurface
+        private var startX: CGFloat = 0
+        private var lastX: CGFloat = 0
+        private var moved = false
+        private var dragging = false
+        private var longPressed = false
+        private var lpWork: DispatchWorkItem? = nil
+
+        init(_ c: BarTouchSurface) { self.coord = c }
+
+        @objc func handle(_ g: UILongPressGestureRecognizer) {
+            guard let view else { return }
+            let x = g.location(in: view).x
+            switch g.state {
+            case .began:
+                startX = x; lastX = x
+                moved = false; dragging = false; longPressed = false
+                coord.onTouchDown(x)
+                let w = DispatchWorkItem { [weak self] in
+                    guard let self, !self.moved else { return }
+                    self.longPressed = true
+                    self.dragging = true
+                    self.coord.onLongPress(self.lastX)
+                }
+                lpWork = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: w)
+            case .changed:
+                lastX = x
+                if abs(x - startX) > 8 && !moved {
+                    moved = true
+                    lpWork?.cancel(); lpWork = nil
+                    if !longPressed { dragging = true; coord.onDragBegin(lastX) }
+                }
+                if dragging || longPressed { coord.onDragMove(x) }
+            case .ended:
+                lpWork?.cancel(); lpWork = nil
+                lastX = x
+                let special = moved || longPressed
+                if dragging && !longPressed { coord.onDragMove(x) }
+                coord.onTouchEnd(x, special)
+                resetFlags()
+            case .cancelled, .failed:
+                lpWork?.cancel(); lpWork = nil
+                coord.onTouchCancel()
+                resetFlags()
+            default:
+                break
+            }
+        }
+
+        private func resetFlags() {
+            moved = false; dragging = false; longPressed = false
+        }
     }
 }
 
