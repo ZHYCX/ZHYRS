@@ -182,13 +182,15 @@ struct MainTabView: View {
             let lensW = max(24, slotW - 4)
             let selectedCenter = slotW * (CGFloat(selectedTab) + 0.5)
             let b = tabLensPhysics.bounds
-            let barH: CGFloat = 52
+            let barH: CGFloat = 58
+
+            let lw = max(lensW * 0.56, b.y - b.x)
+            let cx = (b.x + b.y) * 0.5
+            let ratio = lw / max(1, lensW)
+            let mag = 1.0 + 0.16 * max(0.0, min(0.65, ratio - 1.0))
 
             ZStack(alignment: .topLeading) {
-                GlassLensView()
-                    .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 46))
-                    .allowsHitTesting(false)
-
+                // 1. 常规图标行（可点击；在玻璃气泡覆盖区域挖空，避免与气泡内放大图标叠出重影）
                 HStack(spacing: 0) {
                     ForEach(0..<5, id: \.self) { idx in
                         let sel = selectedTab == idx
@@ -196,20 +198,46 @@ struct MainTabView: View {
                             if reduceTabMotion { tabLensPhysics.placeImmediately(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
                             selectedTab = idx
                         } label: {
-                            VStack(spacing: 2) {
-                                Image(systemName: tabSpecs[idx].1)
-                                    .font(.system(size: 17, weight: sel ? .semibold : .medium))
-                                    .contentTransition(.symbolEffect(.replace))
-                                Text(tabSpecs[idx].0).font(.system(size: 10, weight: sel ? .semibold : .medium))
-                            }
-                            .foregroundColor(sel ? Color.primary : Color.secondary)
-                            .frame(width: slotW, height: barH)
-                            .contentShape(Capsule())
+                            tabBarItem(idx, inLens: false)
+                                .frame(width: slotW, height: barH)
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(ChipPressStyle())
                     }
                 }
-                .animation(reduceTabMotion ? .easeOut(duration: 0.12) : VSRAnim.snappy, value: selectedTab)
+                .animation(reduceTabMotion ? .easeOut(duration: 0.12) : .easeOut(duration: 0.2), value: selectedTab)
+                .mask(
+                    ZStack {
+                        Color.white
+                        Capsule()
+                            .frame(width: lw, height: 44)
+                            .position(x: cx, y: barH * 0.5)
+                            .blendMode(.destinationOut)
+                    }
+                    .compositingGroup()
+                )
+
+                // 2. 原生液态玻璃透镜（置于背景与图标层之间，折射背景内容并提供真实水滴边缘，不磨砂图标）
+                GlassLensView()
+                    .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 46))
+                    .allowsHitTesting(false)
+
+                // 3. 透镜内高清放大图标层：与玻璃气泡同中心同步拉伸裁切，途经图标清晰高亮并随透镜光学放大
+                HStack(spacing: 0) {
+                    ForEach(0..<5, id: \.self) { idx in
+                        tabBarItem(idx, inLens: true)
+                            .frame(width: slotW, height: barH)
+                    }
+                }
+                .frame(width: innerW, height: barH)
+                .scaleEffect(x: mag, y: mag, anchor: UnitPoint(x: min(1, max(0, cx / innerW)), y: 0.5))
+                .frame(width: innerW, height: barH)
+                .mask(
+                    Capsule()
+                        .frame(width: max(10, lw - 2), height: 43)
+                        .position(x: cx, y: barH * 0.5)
+                )
+                .allowsHitTesting(false)
             }
             .frame(width: innerW, height: barH)
             .contentShape(Capsule())
@@ -239,22 +267,35 @@ struct MainTabView: View {
                         tabDragX = fx
                         if reduceTabMotion { tabLensPhysics.placeImmediately(center: fx, width: lensW) }
                         else { tabLensPhysics.moveTarget(center: fx, width: lensW) }
-                        let idx = max(0, min(4, Int(fx / max(1, slotW))))
+                    }
+                    .onEnded { _ in
+                        let idx = max(0, min(4, Int(tabDragX / max(1, slotW))))
+                        tabLensDragging = false
                         if idx != selectedTab { selectedTab = idx }
                     }
-                    .onEnded { _ in tabLensDragging = false }
             )
         }
-        .frame(height: 52)
+        .frame(height: 58)
         .padding(4)
         .background(
             Capsule()
-                .fill(tabBarCS == .dark ? Color(white: 0.10) : Color(white: 0.945))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6))
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(tabBarCS == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.42)))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(tabBarCS == .dark ? 0.14 : 0.08), lineWidth: 0.6))
         )
-        .shadow(color: Color.black.opacity(tabBarCS == .dark ? 0.35 : 0.07), radius: 18, x: 0, y: 6)
+        .shadow(color: Color.black.opacity(tabBarCS == .dark ? 0.42 : 0.09), radius: 20, x: 0, y: 8)
         .padding(.horizontal, 14)
         .padding(.bottom, 4)
+    }
+
+    private func tabBarItem(_ idx: Int, inLens: Bool) -> some View {
+        let sel = selectedTab == idx
+        return VStack(spacing: 2) {
+            Image(systemName: tabSpecs[idx].1)
+                .font(.system(size: 18, weight: sel || inLens ? .semibold : .regular))
+            Text(tabSpecs[idx].0).font(.system(size: 10, weight: sel || inLens ? .semibold : .medium))
+        }
+        .foregroundColor(inLens || sel ? Color.primary : Color.secondary)
     }
 
     private let tabSpecs: [(String, String)] = [

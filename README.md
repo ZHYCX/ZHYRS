@@ -4,6 +4,7 @@ ZHYRS 是一款**完全在本地运行、不联网不上传**的多端 AI 画质
 
 - **显示名与彩蛋**：三端桌面显示名均为 **ZHYRsPro**（macOS 未解锁彩蛋时窗口标题显示 ZHYRS，点击「解锁 Pro」后窗口标题与软件内品牌字立即变为 ZHYRsPro）。Pro 不是付费功能，只是一个趣味彩蛋（见下文）
 - **黑白极简液态玻璃 UI（v1.3.3）**：纯白底黑字 / 纯黑底白字极简视觉，去除彩色柔光与蓝灰染色；单层无色透明玻璃透镜置于文字下层（选中文字始终锐利），黑玻璃白字 / 白玻璃黑字主按钮，切页改为 0.18s 纯淡入淡出，分段与底栏支持近零死区跟手拖拽与弹性回弹
+- **App Store 级液态玻璃底栏（v1.3.6）**：对标 iOS 官方底栏重做水滴透镜物理与光学表现——CADisplayLink/Choreographer 逐帧双边缘弹簧，跨标签移动按剩余距离动态拉伸（峰值约 2.2× 宽）并弹性收拢，透镜内高清图标随气泡同步光学放大且清晰不磨砂、无重影，外轨道改通透材质；拖动底栏松手再平滑切页
 - **预览框上移与 8× 自由调位（v1.3.5）**：三端四个功能页预览对比框统一上移到素材选择卡下方、参数卡上方；支持 1×/2×/4×/8× 快捷倍率直达最大 8×、放大后自由拖动调整查看位置、一键「回中」与双击指向放大，补帧/补帧超分内嵌预览同步支持
 - **原生液态玻璃拖拽与统一动效（v1.3.4）**：菜单栏与参数分段器采用真实双弹簧物理透镜（左右边缘独立阻尼跟随、非对称水滴拉伸、松手自然收拢回弹），macOS 26 底栏与分段透镜升级为原生 `glassEffect`；全端按钮统一按压缩放回弹反馈，切页与切功能改为轻位移 + 透明度方向感弹簧过渡
 - **三端统一五菜单 UI（v1.3.2）**：iOS、Android、macOS 统一为底部五栏液态玻璃菜单：`超分辨率` / `补帧` / `图片超分` / `补帧超分` / `设置`（原索引 0/1/2 保持不变，新增「补帧超分」位于第 4 位，`设置` 移至第 5 位）；菜单透镜与参数分段器支持弹性滑动、点按、直接横滑以及 **长按液态玻璃连续跟手滑动**
@@ -17,9 +18,9 @@ ZHYRS 是一款**完全在本地运行、不联网不上传**的多端 AI 画质
 
 | 平台 | 当前版本 | 安装包下载 | 安装说明 |
 | :--- | :--- | :--- | :--- |
-| **Android** | **1.3.5**（versionCode 16） | [ZHYRS-Android-v1.3.5.apk](https://github.com/ZHYCX/ZHYRS/releases/download/v1.3.5/ZHYRS-Android-v1.3.5.apk)（已签名） | 签名与历史版本一致，可直接覆盖安装，最低 Android 8.0（API 26） |
-| **iOS** | **1.3.5**（build 18） | [ZHYRS-iOS-v1.3.5-unsigned.ipa](https://github.com/ZHYCX/ZHYRS/releases/download/v1.3.5/ZHYRS-iOS-v1.3.5-unsigned.ipa)（未签名） | 用 **小白签 / Sideloadly / AltStore** 自签安装；自签时保持默认设置让工具一并签名内嵌的灵动岛 `.appex` 扩展 |
-| **macOS** | **1.3.5**（build 12，Apple Silicon） | [ZHYRS-macOS-v1.3.5-arm64.dmg](https://github.com/ZHYCX/ZHYRS/releases/download/v1.3.5/ZHYRS-macOS-v1.3.5-arm64.dmg)（`.dmg`） | 拖入「应用程序」即可；首次打开若提示未验证开发者，右键「打开」即可 |
+| **Android** | **1.3.6**（versionCode 17） | [ZHYRS-Android-v1.3.5.apk](https://github.com/ZHYCX/ZHYRS/releases/download/v1.3.6/ZHYRS-Android-v1.3.6.apk)（已签名） | 签名与历史版本一致，可直接覆盖安装，最低 Android 8.0（API 26） |
+| **iOS** | **1.3.6**（build 19） | [ZHYRS-iOS-v1.3.5-unsigned.ipa](https://github.com/ZHYCX/ZHYRS/releases/download/v1.3.6/ZHYRS-iOS-v1.3.6-unsigned.ipa)（未签名） | 用 **小白签 / Sideloadly / AltStore** 自签安装；自签时保持默认设置让工具一并签名内嵌的灵动岛 `.appex` 扩展 |
+| **macOS** | **1.3.6**（build 13，Apple Silicon） | [ZHYRS-macOS-v1.3.5-arm64.dmg](https://github.com/ZHYCX/ZHYRS/releases/download/v1.3.6/ZHYRS-macOS-v1.3.6-arm64.dmg)（`.dmg`） | 拖入「应用程序」即可；首次打开若提示未验证开发者，右键「打开」即可 |
 
 全部版本与历史安装包：[GitHub Releases](https://github.com/ZHYCX/ZHYRS/releases/latest)
 

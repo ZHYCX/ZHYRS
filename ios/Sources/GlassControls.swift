@@ -1,4 +1,5 @@
 import SwiftUI
+import QuartzCore
 
 /// 官方黑白极简 Liquid Glass 主题：纯白底黑字 / 纯黑底白字，accent 语义为黑白主色。
 enum LiquidGlassTheme {
@@ -32,8 +33,8 @@ struct GlassLensView: View {
             Capsule()
                 .fill(Color.white.opacity(0.001))
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(cs == .dark ? 0.10 : 0.05), lineWidth: 0.6))
-                .shadow(color: Color.black.opacity(cs == .dark ? 0.35 : 0.12), radius: 6, x: 0, y: 2.5)
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(cs == .dark ? 0.12 : 0.06), lineWidth: 0.6))
+                .shadow(color: Color.black.opacity(cs == .dark ? 0.45 : 0.10), radius: 9, x: 0, y: 3)
         } else {
             Capsule()
                 .fill(cs == .dark ? Color(white: 0.25) : Color.white)
@@ -186,7 +187,12 @@ struct IOSLiquidLensMod: ViewModifier {
 }
 
 
-// MARK: - 双边缘弹簧液态透镜物理引擎（左/右边缘独立阻尼谐振子，120Hz 物理子步积分，静止精确归位无残留）
+// MARK: - 双边缘弹簧液态透镜物理引擎（CADisplayLink 逐显示帧驱动，120Hz 固定子步积分，帧间隔稳定无 sleep 抖动）
+private final class LensFrameTarget: NSObject {
+    var onFrame: ((CFTimeInterval) -> Void)?
+    @objc func tick(_ link: CADisplayLink) { onFrame?(link.timestamp) }
+}
+
 @MainActor
 final class LiquidLensPhysics: ObservableObject {
     @Published private(set) var bounds: CGPoint = CGPoint(x: 0, y: 0) // x=left, y=right
@@ -194,16 +200,22 @@ final class LiquidLensPhysics: ObservableObject {
     private var curL: CGFloat = 0, curR: CGFloat = 0
     private var vL: CGFloat = 0, vR: CGFloat = 0
     private var tgtL: CGFloat = 0, tgtR: CGFloat = 0
+    private var targetCenter: CGFloat = 0
+    private var baseW: CGFloat = 20
+    private var maxStretchW: CGFloat = 60
     private var minW: CGFloat = 20
-    private var task: Task<Void, Never>? = nil
-    private var lastTime: CFTimeInterval = 0
+    private var displayLink: CADisplayLink? = nil
+    private let frameTarget = LensFrameTarget()
+    private var lastTimestamp: CFTimeInterval = 0
 
-    var isRunning: Bool { task != nil }
+    var isRunning: Bool { displayLink != nil }
 
     func placeImmediately(center: CGFloat, width: CGFloat) {
-        task?.cancel()
-        task = nil
-        minW = width * 0.62
+        stopLink()
+        minW = width * 0.56
+        baseW = width
+        maxStretchW = width * 2.8
+        targetCenter = center
         curL = center - width * 0.5
         curR = center + width * 0.5
         tgtL = curL; tgtR = curR
@@ -212,55 +224,74 @@ final class LiquidLensPhysics: ObservableObject {
     }
 
     func moveTarget(center: CGFloat, width: CGFloat) {
-        minW = max(12, width * 0.62)
-        let tl = center - width * 0.5, tr = center + width * 0.5
-        if task == nil && abs(tl - curL) < 0.05 && abs(tr - curR) < 0.05 { return }
-        tgtL = tl; tgtR = tr
+        minW = max(12, width * 0.56)
+        baseW = width
+        maxStretchW = width * 2.8
+        targetCenter = center
+        if displayLink == nil && abs(center - (curL + curR) * 0.5) < 0.05 { return }
+        updateDynamicTargets()
         startLoop()
     }
 
+    private func updateDynamicTargets() {
+        let curCenter = (curL + curR) * 0.5
+        let rem = abs(targetCenter - curCenter)
+        let dynW = min(maxStretchW, baseW + rem * 0.66)
+        tgtL = targetCenter - dynW * 0.5
+        tgtR = targetCenter + dynW * 0.5
+    }
+
     private func startLoop() {
-        guard task == nil else { return }
-        lastTime = CACurrentMediaTime()
-        task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 8_000_000)
-                if Task.isCancelled { break }
-                let now = CACurrentMediaTime()
-                var dt = CGFloat(now - self.lastTime)
-                self.lastTime = now
-                if dt <= 0 { dt = 1.0 / 120.0 }
-                if dt > 0.033 { dt = 0.033 }
-                self.integrate(dt)
-                self.bounds = CGPoint(x: self.curL, y: self.curR)
-                if self.isConverged() {
-                    self.curL = self.tgtL; self.curR = self.tgtR
-                    self.vL = 0; self.vR = 0
-                    self.bounds = CGPoint(x: self.curL, y: self.curR)
-                    self.task = nil
-                    break
-                }
-            }
+        guard displayLink == nil else { return }
+        lastTimestamp = 0
+        let link = CADisplayLink(target: frameTarget, selector: #selector(LensFrameTarget.tick(_:)))
+        frameTarget.onFrame = { [weak self] ts in self?.tick(ts) }
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        frameTarget.onFrame = nil
+    }
+
+    private func tick(_ ts: CFTimeInterval) {
+        var dt = lastTimestamp > 0 ? CGFloat(ts - lastTimestamp) : CGFloat(1.0 / 120.0)
+        lastTimestamp = ts
+        if dt <= 0 { dt = 1.0 / 120.0 }
+        if dt > 0.033 { dt = 0.033 }
+        let steps = max(1, Int(ceil(Double(dt) / (1.0 / 240.0))))
+        let h = dt / CGFloat(steps)
+        for _ in 0..<steps {
+            updateDynamicTargets()
+            integrate(h)
+        }
+        bounds = CGPoint(x: self.curL, y: self.curR)
+        if isConverged() {
+            updateDynamicTargets()
+            tgtL = targetCenter - baseW * 0.5
+            tgtR = targetCenter + baseW * 0.5
+            curL = tgtL; curR = tgtR
+            vL = 0; vR = 0
+            bounds = CGPoint(x: curL, y: curR)
+            stopLink()
         }
     }
 
     private func integrate(_ dt: CGFloat) {
-        let movingRight = ((tgtL + tgtR) - (curL + curR)) >= 0
-        // 运动方向的前缘更紧、后缘柔和滞后：产生水滴拉伸尾迹，停下后精确回弹至原宽
-        let kLead: CGFloat = 580, cLead: CGFloat = 40
-        let kTrail: CGFloat = 380, cTrail: CGFloat = 29
+        let movingRight = (targetCenter - (curL + curR) * 0.5) >= 0
+        // 运动方向的前缘更紧、后缘柔和滞后：滑动中水滴明显拉长变宽，停下后回弹收拢至原宽
+        let kLead: CGFloat = 480, cLead: CGFloat = 34
+        let kTrail: CGFloat = 320, cTrail: CGFloat = 21
         let kL = movingRight ? kTrail : kLead
         let cL = movingRight ? cTrail : cLead
         let kR = movingRight ? kLead : kTrail
         let cR = movingRight ? cLead : cTrail
-        let h = dt / 4
-        for _ in 0..<4 {
-            let aL = -kL * (curL - tgtL) - cL * vL
-            let aR = -kR * (curR - tgtR) - cR * vR
-            vL += aL * h; curL += vL * h
-            vR += aR * h; curR += vR * h
-        }
+        let aL = -kL * (curL - tgtL) - cL * vL
+        let aR = -kR * (curR - tgtR) - cR * vR
+        vL += aL * dt; curL += vL * dt
+        vR += aR * dt; curR += vR * dt
         if curR - curL < minW {
             let mid = (curL + curR) * 0.5
             curL = mid - minW * 0.5
@@ -270,7 +301,7 @@ final class LiquidLensPhysics: ObservableObject {
     }
 
     private func isConverged() -> Bool {
-        abs(tgtL - curL) < 0.22 && abs(tgtR - curR) < 0.22 && abs(vL) < 6 && abs(vR) < 6
+        abs(targetCenter - (curL + curR) * 0.5) < 0.22 && abs(curR - curL - baseW) < 0.3 && abs(vL) < 6 && abs(vR) < 6
     }
 }
 
@@ -283,7 +314,7 @@ struct LiquidPhysicsLensFrame: ViewModifier {
     var height: CGFloat
 
     func body(content: Content) -> some View {
-        let w = max(max(16, baseW * 0.62), right - left)
+        let w = max(max(16, baseW * 0.56), right - left)
         let ratio = min(1.5, max(0.66, w / max(1, baseW)))
         let sy = min(1.05, max(0.88, 1.0 / sqrt(ratio)))
         content

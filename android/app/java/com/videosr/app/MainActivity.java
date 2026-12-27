@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
     private View tabPill, tabBarFrame, tabRow;
     private android.animation.ValueAnimator tabStretchAnim;
     private float pillCurL = 0f, pillCurR = 0f, pillVL = 0f, pillVR = 0f, pillTgtL = 0f, pillTgtR = 0f;
+    private float pillTargetCenter = 0f, pillBaseW = 60f;
     private boolean pillPlaced = false, pillAnimating = false, pillDragging = false;
     private long pillLastNs = 0L;
     // 阻尼弹簧物理曲线（过冲约 14% 后回落再贴合 1.0），用于 Q 弹切换与按钮回弹
@@ -2691,6 +2692,14 @@ public class MainActivity extends Activity {
     private int tabFrameHighlightIdx = -1;
 
     // ==================== 底栏双边缘弹簧物理引擎（与 iOS/macOS 参数同源） ====================
+    private void updatePillDynamicTargets() {
+        float curC = (pillCurL + pillCurR) * 0.5f;
+        float rem = Math.abs(pillTargetCenter - curC);
+        float dynW = Math.min(pillBaseW * 2.8f, pillBaseW + rem * 0.66f);
+        pillTgtL = pillTargetCenter - dynW * 0.5f;
+        pillTgtR = pillTargetCenter + dynW * 0.5f;
+    }
+
     private final android.view.Choreographer.FrameCallback pillFrameCb = new android.view.Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTimeNanos) {
             if (!pillAnimating) return;
@@ -2699,24 +2708,28 @@ public class MainActivity extends Activity {
             if (dt <= 0f) dt = 1f / 60f;
             if (dt > 0.033f) dt = 0.033f;
             float h = dt / 4f;
-            boolean movingRight = (pillTgtL + pillTgtR) - (pillCurL + pillCurR) >= 0f;
-            float kL = movingRight ? 380f : 580f, cL = movingRight ? 29f : 40f;
-            float kR = movingRight ? 580f : 380f, cR = movingRight ? 40f : 29f;
             for (int i = 0; i < 4; i++) {
+                updatePillDynamicTargets();
+                boolean movingRight = pillTargetCenter - (pillCurL + pillCurR) * 0.5f >= 0f;
+                float kL = movingRight ? 320f : 480f, cL = movingRight ? 21f : 34f;
+                float kR = movingRight ? 480f : 320f, cR = movingRight ? 34f : 21f;
                 pillVL += (-kL * (pillCurL - pillTgtL) - cL * pillVL) * h;
                 pillCurL += pillVL * h;
                 pillVR += (-kR * (pillCurR - pillTgtR) - cR * pillVR) * h;
                 pillCurR += pillVR * h;
             }
-            float minW = (pillTgtR - pillTgtL) * 0.62f;
+            float minW = pillBaseW * 0.56f;
             if (pillCurR - pillCurL < minW) {
                 float mid = (pillCurL + pillCurR) * 0.5f;
                 pillCurL = mid - minW * 0.5f; pillCurR = mid + minW * 0.5f;
             }
             applyPillBounds();
-            if (Math.abs(pillTgtL - pillCurL) < 0.22f && Math.abs(pillTgtR - pillCurR) < 0.22f
+            float curC = (pillCurL + pillCurR) * 0.5f;
+            if (Math.abs(pillTargetCenter - curC) < 0.22f && Math.abs((pillCurR - pillCurL) - pillBaseW) < 0.3f
                     && Math.abs(pillVL) < 6f && Math.abs(pillVR) < 6f) {
-                pillCurL = pillTgtL; pillCurR = pillTgtR; pillVL = 0f; pillVR = 0f;
+                pillCurL = pillTargetCenter - pillBaseW * 0.5f;
+                pillCurR = pillTargetCenter + pillBaseW * 0.5f;
+                pillVL = 0f; pillVR = 0f;
                 applyPillBounds();
                 pillAnimating = false;
                 android.view.Choreographer.getInstance().removeFrameCallback(pillFrameCb);
@@ -2731,7 +2744,7 @@ public class MainActivity extends Activity {
         int pw = tabPill.getWidth();
         int tw = tabRow != null ? tabRow.getWidth() : 0;
         if (pw <= 0 || tw <= 0) return;
-        float w = Math.max(pw * 0.62f, pillCurR - pillCurL);
+        float w = Math.max(pw * 0.56f, pillCurR - pillCurL);
         float c = (pillCurL + pillCurR) * 0.5f;
         float minBound = dp(4), maxBound = tw - dp(4);
         c = Math.max(minBound + w * 0.5f, Math.min(maxBound - w * 0.5f, c));
@@ -2750,6 +2763,8 @@ public class MainActivity extends Activity {
         int tw = tabRow != null ? tabRow.getWidth() : 0;
         int single = tw > dp(12) ? (tw - dp(12)) / TAB_COUNT : 60;
         float w = Math.max(dp(20), single);
+        pillBaseW = w;
+        pillTargetCenter = centerX;
         pillCurL = centerX - w * 0.5f; pillCurR = centerX + w * 0.5f;
         pillTgtL = pillCurL; pillTgtR = pillCurR;
         pillVL = 0f; pillVR = 0f;
@@ -2761,7 +2776,9 @@ public class MainActivity extends Activity {
         int tw = tabRow != null ? tabRow.getWidth() : 0;
         int single = tw > dp(12) ? (tw - dp(12)) / TAB_COUNT : 60;
         float w = Math.max(dp(20), single);
-        pillTgtL = centerX - w * 0.5f; pillTgtR = centerX + w * 0.5f;
+        pillBaseW = w;
+        pillTargetCenter = centerX;
+        updatePillDynamicTargets();
         pillPlaced = true;
         if (!pillAnimating) {
             pillAnimating = true;
