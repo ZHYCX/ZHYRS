@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 /// 一键补帧超分辨率：AI 超分每一源帧 -> 超分帧序列光流补帧 -> 单次编码导出并保留原音轨
 struct ComboTabView: View {
+    @Environment(\.openSettingsSheet) private var openSettingsSheet
     @ObservedObject var sharedVM: VideoSRViewModel
     @ObservedObject private var lifecycle = TaskLifecycleCenter.shared
 
@@ -72,6 +73,16 @@ struct ComboTabView: View {
                     HStack {
                         ZhyrsBrandText()
                         Spacer()
+                        Button { openSettingsSheet() } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Circle())
+                                .cleanLiquidButton()
+                        }
+                        .buttonStyle(CleanPressStyle())
+                        .accessibilityLabel("设置")
                     }
 
                     // 素材卡
@@ -148,19 +159,24 @@ struct ComboTabView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                            Menu {
-                                ForEach(models, id: \.id) { m in
-                                    Button(m.title) { modelID = m.id }
-                                }
-                            } label: {
-                                HStack {
-                                    Text(selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
-                                    Spacer()
-                                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
-                                }
-                                .padding(.horizontal, 10).padding(.vertical, 8)
-                                .cleanLiquidButton()
-                            }.buttonStyle(ChipPressStyle()).disabled(isRunning)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Menu {
+                                    ForEach(models, id: \.id) { m in
+                                        Button { modelID = m.id } label: {
+                                            PlainModelRow(model: m, selected: modelID == m.id)
+                                        }
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(selectedModel.menuTitle).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
+                                        Spacer()
+                                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
+                                    }
+                                    .padding(.horizontal, 10).padding(.vertical, 8)
+                                    .cleanLiquidButton()
+                                }.buttonStyle(ChipPressStyle()).disabled(isRunning)
+                                Text(selectedModel.detail).font(.caption2).foregroundColor(.secondary)
+                            }
                         }
                         HStack(spacing: 8) {
                             Text("画质").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)

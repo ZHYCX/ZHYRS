@@ -37,24 +37,61 @@ public class GlassWidgets {
         private final boolean night;
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rf = new RectF();
+        private final android.graphics.Path clipP = new android.graphics.Path();
+        private float boost = 1f;
         public GlassLensDrawable(boolean night) { this.night = night; }
+        public void setBoost(float b) {
+            if (Math.abs(this.boost - b) > 0.0008f) { this.boost = b; invalidateSelf(); }
+        }
         @Override public void draw(Canvas c) {
             Rect b = getBounds();
             if (b.width() < 4 || b.height() < 4) return;
             float r = b.height() * 0.5f;
-            float ds = b.height() / 44f;
-            rf.set(b.left, b.top + 2.2f * ds, b.right, b.bottom + 2.2f * ds);
-            p.setShader(null); p.setStyle(Paint.Style.FILL); p.setColor(night ? 0x33000000 : 0x18000000);
+            float ds = b.height() / 46f;
+            float prism = Math.min(1.4f, 0.22f + Math.max(0f, boost - 1f) * 2.4f);
+
+            // 1. 柔和外投影
+            rf.set(b.left + 1.5f*ds, b.top + 3.2f*ds, b.right - 1.5f*ds, b.bottom + 3.2f*ds);
+            p.setShader(null); p.setStyle(Paint.Style.FILL); p.setColor(night ? 0x40000000 : 0x1F000000);
             c.drawRoundRect(rf, r, r, p);
+
+            // 2. 半透明液态玻璃体（不是实心白块，能透出底下的背景与材质）
             rf.set(b.left, b.top, b.right, b.bottom);
-            p.setColor(night ? 0xFF2E2E32 : 0xFFFFFFFF);
+            p.setShader(new LinearGradient(b.left, b.top, b.left, b.bottom,
+                    night ? new int[]{0xE6383942, 0xC42A2B32} : new int[]{0xE6FFFFFF, 0xC4F7F9FF}, null, Shader.TileMode.CLAMP));
             c.drawRoundRect(rf, r, r, p);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, 0.8f * ds));
-            p.setColor(night ? 0x26FFFFFF : 0x0D000000);
-            rf.set(b.left + 0.6f, b.top + 0.6f, b.right - 0.6f, b.bottom - 0.6f);
+            p.setShader(null);
+
+            // 3. 内部色散焦散光带（裁切在胶囊内部，不产生第二个外圈）
+            clipP.reset();
+            clipP.addRoundRect(rf, r, r, android.graphics.Path.Direction.CW);
+            int sc = c.save();
+            c.clipPath(clipP);
+            float cx = rf.centerX(), cy = rf.centerY();
+            float spread = rf.width() * (0.18f + prism * 0.12f);
+            float dx = (float) Math.sin(cx * 0.01f) * rf.width() * 0.12f;
+            p.setShader(new LinearGradient(cx - rf.width()*0.48f + dx, cy - rf.height()*0.4f, cx - rf.width()*0.48f + spread + dx, cy + rf.height()*0.5f,
+                    new int[]{0x00000000, night ? 0x6048D8FF : 0x5048D8FF, night ? 0x58B070FF : 0x48B070FF, night ? 0x50FF68B8 : 0x42FF68B8, 0x00000000, night ? 0x44FFD24D : 0x38FFD24D, 0x00000000},
+                    new float[]{0f, 0.14f, 0.25f, 0.36f, 0.48f, 0.72f, 0.96f}, Shader.TileMode.CLAMP));
+            c.drawRect(rf, p);
+            p.setShader(null);
+            c.restoreToCount(sc);
+
+            // 4. 顶部镜面高光弧
+            p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(Math.max(1.2f, 1.4f * ds));
+            p.setColor(night ? 0x66FFFFFF : 0xB8FFFFFF);
+            rf.set(b.left + 3f*ds, b.top + 1.5f*ds, b.right - 3f*ds, b.bottom - 2f*ds);
+            c.drawArc(rf, 192f, 156f, false, p);
+
+            // 5. 外缘彩虹色散光纹（SweepGradient 非均匀彩虹弧段，贴在同一胶囊边缘上）
+            p.setStrokeWidth(Math.max(2f, (1.8f + prism * 1.2f) * ds));
+            android.graphics.SweepGradient sg = new android.graphics.SweepGradient(cx, cy,
+                    new int[]{0x00000000, night ? 0xB85CE6FF : 0xA83CD0FF, night ? 0xA8B080FF : 0x95A060FF, night ? 0x9EFF6EC8 : 0x88FF58B0, 0x00000000, 0x00000000, night ? 0x90FFD659 : 0x85FFC840, night ? 0x8046F0B8 : 0x7540E8B0, 0x00000000},
+                    new float[]{0f, 0.08f, 0.16f, 0.25f, 0.36f, 0.55f, 0.68f, 0.78f, 1f});
+            p.setShader(sg);
+            rf.set(b.left + 0.9f, b.top + 0.9f, b.right - 0.9f, b.bottom - 0.9f);
             c.drawRoundRect(rf, r, r, p);
-            p.setStyle(Paint.Style.FILL);
+            p.setShader(null); p.setStyle(Paint.Style.FILL);
         }
         @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
         @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }

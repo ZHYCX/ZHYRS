@@ -114,13 +114,15 @@ struct SRModelSpec: Identifiable, Hashable {
     static var defaultModel: SRModelSpec { all.first(where: { $0.id == defaultModelID }) ?? all[0] }
 
     static let all: [SRModelSpec] = [
-        SRModelSpec(id: "general-4x", title: "轻量通用小模型", badge: "视频专属·默认", detail: "视频超分专属推荐：体积最小、内存占用最低、后台运行最稳定", scale: 4, resource: "realesr-general-x4v3_256", weightMB: "4.9 MB"),
-        SRModelSpec(id: "swinir-m-4x", title: "SwinIR-M 照片纹理专属", badge: "图片专属", detail: "图片放大专属推荐：Transformer 局部纹理重建，照片质感与边缘细节自然", scale: 4, resource: "swinir_m_rw_256", weightMB: "32 MB"),
-        SRModelSpec(id: "x4plus-anime-4x", title: "动漫线条专属 6B", badge: "动漫专属", detail: "二次元动画与插画专属：RealESRGAN anime 6B 残差网络，色块干净、线条锐利", scale: 4, resource: "RealESRGAN_x4plus_anime_6B_256", weightMB: "8.7 MB"),
-        SRModelSpec(id: "x2plus-2x", title: "高画质均衡", badge: "均衡", detail: "完整 23 层残差网络，细节自然，适合中长视频", scale: 2, resource: "RealESRGAN_x2plus_256", weightMB: "67 MB"),
-        SRModelSpec(id: "x4plus-4x", title: "极致精修", badge: "最慢", detail: "官方最高画质模型，细节最强但速度慢，适合短片精修", scale: 4, resource: "RealESRGAN_x4plus_256", weightMB: "67 MB", preferGPU: true),
-        SRModelSpec(id: "drct-webphoto-4x", title: "DRCT-L 写实精修（大模型）", badge: "大模型", detail: "2700 万参数 DRCT-L 网络，擅长真实照片纹理，GPU 推理内存更稳", scale: 4, resource: "drct_l_webphoto_128", weightMB: "87 MB", tileSize: 128, preferGPU: true),
+        SRModelSpec(id: "general-4x", title: "通用高清（首选）", badge: "视频推荐", detail: "大多数视频选它就行：速度快、省电，画质清晰", scale: 4, resource: "realesr-general-x4v3_256", weightMB: "4.9 MB"),
+        SRModelSpec(id: "swinir-m-4x", title: "照片细节增强", badge: "照片推荐", detail: "适合照片和人像：皮肤与纹理更自然，不发假", scale: 4, resource: "swinir_m_rw_256", weightMB: "32 MB"),
+        SRModelSpec(id: "x4plus-anime-4x", title: "动漫卡通专用", badge: "动漫推荐", detail: "适合动画和插画：线条更干净锐利，色块干净", scale: 4, resource: "RealESRGAN_x4plus_anime_6B_256", weightMB: "8.7 MB"),
+        SRModelSpec(id: "x2plus-2x", title: "柔和自然放大", badge: "2倍·更自然", detail: "只放大 2 倍，画面柔和耐看，适合中长视频", scale: 2, resource: "RealESRGAN_x2plus_256", weightMB: "67 MB"),
+        SRModelSpec(id: "x4plus-4x", title: "最高画质精修", badge: "高画质·慢", detail: "细节最强，但处理较慢，适合短视频慢慢精修", scale: 4, resource: "RealESRGAN_x4plus_256", weightMB: "67 MB", preferGPU: true),
+        SRModelSpec(id: "drct-webphoto-4x", title: "真实照片大模型", badge: "最慢·最精细", detail: "用最大的模型还原照片细节，效果最好也最耗时", scale: 4, resource: "drct_l_webphoto_128", weightMB: "87 MB", tileSize: 128, preferGPU: true),
     ]
+
+    var menuTitle: String { "\(title)（\(scale)×）" }
 }
 
 enum SharpnessStyle: String {

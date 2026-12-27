@@ -154,6 +154,7 @@ private struct MainTabLiquidGlassMod: ViewModifier {
 }
 
 struct MainTabView: View {
+    @State private var showSettingsSheet = false
     @StateObject private var sharedVM = VideoSRViewModel()
     @AppStorage("vsr_appearance_mode") private var appearanceMode: Int = 0
     @Environment(\.scenePhase) private var scenePhase
@@ -178,23 +179,23 @@ struct MainTabView: View {
     private var tabBarBody: some View {
         GeometryReader { geo in
             let innerW = max(1, geo.size.width)
-            let slotW = innerW / 5
+            let slotW = innerW / 4
             let lensW = max(24, slotW - 4)
             let selectedCenter = slotW * (CGFloat(selectedTab) + 0.5)
             let b = tabLensPhysics.bounds
             let barH: CGFloat = 58
 
-            let liftScaleValue = tabLensPhysics.liftScale
+            let liftScaleValue = max(0.80, tabLensPhysics.liftScale)
             let lw = max(lensW * 0.56, b.y - b.x) * liftScaleValue
             let glassH = 46 * liftScaleValue
             let cx = (b.x + b.y) * 0.5
             let ratio = (b.y - b.x) / max(1, lensW)
-            let mag = 1.0 + 0.16 * max(0.0, min(0.65, ratio - 1.0)) + (liftScaleValue > 1.01 ? 0.03 : 0)
+            let mag = 1.0 + 0.16 * max(0.0, min(0.65, ratio - 1.0)) + max(0, liftScaleValue - 1.0) * 0.12
 
             ZStack(alignment: .topLeading) {
                 // 1. 常规图标行（可点击；在玻璃气泡覆盖区域挖空，避免与气泡内放大图标叠出重影）
                 HStack(spacing: 0) {
-                    ForEach(0..<5, id: \.self) { idx in
+                    ForEach(0..<4, id: \.self) { idx in
                         let sel = selectedTab == idx
                         Button {
                             if reduceTabMotion { tabLensPhysics.placeImmediately(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
@@ -220,13 +221,13 @@ struct MainTabView: View {
                 )
 
                 // 2. 原生液态玻璃透镜（置于背景与图标层之间，折射背景内容并提供真实水滴边缘，不磨砂图标）
-                GlassLensView()
+                GlassLensView(prism: 0.24 + max(0, liftScaleValue - 1.0) * 2.3, sheen: (cx / innerW - 0.5) * 2)
                     .modifier(LiquidPhysicsLensFrame(left: b.x, right: b.y, baseW: lensW, centerY: barH * 0.5, height: 46, liftScale: liftScaleValue))
                     .allowsHitTesting(false)
 
                 // 3. 透镜内高清放大图标层：与玻璃气泡同中心同步拉伸裁切，途经图标清晰高亮并随透镜光学放大
                 HStack(spacing: 0) {
-                    ForEach(0..<5, id: \.self) { idx in
+                    ForEach(0..<4, id: \.self) { idx in
                         tabBarItem(idx, inLens: true)
                             .frame(width: slotW, height: barH)
                     }
@@ -247,13 +248,13 @@ struct MainTabView: View {
                     onLongPress: { x in
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         tabLensDragging = true
-                        tabLensPhysics.setLift(1.15)
+                        tabLensPhysics.setLift(1.32)
                         let fx = min(innerW - slotW * 0.5 - 2, max(slotW * 0.5 + 2, x))
                         tabLensPhysics.moveTarget(center: fx, width: lensW)
                     },
                     onDragBegin: { x in
                         tabLensDragging = true
-                        tabLensPhysics.setLift(1.06)
+                        tabLensPhysics.setLift(1.12)
                         let fx = min(innerW - slotW * 0.5 - 2, max(slotW * 0.5 + 2, x))
                         tabLensPhysics.moveTarget(center: fx, width: lensW)
                     },
@@ -264,7 +265,7 @@ struct MainTabView: View {
                     },
                     onTouchEnd: { x, special in
                         let fx = min(innerW, max(0, x))
-                        let idx = max(0, min(4, Int(fx / max(1, slotW))))
+                        let idx = max(0, min(3, Int(fx / max(1, slotW))))
                         tabLensDragging = false
                         if reduceTabMotion { tabLensPhysics.placeImmediately(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
                         else { tabLensPhysics.moveTarget(center: slotW * (CGFloat(idx) + 0.5), width: lensW) }
@@ -345,7 +346,6 @@ struct MainTabView: View {
                 tabPage(1) { InterpolationTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
                 tabPage(2) { ImageUpscaleTabView(sharedVM: sharedVM) }
                 tabPage(3) { ComboTabView(sharedVM: sharedVM) }
-                tabPage(4) { SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -355,6 +355,11 @@ struct MainTabView: View {
         }
         .tint(.primary)
         .preferredColorScheme(scheme)
+        .environment(\.openSettingsSheet) { showSettingsSheet = true }
+        .sheet(isPresented: $showSettingsSheet) {
+            SettingsTabView(sharedVM: sharedVM, selectedTab: $selectedTab)
+                .presentationDetents([.large])
+        }
         .task {
             // 异步准备自定义模型索引后恢复素材；只执行一次，切页/回前台绝不重新覆盖运行中的状态
             await sharedVM.restoreOnLaunch()
@@ -376,13 +381,13 @@ struct MainTabView: View {
             }
             // 调试参数：-demoTabLift <slot> 定格在指定槽位长按浮起峰值（1.15x）用于外观验收
             if let li = launchArgs.firstIndex(of: "-demoTabLift") {
-                let slot = (li + 1 < launchArgs.count ? Int(launchArgs[li + 1]) : nil) ?? selectedTab
+                let slot = min(3, (li + 1 < launchArgs.count ? Int(launchArgs[li + 1]) : nil) ?? selectedTab)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    let slotW = (UIScreen.main.bounds.width - 36) / 5
+                    let slotW = (UIScreen.main.bounds.width - 36) / 4
                     let lw0 = max(24, slotW - 4)
-                    let c = (CGFloat(min(max(slot, 0), 4)) + 0.5) * slotW
+                    let c = (CGFloat(min(max(slot, 0), 3)) + 0.5) * slotW
                     tabLensDragging = true
-                    tabLensPhysics.setLift(1.15)
+                    tabLensPhysics.setLift(1.32)
                     tabLensPhysics.moveTarget(center: c, width: lw0)
                 }
             }
@@ -410,6 +415,7 @@ struct MainTabView: View {
 // MARK: - 补帧（与安卓布局一致）
 
 struct InterpolationTabView: View {
+    @Environment(\.openSettingsSheet) private var openSettingsSheet
     @Environment(\.colorScheme) private var cs
     @ObservedObject var sharedVM: VideoSRViewModel
     @Binding var selectedTab: Int
@@ -475,6 +481,16 @@ struct InterpolationTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
+                            Button { openSettingsSheet() } label: {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Circle())
+                                    .cleanLiquidButton()
+                            }
+                            .buttonStyle(CleanPressStyle())
+                            .accessibilityLabel("设置")
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -582,10 +598,10 @@ struct InterpolationTabView: View {
                             HStack(spacing: 8) {
                                 Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 Menu {
-                                    Button("极速光流模型（最快）") { flowModelId = "fast" }
-                                    Button("均衡光流模型（补帧专属）") { flowModelId = "medium" }
-                                    Button("高精度光流模型") { flowModelId = "high" }
-                                    Button("极致光流模型（最慢）") { flowModelId = "ultra" }
+                                    Button("快省（最快·适合日常）") { flowModelId = "fast" }
+                                    Button("均衡（推荐）") { flowModelId = "medium" }
+                                    Button("精细（更稳·较慢）") { flowModelId = "high" }
+                                    Button("极致（最慢·效果最好）") { flowModelId = "ultra" }
                                 } label: {
                                     HStack {
                                         Text(flowModelTitle).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
@@ -886,6 +902,7 @@ struct InterpolationTabView: View {
 // MARK: - 图片无损放大（仅图片、倍率可选，与安卓布局一致）
 
 struct ImageUpscaleTabView: View {
+    @Environment(\.openSettingsSheet) private var openSettingsSheet
     @Environment(\.colorScheme) private var cs
     @ObservedObject var sharedVM: VideoSRViewModel
     @ObservedObject private var lifecycle = TaskLifecycleCenter.shared
@@ -979,6 +996,16 @@ struct ImageUpscaleTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
+                            Button { openSettingsSheet() } label: {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Circle())
+                                    .cleanLiquidButton()
+                            }
+                            .buttonStyle(CleanPressStyle())
+                            .accessibilityLabel("设置")
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -1098,14 +1125,21 @@ struct ImageUpscaleTabView: View {
                             }
                             HStack(spacing: 8) {
                                 Text("模型").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
-                                Menu {
-                                    ForEach(models) { m in Button(m.title) { modelId = m.id } }
-                                } label: {
-                                    HStack {
-                                        Text(models.first(where: { $0.id == modelId })?.title ?? "选择模型").font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
-                                        Spacer()
-                                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
-                                    }.padding(.horizontal, 10).padding(.vertical, 7).cleanLiquidButton()
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Menu {
+                                        ForEach(models) { m in
+                                            Button { modelId = m.id } label: {
+                                                PlainModelRow(model: m, selected: modelId == m.id)
+                                            }
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text(models.first(where: { $0.id == modelId })?.menuTitle ?? "选择模型").font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
+                                            Spacer()
+                                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
+                                        }.padding(.horizontal, 10).padding(.vertical, 7).cleanLiquidButton()
+                                    }
+                                    Text(models.first(where: { $0.id == modelId })?.detail ?? "").font(.caption2).foregroundColor(.secondary)
                                 }
                             }
                         }.cleanCard()
@@ -1328,6 +1362,7 @@ struct ImageUpscaleTabView: View {
 // MARK: - 设置（推理模式、外观、玻璃省电、素材预览）
 
 struct SettingsTabView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var cs
     @ObservedObject var sharedVM: VideoSRViewModel
     @Binding var selectedTab: Int
@@ -1344,6 +1379,11 @@ struct SettingsTabView: View {
                         HStack {
                             ZhyrsBrandText()
                             Spacer()
+                            Button("完成") { dismiss() }
+                                .font(.caption.weight(.semibold)).foregroundColor(.primary)
+                                .padding(.horizontal, 14).padding(.vertical, 7)
+                                .cleanLiquidButton()
+                                .buttonStyle(CleanPressStyle())
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -1409,6 +1449,7 @@ struct SettingsTabView: View {
             .vsrBottomSoftEdge()
             .navigationBarHidden(true)
             .sheet(isPresented: $showMatPreview) { MaterialZoomSheet(image: sharedVM.origImage, title: sharedVM.inputTitle) }
+            .onChange(of: selectedTab) { _, _ in dismiss() }
         }
     }
 }

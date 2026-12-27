@@ -49,10 +49,12 @@ public class MainActivity extends Activity {
     private int TEXT, SUB, BG, CARD, CHIP_BG, BORDER, PRIMARY_BG, PRIMARY_TEXT;
     private SharedPreferences prefs;
 
-    // 底部导航与五个页面（0超分 / 1补帧 / 2图片超分 / 3补帧超分 / 4设置）
-    private static final int TAB_COUNT = 5;
+    // 底部 4 个功能标签（0超分 / 1补帧 / 2图片超分 / 3补帧超分）+ 第 4 号设置页（右上角齿轮进入）
+    private static final int TAB_COUNT = 4;
+    private static final int PAGE_COUNT = 5;
+    private int lastMainTab = 0;
     private FrameLayout pageContainer;
-    private final View[] pages = new View[TAB_COUNT];
+    private final View[] pages = new View[PAGE_COUNT];
     private final TextView[] tabViews = new TextView[TAB_COUNT];
     private View srCompareBar;
     private View tabPill, tabBarFrame, tabRow;
@@ -77,11 +79,11 @@ public class MainActivity extends Activity {
 
     // 模型数据
     private static final String[][] BUILTIN_MODELS = {
-            {"realesr-general-x4v3", "4", "通用高清（视频超分专属）", "视频超分默认专属模型，速度画质均衡"},
-            {"realesr-animevideov3-x4", "4", "动漫极速专属（4x）", "动画视频专属小模型，线条干净速度最快"},
-            {"realesr-animevideov3-x2", "2", "极速模式（2x）", "速度最快"},
-            {"realesrgan-x4plus-anime", "4", "动漫精修专属（6B）", "适合二次元动画线条精细放大"},
-            {"realesrgan-x4plus", "4", "照片极致精修（图片专属）", "照片细节放大专属模型"},
+            {"realesr-general-x4v3", "4", "通用高清（首选）", "大多数视频选它就行：速度快、省电，画质清晰"},
+            {"realesr-animevideov3-x4", "4", "动漫卡通专用", "适合动画视频：线条干净，处理速度快"},
+            {"realesr-animevideov3-x2", "2", "快速放大（2倍省电）", "只放大 2 倍，速度最快，适合快速出片"},
+            {"realesrgan-x4plus-anime", "4", "动漫精修（二次元）", "二次元插画精细放大，边缘细节更锐利"},
+            {"realesrgan-x4plus", "4", "照片极致精修（图片）", "适合照片放大：还原真实纹理与边缘细节"},
     };
     private final List<String[]> modelItems = new ArrayList<>();
 
@@ -223,7 +225,7 @@ public class MainActivity extends Activity {
         tabBar.setPadding(dp(6), dp(6), dp(6), dp(6));
         tabRow = tabBar;
         tabFrame.addView(tabBar, new FrameLayout.LayoutParams(-1, -1));
-        String[] tabs = {"超分辨率", "补帧", "图片超分", "补帧超分", "设置"};
+        String[] tabs = {"超分辨率", "补帧", "图片超分", "补帧超分"};
         for (int i = 0; i < TAB_COUNT; i++) {
             TextView tv = tv(tabs[i], 10, SUB, i == currentTab);
             tv.setGravity(Gravity.CENTER);
@@ -470,6 +472,23 @@ public class MainActivity extends Activity {
         h.addView(t);
         View spacer = new View(this);
         h.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        if ("设置".equals(rightText)) {
+            TextView back = tv("‹ 返回", 12, TEXT, true);
+            back.setGravity(Gravity.CENTER_VERTICAL);
+            back.setPadding(dp(12), dp(5), dp(12), dp(5));
+            back.setBackground(chipDrawable(false));
+            back.setOnClickListener(v -> switchTab(lastMainTab, true));
+            h.addView(back);
+        } else {
+            TextView sb = tv("设置", 12, TEXT, true);
+            sb.setGravity(Gravity.CENTER_VERTICAL);
+            sb.setCompoundDrawables(tabIcon(4, TEXT), null, null, null);
+            sb.setCompoundDrawablePadding(dp(4));
+            sb.setPadding(dp(10), dp(4), dp(10), dp(4));
+            sb.setBackground(chipDrawable(false));
+            sb.setOnClickListener(v -> switchTab(4, true));
+            h.addView(sb);
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.setMargins(dp(14), dp(6), dp(14), dp(12));
         h.setLayoutParams(lp);
@@ -484,17 +503,23 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    @Override public void onBackPressed() {
+        if (currentTab == 4) { switchTab(lastMainTab, true); return; }
+        super.onBackPressed();
+    }
+
     private void switchTab(int idx) { switchTab(idx, true); }
 
     private void switchTab(int idx, boolean animatePill) {
         int prev = currentTab;
-        currentTab = Math.max(0, Math.min(TAB_COUNT - 1, idx));
+        currentTab = Math.max(0, Math.min(PAGE_COUNT - 1, idx));
+        if (currentTab < TAB_COUNT) lastMainTab = currentTab;
         final int dir = currentTab >= prev ? 1 : -1;
-        for (int i = 0; i < TAB_COUNT; i++) {
+        for (int i = 0; i < PAGE_COUNT; i++) {
             final int pageIdx = i;
             final View pg = pages[i];
             boolean show = i == currentTab;
-            styleTabItem(i, show);
+            if (i < TAB_COUNT) styleTabItem(i, show);
             pg.animate().cancel();
             pg.setScaleX(1f);
             pg.setScaleY(1f);
@@ -530,7 +555,11 @@ public class MainActivity extends Activity {
             }
         }
         if (tabBarFrame != null) tabBarFrame.bringToFront();
-        if (tabRow != null && tabPill != null && animatePill) {
+        if (tabPill != null) {
+            tabPill.animate().cancel();
+            tabPill.animate().alpha(currentTab == 4 ? 0f : 1f).setDuration(160).start();
+        }
+        if (tabRow != null && tabPill != null && animatePill && currentTab < TAB_COUNT) {
             int single = (tabRow.getWidth() - dp(12)) / TAB_COUNT;
             if (single > 0) {
                 pillMoveTarget(dp(6) + single * (currentTab + 0.5f));
@@ -634,9 +663,8 @@ public class MainActivity extends Activity {
         loadModelItems();
         final List<String> titles = new ArrayList<>();
         for (String[] m : modelItems) titles.add(m[2]);
-        titles.add("＋ 导入外部模型 (.zip)");
-        String[] arr = titles.toArray(new String[0]);
-        new AlertDialog.Builder(MainActivity.this).setTitle("选择模型").setItems(arr, (d, which) -> {
+        android.widget.SimpleAdapter adp = buildPlainModelAdapter(modelItems, currentModelId(forImage));
+        new AlertDialog.Builder(MainActivity.this).setTitle(forImage ? "选择图片超分模型（按用途挑）" : "选择模型（按用途挑就行）").setAdapter(adp, (d, which) -> {
             if (which < modelItems.size()) {
                 String[] m = modelItems.get(which);
                 if (forImage) {
@@ -653,6 +681,33 @@ public class MainActivity extends Activity {
                 openModelZipPicker();
             }
         }).show();
+    }
+
+    private String currentModelId(boolean forImage) {
+        if (forImage) return imgModelId;
+        return (modelIndex >= 0 && modelIndex < modelItems.size()) ? modelItems.get(modelIndex)[0] : BUILTIN_MODELS[0][0];
+    }
+
+    private String plainModelTitleForBase(String base, String fallback) {
+        loadModelItems();
+        for (String[] m : modelItems) if (m[0].equals(base)) return m[2];
+        return fallback;
+    }
+
+    private android.widget.SimpleAdapter buildPlainModelAdapter(List<String[]> items, String selectedId) {
+        List<java.util.Map<String, String>> rows = new ArrayList<>();
+        for (String[] m : items) {
+            java.util.Map<String, String> mp = new java.util.HashMap<>();
+            mp.put("t", m[2] + (m[0].equals(selectedId) ? "   ✓ 当前" : ""));
+            mp.put("d", m[3] != null && !m[3].isEmpty() ? m[3] : ("放大 " + m[1] + " 倍 · 自定义导入"));
+            rows.add(mp);
+        }
+        java.util.Map<String, String> imp = new java.util.HashMap<>();
+        imp.put("t", "＋ 导入外部模型");
+        imp.put("d", "从手机文件夹导入 .zip 模型包");
+        rows.add(imp);
+        return new android.widget.SimpleAdapter(this, rows, android.R.layout.simple_list_item_2,
+                new String[]{"t", "d"}, new int[]{android.R.id.text1, android.R.id.text2});
     }
 
     private void openModelZipPicker() {
@@ -2376,7 +2431,7 @@ public class MainActivity extends Activity {
             switchTab(3);
             adoptComboDirectFile(new File(comboPath));
             if (comboModelTv != null) {
-                comboModelTv.setText(comboModelTitle);
+                comboModelTv.setText(plainModelTitleForBase(comboModelBase, comboModelTitle));
             }
             refreshComboChips(); updateComboFpsLabel();
             new android.os.Handler(getMainLooper()).postDelayed(() -> startComboTask(testCDur), 900);
@@ -2655,7 +2710,7 @@ public class MainActivity extends Activity {
                 pillLongPressTask = () -> {
                     if (!pillDragging) {
                         pillLongPressFired = true;
-                        pillBoostTarget = 1.15f;
+                        pillBoostTarget = 1.30f;
                         tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
                         updateTabHighlightDuringDrag(Math.max(0, Math.min(TAB_COUNT - 1, (int) Math.round((lpCx - dp(6)) / Math.max(1, single) - 0.5f))));
                         pillMoveTarget(lpCx);
@@ -2668,7 +2723,7 @@ public class MainActivity extends Activity {
                 if (!pillDragging && dx > touchSlop) {
                     pillDragging = true;
                     if (pillLongPressTask != null) tabFrame.removeCallbacks(pillLongPressTask);
-                    if (!pillLongPressFired) pillBoostTarget = 1.06f;
+                    if (!pillLongPressFired) pillBoostTarget = 1.10f;
                     tabFrame.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
                 }
                 if (pillDragging) {
@@ -2686,6 +2741,7 @@ public class MainActivity extends Activity {
                 pillDragging = false;
                 pillLongPressFired = false;
                 pillBoostTarget = 1f;
+                if (pillBoost > 1.02f) pillBoostV = Math.min(pillBoostV, -(pillBoost - 1f) * 11f);
                 if (pillLongPressTask != null) { tabFrame.removeCallbacks(pillLongPressTask); pillLongPressTask = null; }
                 int idx = currentTab;
                 if (action == android.view.MotionEvent.ACTION_UP && wasDrag) {
@@ -2746,7 +2802,7 @@ public class MainActivity extends Activity {
                 pillCurL += pillVL * h;
                 pillVR += (-kR * (pillCurR - pillTgtR) - cR * pillVR) * h;
                 pillCurR += pillVR * h;
-                pillBoostV += (-560f * (pillBoost - pillBoostTarget) - 28f * pillBoostV) * h;
+                pillBoostV += (-340f * (pillBoost - pillBoostTarget) - 14.5f * pillBoostV) * h;
                 pillBoost += pillBoostV * h;
             }
             float minW = pillBaseW * 0.56f;
@@ -2785,6 +2841,9 @@ public class MainActivity extends Activity {
         float sy = Math.max(0.88f, Math.min(1.05f, 1f / (float) Math.sqrt(ratio)));
         tabPill.setPivotX(pw * 0.5f);
         tabPill.setPivotY(tabPill.getHeight() * 0.5f);
+        if (tabPill.getBackground() instanceof GlassWidgets.GlassLensDrawable) {
+            ((GlassWidgets.GlassLensDrawable) tabPill.getBackground()).setBoost(pillBoost);
+        }
         tabPill.setScaleX((w / pw) * pillBoost);
         tabPill.setScaleY(sy * pillBoost);
         tabPill.setTranslationX(c - (tabPill.getLeft() + pw * 0.5f));
@@ -2826,7 +2885,7 @@ public class MainActivity extends Activity {
     private File comboDirectFile = null;
     private Uri comboVideoUri = null;
     private int comboModelScale = 4;
-    private String comboModelTitle = "通用高清（视频超分专属）";
+    private String comboModelTitle = "通用高清（首选）";
     private android.widget.SeekBar comboFpsSeek, comboMotionSeek;
     private LinearLayout comboMultWrap, comboFpsWrap;
     private View comboMultRowOuter, comboFpsRowOuter;
@@ -3131,8 +3190,8 @@ public class MainActivity extends Activity {
         loadModelItems();
         final List<String> titles = new ArrayList<>();
         for (String[] m : modelItems) titles.add(m[2]);
-        titles.add("＋ 导入外部模型 (.zip)");
-        new AlertDialog.Builder(this).setTitle("选择超分模型").setItems(titles.toArray(new String[0]), (d, which) -> {
+        android.widget.SimpleAdapter adp = buildPlainModelAdapter(modelItems, comboModelBase);
+        new AlertDialog.Builder(this).setTitle("选择超分模型（按用途挑就行）").setAdapter(adp, (d, which) -> {
             if (which < modelItems.size()) {
                 String[] m = modelItems.get(which);
                 comboModelBase = m[0]; comboModelScale = Integer.parseInt(m[1]); comboModelTitle = m[2];

@@ -61,6 +61,33 @@ extension View {
     func cleanLiquidButton() -> some View { modifier(CleanLiquidButtonMod()) }
 }
 
+private struct OpenSettingsSheetKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+extension EnvironmentValues {
+    var openSettingsSheet: () -> Void {
+        get { self[OpenSettingsSheetKey.self] }
+        set { self[OpenSettingsSheetKey.self] = newValue }
+    }
+}
+
+/// 直白模型说明行：第一行名字+倍率，第二行一句话告诉用户适合什么
+struct PlainModelRow: View {
+    let model: SRModelSpec
+    let selected: Bool
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.menuTitle).font(.subheadline.weight(.semibold))
+                Text(model.detail).font(.caption2).foregroundColor(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            if selected { Image(systemName: "checkmark").font(.caption.weight(.bold)) }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 /// 主上传入口按钮组：高对比主按钮（上传照片/更换照片、上传视频/更换视频）+ 次按钮（文件）
 struct UploadMediaButtons: View {
     let kind: AlbumMediaKind
@@ -243,6 +270,7 @@ private struct CleanCardMod: ViewModifier {
 extension View { func cleanCard() -> some View { self.modifier(CleanCardMod()) } }
 
 struct CleanSRView: View {
+    @Environment(\.openSettingsSheet) private var openSettingsSheet
     @Environment(\.colorScheme) private var cs
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var vm: VideoSRViewModel
@@ -320,6 +348,16 @@ struct CleanSRView: View {
                     HStack {
                         ZhyrsBrandText()
                         Spacer()
+                        Button { openSettingsSheet() } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Circle())
+                                .cleanLiquidButton()
+                        }
+                        .buttonStyle(CleanPressStyle())
+                        .accessibilityLabel("设置")
                     }
 
                     // 1. 素材卡片
@@ -514,27 +552,33 @@ struct CleanSRView: View {
 
                         paramRow("模型") {
                             HStack(spacing: 8) {
-                                Menu {
-                                    ForEach(vm.allModels) { m in
-                                        Button {
-                                            withAnimation(uiSpring) { vm.selectedModel = m }
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 8) {
+                                        Menu {
+                                            ForEach(vm.allModels) { m in
+                                                Button {
+                                                    withAnimation(uiSpring) { vm.selectedModel = m }
+                                                } label: {
+                                                    PlainModelRow(model: m, selected: vm.selectedModel.id == m.id)
+                                                }
+                                            }
                                         } label: {
-                                            Label("\(m.title)（\(m.scale)×）", systemImage: vm.selectedModel.id == m.id ? "checkmark" : "circle")
+                                            HStack {
+                                                Text(vm.selectedModel.menuTitle).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
+                                                Spacer()
+                                                Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
+                                            }
+                                            .padding(.horizontal, 10).padding(.vertical, 8)
+                                            .cleanLiquidButton()
                                         }
+                                        .disabled(vm.isRunning)
+                                        Button { showModelSheet = true } label: {
+                                            Text("管理").font(.caption).foregroundColor(.secondary)
+                                        }.disabled(vm.isRunning)
                                     }
-                                } label: {
-                                    HStack {
-                                        Text(vm.selectedModel.title).font(.caption.weight(.semibold)).lineLimit(1).foregroundColor(.primary)
-                                        Spacer()
-                                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundColor(.secondary)
-                                    }
-                                    .padding(.horizontal, 10).padding(.vertical, 8)
-                                    .cleanLiquidButton()
+                                    Text(vm.selectedModel.detail).font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                                 }
-                                .disabled(vm.isRunning)
-                                Button { showModelSheet = true } label: {
-                                    Text("管理").font(.caption).foregroundColor(.secondary)
-                                }.disabled(vm.isRunning)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
 

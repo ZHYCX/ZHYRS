@@ -19,12 +19,12 @@ struct SRModelOption: Identifiable, Hashable {
     var outKey: String = ""
 
     static let all: [SRModelOption] = [
-        SRModelOption(id: "general-4x", title: "通用高清（视频专属）", scaleLabel: "4x", badge: "视频专属", detail: "视频超分专属推荐：适合真人、风景和日常视频，速度与画质均衡", scale: 4),
-        SRModelOption(id: "swinir-m-4x", title: "SwinIR-M 照片纹理专属", scaleLabel: "4x", badge: "图片专属", detail: "Transformer 局部纹理精修，人像/实景照片质感与细节放大专属模型（精修较慢）", scale: 4),
-        SRModelOption(id: "x4plus-anime-4x", title: "动漫线条专属 6B", scaleLabel: "4x", badge: "动漫专属", detail: "二次元动画与插画专属：色块干净、线条锐利，体积仅 8.7MB", scale: 4),
-        SRModelOption(id: "x2plus-2x", title: "高画质均衡", scaleLabel: "2x", badge: "", detail: "23 层完整残差网络，细节自然，适合中长视频", scale: 2),
-        SRModelOption(id: "x4plus-4x", title: "极致精修", scaleLabel: "4x", badge: "", detail: "官方最高画质模型，细节最丰富，速度较慢（适合短片精修）", scale: 4),
-        SRModelOption(id: "drct-webphoto-4x", title: "DRCT-L 写实精修（大模型）", scaleLabel: "4x", badge: "大模型", detail: "2700 万参数 Transformer，真实纹理出色，走 GPU 加速", scale: 4, tile: 128),
+        SRModelOption(id: "general-4x", title: "通用高清（首选）", scaleLabel: "4×", badge: "大多数视频选它就行：速度快、省电，画质清晰", detail: "大多数视频选它就行：速度快、省电，画质清晰", scale: 4),
+        SRModelOption(id: "swinir-m-4x", title: "照片细节增强", scaleLabel: "4×", badge: "照片人像专用", detail: "适合照片和人像：皮肤与纹理更自然，不发假", scale: 4),
+        SRModelOption(id: "x4plus-anime-4x", title: "动漫卡通专用", scaleLabel: "4×", badge: "动画插画专用", detail: "适合动画和插画：线条更干净锐利，色块干净", scale: 4),
+        SRModelOption(id: "x2plus-2x", title: "柔和自然放大", scaleLabel: "2×", badge: "只放大2倍·更柔和", detail: "只放大 2 倍，画面柔和耐看，适合中长视频", scale: 2),
+        SRModelOption(id: "x4plus-4x", title: "最高画质精修", scaleLabel: "4×", badge: "细节最强·较慢", detail: "细节最强，但处理较慢，适合短视频慢慢精修", scale: 4),
+        SRModelOption(id: "drct-webphoto-4x", title: "真实照片大模型", scaleLabel: "4×", badge: "最慢·最精细", detail: "用最大的模型还原照片细节，效果最好也最耗时", scale: 4, tile: 128),
     ]
 }
 
