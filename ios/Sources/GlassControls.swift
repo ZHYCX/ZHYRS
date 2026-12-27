@@ -30,15 +30,12 @@ struct GlassLensView: View {
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
     var body: some View {
         if #available(iOS 26.0, *), !lowPowerUI {
-            Capsule()
-                .fill(Color.white.opacity(0.001))
+            Color.clear
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(cs == .dark ? 0.12 : 0.06), lineWidth: 0.6))
                 .shadow(color: Color.black.opacity(cs == .dark ? 0.45 : 0.10), radius: 9, x: 0, y: 3)
         } else {
             Capsule()
                 .fill(cs == .dark ? Color(white: 0.25) : Color.white)
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
                 .shadow(color: Color.black.opacity(cs == .dark ? 0.35 : 0.10), radius: 6, x: 0, y: 2.5)
         }
     }
@@ -320,7 +317,7 @@ final class LiquidLensPhysics: ObservableObject {
     }
 }
 
-/// 直接消费物理引擎 bounds 的液态透镜定位（宽度来自双边缘间距，纵向按面积守恒微压，叠加逐帧长按浮起缩放）
+/// 直接消费物理引擎 bounds 的液态透镜定位：通过改变真实布局宽高驱动玻璃平滑重形（不用 scaleEffect，避免原生玻璃层与遮罩变换错位）
 struct LiquidPhysicsLensFrame: ViewModifier {
     var left: CGFloat
     var right: CGFloat
@@ -330,12 +327,10 @@ struct LiquidPhysicsLensFrame: ViewModifier {
     var liftScale: CGFloat = 1.0
 
     func body(content: Content) -> some View {
-        let w = max(max(16, baseW * 0.56), right - left)
-        let ratio = min(1.5, max(0.66, w / max(1, baseW)))
-        let sy = min(1.05, max(0.88, 1.0 / sqrt(ratio))) * liftScale
+        let w = max(max(16, baseW * 0.56), right - left) * liftScale
+        let h = height * liftScale
         content
-            .frame(width: w, height: height)
-            .scaleEffect(x: liftScale, y: sy, anchor: .center)
+            .frame(width: w, height: h)
             .position(x: (left + right) * 0.5, y: centerY)
             .transaction { $0.animation = nil }
     }

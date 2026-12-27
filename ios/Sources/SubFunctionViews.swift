@@ -185,9 +185,10 @@ struct MainTabView: View {
             let barH: CGFloat = 58
 
             let liftScaleValue = tabLensPhysics.liftScale
-            let lw = max(lensW * 0.56, b.y - b.x)
+            let lw = max(lensW * 0.56, b.y - b.x) * liftScaleValue
+            let glassH = 46 * liftScaleValue
             let cx = (b.x + b.y) * 0.5
-            let ratio = lw / max(1, lensW)
+            let ratio = (b.y - b.x) / max(1, lensW)
             let mag = 1.0 + 0.16 * max(0.0, min(0.65, ratio - 1.0)) + (liftScaleValue > 1.01 ? 0.03 : 0)
 
             ZStack(alignment: .topLeading) {
@@ -211,7 +212,7 @@ struct MainTabView: View {
                     ZStack {
                         Color.white
                         Capsule()
-                            .frame(width: lw * liftScaleValue, height: 44 * liftScaleValue)
+                            .frame(width: lw + 1, height: glassH + 1)
                             .position(x: cx, y: barH * 0.5)
                             .blendMode(.destinationOut)
                     }
@@ -235,7 +236,7 @@ struct MainTabView: View {
                 .frame(width: innerW, height: barH)
                 .mask(
                     Capsule()
-                        .frame(width: max(10, (lw - 2) * liftScaleValue), height: 43 * liftScaleValue)
+                        .frame(width: lw, height: glassH)
                         .position(x: cx, y: barH * 0.5)
                 )
                 .allowsHitTesting(false)
@@ -371,6 +372,18 @@ struct MainTabView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         if !sharedVM.isRunning { Task { await sharedVM.runCleanVerification(input: u) } }
                     }
+                }
+            }
+            // 调试参数：-demoTabLift <slot> 定格在指定槽位长按浮起峰值（1.15x）用于外观验收
+            if let li = launchArgs.firstIndex(of: "-demoTabLift") {
+                let slot = (li + 1 < launchArgs.count ? Int(launchArgs[li + 1]) : nil) ?? selectedTab
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    let slotW = (UIScreen.main.bounds.width - 36) / 5
+                    let lw0 = max(24, slotW - 4)
+                    let c = (CGFloat(min(max(slot, 0), 4)) + 0.5) * slotW
+                    tabLensDragging = true
+                    tabLensPhysics.setLift(1.15)
+                    tabLensPhysics.moveTarget(center: c, width: lw0)
                 }
             }
             // 自动化测试参数（与 -tab 一致）：显式传入 -autostart 时自动开始超分
