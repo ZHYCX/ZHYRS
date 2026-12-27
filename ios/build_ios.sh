@@ -66,14 +66,14 @@ cat > "$APP/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-    <key>CFBundleDisplayName</key><string>ZHYRS</string>
+    <key>CFBundleDisplayName</key><string>ZHYRsPro</string>
     <key>CFBundleExecutable</key><string>VideoSRiOS</string>
     <key>CFBundleIdentifier</key><string>com.videosr.ios</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>ZHYRS</string>
+    <key>CFBundleName</key><string>ZHYRsPro</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.2.7</string>
-    <key>CFBundleVersion</key><string>10</string>
+    <key>CFBundleShortVersionString</key><string>1.2.8</string>
+    <key>CFBundleVersion</key><string>11</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>

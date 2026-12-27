@@ -286,7 +286,7 @@ struct InterpolationTabView: View {
             ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("ZHYRS").font(.system(size: 25, weight: .bold, design: .rounded))
+                            ZhyrsBrandText()
                             Spacer()
                             Text("补帧").font(.subheadline).foregroundColor(.secondary)
                         }
@@ -744,7 +744,7 @@ struct ImageUpscaleTabView: View {
             ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("ZHYRS").font(.system(size: 25, weight: .bold, design: .rounded))
+                            ZhyrsBrandText()
                             Spacer()
                             Text("图片放大").font(.subheadline).foregroundColor(.secondary)
                         }
@@ -1072,16 +1072,35 @@ struct SettingsTabView: View {
     @AppStorage("vsr_bg_anim_enabled") private var bgAnimEnabled: Bool = true
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
     @State private var showMatPreview = false
+    @AppStorage("pro_unlocked") private var proUnlocked = false
+    @State private var showProSheet = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("ZHYRS").font(.system(size: 25, weight: .bold, design: .rounded))
+                            ZhyrsBrandText()
                             Spacer()
                             Text("设置").font(.subheadline).foregroundColor(.secondary)
                         }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("ZHYRS Pro").font(.caption).foregroundColor(.secondary)
+                            Text(proUnlocked ? "已永久解锁 · 朋友内部价 ¥0（免费）" : "专业画质加速 · 至尊会员专属特权（大概）").font(.caption2).foregroundColor(.secondary)
+                            Button {
+                                showProSheet = true
+                            } label: {
+                                Text(proUnlocked ? "已解锁 Pro ✨" : "解锁 Pro")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(proUnlocked ? .primary : .white)
+                                    .frame(maxWidth: .infinity).frame(height: 36)
+                                    .background(proUnlocked ? Color.primary.opacity(0.08) : Color.primary, in: RoundedRectangle(cornerRadius: 18))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .cleanCard()
+                        .sheet(isPresented: $showProSheet) { ProPrankSheet() }
 
                         VStack(alignment: .leading, spacing: 8) {
                             Text("推理模式").font(.caption).foregroundColor(.secondary)

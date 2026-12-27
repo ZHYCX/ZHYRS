@@ -273,7 +273,7 @@ struct CleanSRView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("ZHYRS").font(.system(size: 25, weight: .bold, design: .rounded))
+                        ZhyrsBrandText()
                         Spacer()
                         Text("超分辨率").font(.subheadline).foregroundColor(.secondary)
                     }
