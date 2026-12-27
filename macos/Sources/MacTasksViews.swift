@@ -217,6 +217,8 @@ struct MacInterpView: View {
                 }
                 .macGlassPanel()
 
+                MacRunnerProgressCard(runner: runner, leftTitle: "原片", rightTitle: "补帧后")
+
                 VStack(alignment: .leading, spacing: 14) {
                     MacParamRow(title: "模式") {
                         MacGlassSegBar(options: [MacSegOption(id: "mult", title: "按倍率", value: "mult"),
@@ -285,7 +287,6 @@ struct MacInterpView: View {
                     Text("无损重封装原 AAC 音轨").font(.caption).foregroundColor(.secondary)
                 }
 
-                MacRunnerProgressCard(runner: runner, leftTitle: "原片", rightTitle: "补帧后")
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -466,6 +467,8 @@ struct MacImageSRView: View {
                 }
                 .macGlassPanel()
 
+                MacRunnerProgressCard(runner: runner, origPlaceholder: origPreview, leftTitle: "原图", rightTitle: "AI 超分")
+
                 VStack(alignment: .leading, spacing: 14) {
                     MacParamRow(title: "倍率") {
                         MacGlassSegBar(options: [MacSegOption(id: "2", title: "2×", value: "2"),
@@ -545,7 +548,6 @@ struct MacImageSRView: View {
                     Text("输出无损 PNG · 自动存桌面").font(.caption).foregroundColor(.secondary)
                 }
 
-                MacRunnerProgressCard(runner: runner, origPlaceholder: origPreview, leftTitle: "原图", rightTitle: "AI 超分")
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -850,6 +852,8 @@ struct MacComboSRView: View {
                 }
                 .macGlassPanel()
 
+                MacRunnerProgressCard(runner: runner, leftTitle: "原片", rightTitle: "超分后")
+
                 VStack(alignment: .leading, spacing: 10) {
                     MacParamRow(title: "超分模型") {
                         Picker("", selection: $modelID) {
@@ -930,7 +934,6 @@ struct MacComboSRView: View {
                     Text("AI 超分 + 光流补帧一次完成").font(.caption).foregroundColor(.secondary)
                 }
 
-                MacRunnerProgressCard(runner: runner, leftTitle: "原片", rightTitle: "超分后")
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .topLeading)

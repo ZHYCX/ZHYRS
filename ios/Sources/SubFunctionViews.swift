@@ -25,77 +25,118 @@ struct PickedPhoto: Transferable {
 
 struct MaterialZoomSheet: View {
     let image: UIImage?
-    private func clampedSheetOffset(_ off: CGSize, in size: CGSize, imageSize: CGSize, at zoom: CGFloat) -> CGSize {
-        guard size.width > 1, size.height > 1, imageSize.width > 1 else { return .zero }
-        let a = imageSize.width / imageSize.height, ba = size.width / size.height
+    let title: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var scale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var viewSize: CGSize = .zero
+    @State private var dragStartOffset: CGSize? = nil
+    @State private var pinchStartScale: CGFloat? = nil
+
+    private var springAnim: Animation { .spring(response: 0.28, dampingFraction: 0.88) }
+
+    private func clampedOffset(_ off: CGSize, in size: CGSize, at zoom: CGFloat) -> CGSize {
+        guard let img = image, size.width > 1, size.height > 1, img.size.width > 1, img.size.height > 1 else { return .zero }
+        let a = img.size.width / img.size.height, ba = size.width / size.height
         let f: CGSize = a > ba ? CGSize(width: size.width, height: size.width / a) : CGSize(width: size.height * a, height: size.height)
         let mx = max(0, (f.width * zoom - size.width) / 2), my = max(0, (f.height * zoom - size.height) / 2)
         return CGSize(width: min(mx, max(-mx, off.width)), height: min(my, max(-my, off.height)))
     }
-    let title: String
-    @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1.0
-    @State private var baseScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var baseOffset: CGSize = .zero
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let image = image {
-                    GeometryReader { geo in
-                        Image(uiImage: image)
-                            .resizable().scaledToFit()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .scaleEffect(scale)
-                            .offset(offset)
-                            .onChange(of: scale) { _, ns in
-                                offset = clampedSheetOffset(offset, in: geo.size, imageSize: image.size, at: ns)
-                                baseOffset = offset
+            VStack(spacing: 12) {
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black
+                        if let image = image {
+                            Image(uiImage: image).resizable().scaledToFit()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .scaleEffect(scale)
+                                .offset(offset)
+                        } else {
+                            Text("暂无预览图").foregroundColor(.gray)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { v in
+                                guard scale > 1.01 else { return }
+                                if dragStartOffset == nil { dragStartOffset = offset }
+                                let b = dragStartOffset ?? .zero
+                                offset = clampedOffset(CGSize(width: b.width + v.translation.width, height: b.height + v.translation.height), in: viewSize, at: scale)
                             }
-                            .simultaneousGesture(
-                                MagnificationGesture()
-                                    .onChanged { v in
-                                        let ns = min(8, max(1, baseScale * v))
-                                        scale = ns
-                                    }
-                                    .onEnded { _ in
-                                        withAnimation(VSRAnim.snappy) {
-                                            if scale <= 1.02 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
-                                            else {
-                                                baseScale = scale
-                                                offset = clampedSheetOffset(offset, in: geo.size, imageSize: image.size, at: scale)
-                                                baseOffset = offset
-                                            }
-                                        }
-                                    }
-                            )
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 2)
-                                    .onChanged { v in
-                                        guard scale > 1.01 else { return }
-                                        let raw = CGSize(width: baseOffset.width + v.translation.width, height: baseOffset.height + v.translation.height)
-                                        offset = clampedSheetOffset(raw, in: geo.size, imageSize: image.size, at: scale)
-                                    }
-                                    .onEnded { _ in baseOffset = offset }
-                            )
-                            .onTapGesture(count: 2) {
-                                withAnimation(VSRAnim.snappy) {
-                                    if scale > 1.05 { scale = 1; baseScale = 1; offset = .zero; baseOffset = .zero }
-                                    else { scale = 2.5; baseScale = 2.5; offset = .zero; baseOffset = .zero }
+                            .onEnded { _ in dragStartOffset = nil }
+                    )
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onChanged { v in
+                                if pinchStartScale == nil { pinchStartScale = scale }
+                                scale = min(8, max(1, (pinchStartScale ?? scale) * v))
+                                offset = clampedOffset(offset, in: viewSize, at: scale)
+                            }
+                            .onEnded { _ in
+                                pinchStartScale = nil; dragStartOffset = nil
+                                if scale <= 1.01 { withAnimation(springAnim) { scale = 1; offset = .zero } }
+                            }
+                    )
+                    .simultaneousGesture(
+                        SpatialTapGesture(count: 2).onEnded { val in
+                            withAnimation(springAnim) {
+                                if scale > 1.05 { scale = 1; offset = .zero }
+                                else {
+                                    let ns: CGFloat = 2.5
+                                    offset = clampedOffset(CGSize(width: -(val.location.x - viewSize.width / 2) * ns, height: -(val.location.y - viewSize.height / 2) * ns), in: viewSize, at: ns)
+                                    scale = ns
                                 }
                             }
-                    }
-                } else {
-                    Text("暂无预览图").foregroundColor(.gray)
+                        }
+                    )
+                    .onAppear { viewSize = geo.size }
+                    .onChange(of: geo.size) { _, ns in viewSize = ns; offset = clampedOffset(offset, in: ns, at: scale) }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                HStack(spacing: 10) {
+                    HStack(spacing: 0) {
+                        Button { setZoom(scale - 0.5) } label: {
+                            Image(systemName: "minus").font(.system(size: 12, weight: .bold)).frame(width: 32, height: 30).contentShape(Rectangle())
+                        }.buttonStyle(CleanPressStyle())
+                        Text("\(Int((scale * 100).rounded()))%").font(.system(size: 12, weight: .semibold).monospacedDigit()).frame(minWidth: 42)
+                        Button { setZoom(scale + 0.5) } label: {
+                            Image(systemName: "plus").font(.system(size: 12, weight: .bold)).frame(width: 32, height: 30).contentShape(Rectangle())
+                        }.buttonStyle(CleanPressStyle())
+                    }
+                    .foregroundColor(.white)
+                    .background(Capsule().fill(Color.white.opacity(0.12)))
+
+                    Text("双指放大 · 单指拖动位置").font(.system(size: 11)).foregroundColor(Color.white.opacity(0.7))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 4)
+
+                ZoomPresetBar(scale: scale, onPreset: { setZoom($0) }, onRecenter: { withAnimation(springAnim) { offset = .zero } })
+                    .colorScheme(.dark)
+                    .padding(.horizontal, 2)
             }
+            .padding(.horizontal, 12).padding(.bottom, 14).padding(.top, 8)
+            .background(Color.black.ignoresSafeArea())
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() }.tint(.white) } }
             .toolbarBackground(Color.black, for: .navigationBar)
             .toolbarColorScheme(.dark, for: .navigationBar)
+        }
+    }
+
+    private func setZoom(_ target: CGFloat) {
+        withAnimation(springAnim) {
+            let ns = min(8.0, max(1.0, target))
+            scale = ns
+            offset = clampedOffset(ns <= 1.01 ? .zero : offset, in: viewSize, at: ns)
         }
     }
 }
@@ -409,6 +450,37 @@ struct InterpolationTabView: View {
                             }
                         }.cleanCard()
 
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Spacer()
+                                Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
+                                    .contentTransition(.numericText())
+                            }
+                            ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
+                                .animation(.easeOut(duration: 0.35), value: percent)
+                            Text(statsLine).font(.caption2).foregroundColor(.secondary)
+                            SingleImageZoomView(
+                                image: preview ?? thumb,
+                                label: (preview != nil || thumb != nil) ? "补帧预览" : "视频预览",
+                                height: 185,
+                                placeholder: "选择素材后在此预览画面",
+                                onExpand: (preview != nil || thumb != nil) ? { showFullPreview = true } : nil
+                            )
+                            if outputURL != nil && !isRunning {
+                                HStack(spacing: 8) {
+                                    Button { saveToPhotos() } label: {
+                                        Text(saved ? "已保存相册" : "保存到相册")
+                                            .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                                            .background(Capsule().fill(Color.primary.opacity(0.09)))
+                                    }.buttonStyle(CleanPressStyle())
+                                    if let u = outputURL { ShareLink(item: u) { Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).background(Capsule().fill(Color.primary.opacity(0.09))) } }
+                                }
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            }
+                        }.cleanCard()
+                        .animation(VSRAnim.snappy, value: outputURL != nil)
+
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Text("方式").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -477,35 +549,6 @@ struct InterpolationTabView: View {
                         }
                         .buttonStyle(CleanPressStyle()).disabled((inputURL == nil || otherTaskRunning) && !isRunning)
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Spacer()
-                                Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
-                                    .contentTransition(.numericText())
-                            }
-                            ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
-                                .animation(.easeOut(duration: 0.35), value: percent)
-                            Text(statsLine).font(.caption2).foregroundColor(.secondary)
-                            if let preview = preview {
-                                Image(uiImage: preview).resizable().scaledToFit()
-                                    .frame(maxHeight: 200).clipShape(RoundedRectangle(cornerRadius: 12))
-                                    .onTapGesture { showFullPreview = true }
-                                    .transition(.opacity)
-                            }
-                            if outputURL != nil && !isRunning {
-                                HStack(spacing: 8) {
-                                    Button { saveToPhotos() } label: {
-                                        Text(saved ? "已保存相册" : "保存到相册")
-                                            .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                            .background(Capsule().fill(Color.primary.opacity(0.09)))
-                                    }.buttonStyle(CleanPressStyle())
-                                    if let u = outputURL { ShareLink(item: u) { Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).background(Capsule().fill(Color.primary.opacity(0.09))) } }
-                                }
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                            }
-                        }.cleanCard()
-                        .animation(VSRAnim.snappy, value: outputURL != nil)
                     }
                     .padding(14).padding(.bottom, 96)
             }
@@ -923,6 +966,33 @@ struct ImageUpscaleTabView: View {
                             }
                         }.cleanCard()
 
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Spacer()
+                                if isRunning {
+                                    Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
+                                        .contentTransition(.numericText())
+                                }
+                            }
+                            if isRunning || percent > 0 {
+                                ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
+                                    .animation(.easeOut(duration: 0.35), value: percent)
+                            }
+                            if !resultInfo.isEmpty { Text(resultInfo).font(.caption2).foregroundColor(.secondary) }
+                            BeforeAfterCompareView(orig: origPreview, sr: srPreview, leftTitle: "原图", rightTitle: "超分后", height: 205)
+                            if outputURL != nil && !isRunning {
+                                HStack(spacing: 8) {
+                                    Button { saveImageToPhotos() } label: {
+                                        Text(saved ? "已存相册" : "存无损 PNG 到相册")
+                                            .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                                    }.buttonStyle(CleanPressStyle()).cleanLiquidButton()
+                                    if let u = outputURL { ShareLink(item: u) { Text("导出").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).cleanLiquidButton() } }
+                                }
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            }
+                        }.cleanCard()
+                        .animation(VSRAnim.snappy, value: outputURL != nil)
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Text("倍率").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
@@ -974,33 +1044,6 @@ struct ImageUpscaleTabView: View {
                         .buttonStyle(CleanPressStyle())
                         .disabled((inputURL == nil || isImportingImage || otherTaskRunning) && !isRunning)
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Spacer()
-                                if isRunning {
-                                    Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
-                                        .contentTransition(.numericText())
-                                }
-                            }
-                            if isRunning || percent > 0 {
-                                ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
-                                    .animation(.easeOut(duration: 0.35), value: percent)
-                            }
-                            if !resultInfo.isEmpty { Text(resultInfo).font(.caption2).foregroundColor(.secondary) }
-                            BeforeAfterCompareView(orig: origPreview, sr: srPreview, leftTitle: "原图", rightTitle: "超分后", height: 205)
-                            if outputURL != nil && !isRunning {
-                                HStack(spacing: 8) {
-                                    Button { saveImageToPhotos() } label: {
-                                        Text(saved ? "已存相册" : "存无损 PNG 到相册")
-                                            .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                    }.buttonStyle(CleanPressStyle()).cleanLiquidButton()
-                                    if let u = outputURL { ShareLink(item: u) { Text("导出").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9).cleanLiquidButton() } }
-                                }
-                                .transition(.opacity.combined(with: .move(edge: .bottom)))
-                            }
-                        }.cleanCard()
-                        .animation(VSRAnim.snappy, value: outputURL != nil)
                     }
                     .padding(14).padding(.bottom, 96)
             }

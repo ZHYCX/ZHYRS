@@ -1,258 +1,271 @@
 package com.videosr.app;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
 
 /**
- * 干净版原图/超分对比预览：画面内只有细对比线与角落小标签（无中央圆钮、无缩放胶囊遮挡）。
- * 外部底部控制条通过 setDividerRatio / stepZoomBy / resetCompare 控制对比线与缩放。
+ * 原图 / 超分 可拖拽对比组件，或单图放大预览组件：
+ * - 双指缩放 1.0x–8.0x（围绕双指焦点缩放），单指拖动：放大后自由移动画面位置，1x 下拖动分割线
+ * - 支持平滑动画跳转到指定倍率（1× 2× 4× 8× 快捷档）、位置回中与双击指向放大
  */
 public class CompareView extends View {
-    public interface OnCompareChangeListener { void onCompareChanged(float divider, float scale); }
-
     private Bitmap orig, sr;
     private String leftLabel = "原图", rightLabel = "AI 超分";
-    private OnCompareChangeListener changeListener;
-    public void setOnCompareChangeListener(OnCompareChangeListener l) { this.changeListener = l; }
-    private void notifyChange() { if (changeListener != null) changeListener.onCompareChanged(divider, scale); }
-
-    public void setLabels(String l, String r) { this.leftLabel = l; this.rightLabel = r; postInvalidate(); }
     private float divider = 0.5f;
-    private float scale = 1.0f, pinchBase = 1.0f;
-    private float panX = 0, panY = 0;
+    private float scale = 1.0f;
+    private float panX = 0f, panY = 0f;
 
-    private float lastX = 0, lastY = 0, downX = 0, downY = 0;
-    private boolean dragging = false, pinching = false, dragDividerMode = true;
-    private long lastTapTime = 0;
+    private boolean singleMode = false;
+    private String singleLabel = "预览";
+    private String placeholderText = "画面实时预览";
+    private Bitmap singleBmp = null;
 
-    public float getDividerRatio() { return divider; }
-    public float getScaleValue() { return scale; }
-    public void setDividerRatio(float r) {
-        divider = clamp(r, 0.03f, 0.97f);
-        invalidate();
-        notifyChange();
+    private final ScaleGestureDetector detector;
+    private float pinchBase = 1f;
+    private final Paint labelBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint labelTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private float lastX = 0, lastY = 0;
+    private float downX = 0, downY = 0;
+    private long lastTapMs = 0;
+    private boolean dragDividerMode = false;
+    private OnCompareChangeListener listener;
+    private ValueAnimator zoomAnimator;
+
+    public interface OnCompareChangeListener {
+        void onCompareChanged(float divider, float scale);
     }
-    public void stepZoomBy(float delta) { stepZoom(delta); }
-    public void resetCompare() { resetView(true); notifyChange(); }
 
-    private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint lineShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Matrix mBase = new Matrix();
+    public void setOnCompareChangeListener(OnCompareChangeListener l) { listener = l; }
 
-    private final ScaleGestureDetector scaleDetector;
-
-    public CompareView(Context context) {
-        super(context);
-        setClickable(true);
-        lineShadowPaint.setColor(0x55000000);
-        lineShadowPaint.setStyle(Paint.Style.FILL);
-        scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
-                pinching = true;
-                pinchBase = scale;
-                return true;
-            }
-            @Override public boolean onScale(ScaleGestureDetector detector) {
-                scale = clamp(pinchBase * detector.getScaleFactor(), 1f, 8f);
+    public CompareView(Context ctx) {
+        super(ctx);
+        detector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScaleBegin(ScaleGestureDetector d) { pinchBase = scale; cancelAnimator(); return true; }
+            @Override public boolean onScale(ScaleGestureDetector d) {
+                float oldScale = Math.max(0.01f, scale);
+                float ns = clamp(oldScale * d.getScaleFactor(), 1f, 8f);
+                float r = ns / oldScale;
+                float fx = d.getFocusX() - getWidth() / 2f;
+                float fy = d.getFocusY() - getHeight() / 2f;
+                panX = fx * (1f - r) + panX * r;
+                panY = fy * (1f - r) + panY * r;
+                scale = ns;
+                if (scale <= 1.001f) { scale = 1f; panX = 0f; panY = 0f; }
                 clampPan();
-                invalidate();
                 notifyChange();
-                return true;
-            }
-            @Override public void onScaleEnd(ScaleGestureDetector detector) {
-                pinching = false;
-                if (scale <= 1.01f) { resetView(false); notifyChange(); }
                 invalidate();
+                return true;
             }
         });
-        textPaint.setSubpixelText(true);
+        labelBgPaint.setColor(Color.argb(175, 0, 0, 0));
+        labelTextPaint.setColor(Color.WHITE);
+        labelTextPaint.setTextSize(dp(11));
+        labelTextPaint.setFakeBoldText(true);
+        linePaint.setColor(Color.WHITE);
+        linePaint.setStrokeWidth(dp(2));
+        linePaint.setShadowLayer(dp(2), 0, 0, Color.argb(120, 0, 0, 0));
+        hintPaint.setColor(Color.rgb(160, 160, 160));
+        hintPaint.setTextSize(dp(11));
+        hintPaint.setTextAlign(Paint.Align.CENTER);
+        setBackgroundColor(Color.BLACK);
     }
 
-    public void setImages(Bitmap orig, Bitmap sr) {
-        this.orig = orig;
-        this.sr = sr;
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    private float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    public void setBitmaps(Bitmap o, Bitmap s) { orig = o; sr = s; invalidate(); }
+    public void setImages(Bitmap o, Bitmap s) { setBitmaps(o, s); }
+    public void setLabels(String l, String r) { leftLabel = l; rightLabel = r; invalidate(); }
+    public float getScale() { return scale; }
+    public float getDividerRatio() { return divider; }
+    public void setDividerRatio(float r) { divider = Math.max(0.03f, Math.min(0.97f, r)); notifyChange(); invalidate(); }
+    public float getPanX() { return panX; }
+    public float getPanY() { return panY; }
+    public boolean isSingleMode() { return singleMode; }
+
+    public void setSingleMode(boolean single, String label, String placeholder) {
+        singleMode = single;
+        singleLabel = label;
+        if (placeholder != null) placeholderText = placeholder;
+        resetView(false);
+        invalidate();
+    }
+
+    public void setSingleBitmap(Bitmap bmp) {
+        singleBmp = bmp;
         postInvalidate();
     }
 
-    private float clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    private void notifyChange() { if (listener != null) listener.onCompareChanged(divider, scale); }
 
-    private void clampPan() {
-        float w = getWidth(), h = getHeight();
-        Bitmap ref = orig != null ? orig : sr;
-        if (w <= 0 || h <= 0 || ref == null || ref.getWidth() <= 0 || ref.getHeight() <= 0) { panX = 0; panY = 0; return; }
-        float fit = Math.min(w / (float) ref.getWidth(), h / (float) ref.getHeight());
-        float mx = Math.max(0, (ref.getWidth() * fit * scale - w) / 2f);
-        float my = Math.max(0, (ref.getHeight() * fit * scale - h) / 2f);
-        panX = clamp(panX, -mx, mx);
-        panY = clamp(panY, -my, my);
+    private void cancelAnimator() { if (zoomAnimator != null) { zoomAnimator.cancel(); zoomAnimator = null; } }
+
+    public void stepZoomBy(float delta) {
+        setZoomScale(scale + delta);
     }
 
-    private void resetView(boolean resetDiv) {
-        scale = 1f; panX = 0; panY = 0;
-        if (resetDiv) divider = 0.5f;
+    public void setZoomScale(float target) {
+        animateTo(min8(target), panX, panY);
+    }
+
+    public void recenterPosition() {
+        animateTo(scale, 0f, 0f);
+    }
+
+    private float min8(float v) { return Math.max(1.0f, Math.min(8.0f, v)); }
+
+    private void animateTo(final float targetScale, float targetPanX, float targetPanY) {
+        cancelAnimator();
+        final float s0 = scale, px0 = panX, py0 = panY;
+        // 预先按目标倍率约束终点偏移范围，避免动画过程反复 clamp 产生弹跳
+        float[] bounds = panBounds(targetScale);
+        final float ex = Math.max(-bounds[0], Math.min(bounds[0], targetPanX));
+        final float ey = Math.max(-bounds[1], Math.min(bounds[1], targetPanY));
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f);
+        zoomAnimator.setDuration(190);
+        zoomAnimator.setInterpolator(new DecelerateInterpolator());
+        zoomAnimator.addUpdateListener(a -> {
+            float t = (float) a.getAnimatedValue();
+            scale = s0 + (targetScale - s0) * t;
+            panX = px0 + (ex - px0) * t;
+            panY = py0 + (ey - py0) * t;
+            clampPan();
+            notifyChange();
+            invalidate();
+        });
+        zoomAnimator.start();
+    }
+
+    private float[] panBounds(float sc) {
+        Bitmap b = (sr != null) ? sr : orig;
+        if (singleMode) b = (singleBmp != null) ? singleBmp : (orig != null ? orig : sr);
+        int w = getWidth(), h = getHeight();
+        if (b == null || b.getWidth() <= 0 || w <= 0 || h <= 0) return new float[]{0f, 0f};
+        float fit = Math.min(w / (float) b.getWidth(), h / (float) b.getHeight());
+        float bw = b.getWidth() * fit, bh = b.getHeight() * fit;
+        return new float[]{Math.max(0f, (bw * sc - w) / 2f), Math.max(0f, (bh * sc - h) / 2f)};
+    }
+
+    public void resetCompare() {
+        cancelAnimator();
+        resetView(true);
+        notifyChange();
         invalidate();
     }
 
-    private float dp(float v) { return v * getResources().getDisplayMetrics().density; }
+    private void resetView(boolean notify) {
+        scale = 1f; panX = 0f; panY = 0f;
+        divider = 0.5f;
+        if (notify) notifyChange();
+    }
 
-    @Override
-    public boolean onTouchEvent(MotionEvent ev) {
-        scaleDetector.onTouchEvent(ev);
-        int idx = ev.getActionIndex();
-        switch (ev.getActionMasked()) {
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        detector.onTouchEvent(e);
+        if (detector.isInProgress()) return true;
+        switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                downX = lastX = ev.getX(idx);
-                downY = lastY = ev.getY(idx);
-                dragDividerMode = (scale <= 1.01f || Math.abs(lastX - getWidth() * divider) <= dp(28));
-                dragging = true;
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
-                break;
-            case MotionEvent.ACTION_POINTER_DOWN:
-                dragging = false;
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                cancelAnimator();
+                lastX = e.getX(); lastY = e.getY();
+                downX = lastX; downY = lastY;
+                // 放大后任意位置拖动都移动画面（仅紧贴分割线 14dp 内才允许微调分割线）；
+                // 1x 下拖动改变分割线（单图模式无分割线，1x 下拖动不动作）
+                dragDividerMode = !singleMode && (scale <= 1.01f || Math.abs(lastX - getWidth() * divider) <= dp(14));
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (!pinching && dragging && ev.getPointerCount() == 1) {
-                    float x = ev.getX(0), y = ev.getY(0);
-                    float dx = x - lastX, dy = y - lastY;
-                    if (!dragDividerMode && scale > 1.01f) {
-                        panX += dx; panY += dy;
-                        clampPan();
-                    } else if (Math.abs(x - downX) > dp(2) || Math.abs(y - downY) > dp(2)) {
-                        divider = clamp(divider + dx / Math.max(1f, getWidth()), 0.03f, 0.97f);
-                        notifyChange();
-                    }
-                    lastX = x; lastY = y;
+                if (!dragDividerMode && scale > 1.01f) {
+                    panX += (e.getX() - lastX);
+                    panY += (e.getY() - lastY);
+                    clampPan();
+                    invalidate();
+                } else if (!singleMode) {
+                    divider = clamp(e.getX() / Math.max(1, getWidth()), 0.03f, 0.97f);
+                    notifyChange();
                     invalidate();
                 }
+                lastX = e.getX(); lastY = e.getY();
                 break;
-            case MotionEvent.ACTION_POINTER_UP:
-                if (ev.getPointerCount() <= 2) {
-                    int rem = ev.getActionIndex() == 0 ? 1 : 0;
-                    lastX = downX = ev.getX(rem); lastY = downY = ev.getY(rem);
-                    dragging = true;
-                    if (dragDividerMode) dragDividerMode = (scale <= 1.01f);
-                }
-                break;
-            case MotionEvent.ACTION_UP:
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
-                float ux = ev.getX(), uy = ev.getY();
-                double move = Math.hypot(ux - downX, uy - downY);
+            case MotionEvent.ACTION_UP: {
+                float move = Math.abs(e.getX() - downX) + Math.abs(e.getY() - downY);
+                long now = System.currentTimeMillis();
                 if (move < dp(10)) {
-                    long now = System.currentTimeMillis();
-                    if (now - lastTapTime < 320) {
-                        if (scale > 1.05f) { resetView(false); }
-                        else { scale = 2.5f; panX = 0; panY = 0; clampPan(); }
-                        invalidate();
-                        notifyChange();
-                        lastTapTime = 0;
-                        return true;
-                    }
-                    lastTapTime = now;
-                    // 1x 下单击画面直接把对比线移到点击处，放大时单击不移动画面
-                    if (scale <= 1.01f && getWidth() > 0) {
-                        divider = clamp(ux / getWidth(), 0.03f, 0.97f);
-                        invalidate();
-                        notifyChange();
-                    }
+                    if (now - lastTapMs < 320) {
+                        lastTapMs = 0;
+                        if (scale > 1.05f) {
+                            animateTo(1f, 0f, 0f);
+                        } else {
+                            float target = 2.5f;
+                            float fx = e.getX() - getWidth() / 2f;
+                            float fy = e.getY() - getHeight() / 2f;
+                            float r = target / Math.max(0.01f, scale);
+                            animateTo(target, fx * (1f - r) + panX * r, fy * (1f - r) + panY * r);
+                        }
+                    } else lastTapMs = now;
                 }
-                dragging = false;
                 break;
-            case MotionEvent.ACTION_CANCEL:
-                dragging = false; pinching = false;
-                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            case MotionEvent.ACTION_POINTER_UP:
                 break;
         }
         return true;
     }
 
-    private void stepZoom(float delta) {
-        scale = clamp(scale + delta, 1f, 8f);
-        if (scale <= 1.01f) { scale = 1f; panX = 0; panY = 0; }
-        clampPan();
-        invalidate();
-        notifyChange();
+    private void clampPan() {
+        float[] b = panBounds(scale);
+        panX = Math.max(-b[0], Math.min(b[0], panX));
+        panY = Math.max(-b[1], Math.min(b[1], panY));
     }
 
-    @Override
-    protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
-        float w = getWidth(), h = getHeight();
-        canvas.drawColor(Color.BLACK);
-
-        // 底层：超分图（右侧显示），顶层：原图（裁切左侧 divider 区域）
-        drawLayer(canvas, sr, w, h, false);
-        canvas.save();
-        canvas.clipRect(0, 0, w * divider, h);
-        drawLayer(canvas, orig, w, h, true);
-        canvas.restore();
-        if (orig == null && sr == null) {
-            textPaint.setColor(0xFF999999);
-            textPaint.setTextSize(dp(12));
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText("超分画面实时预览", w / 2f, h / 2f + dp(4), textPaint);
-        }
-
-        // 细对比线（带柔和暗边，浅色画面下同样清晰，无圆钮不挡视野）
-        float x = w * divider;
-        canvas.drawRect(x - dp(2.2f), 0, x + dp(2.2f), h, lineShadowPaint);
-        fillPaint.setColor(Color.WHITE);
-        fillPaint.setStyle(Paint.Style.FILL);
-        canvas.drawRect(x - dp(1.1f), 0, x + dp(1.1f), h, fillPaint);
-
-        // 标签
-        drawBadge(canvas, leftLabel, dp(8), dp(8), true);
-        drawBadgeRight(canvas, rightLabel, w - dp(8), dp(8));
-    }
-
-    private void drawLayer(Canvas canvas, Bitmap bmp, float w, float h, boolean isLeft) {
-        if (bmp != null && !bmp.isRecycled() && bmp.getWidth() > 0) {
-            float bw = bmp.getWidth(), bh = bmp.getHeight();
-            float fit = Math.min(w / bw, h / bh);
-            mBase.reset();
-            mBase.setScale(fit * scale, fit * scale);
-            float dx = (w - bw * fit) / 2f + panX;
-            float dy = (h - bh * fit) / 2f + panY;
-            mBase.postTranslate(dx, dy);
-            canvas.drawBitmap(bmp, mBase, bmpPaint);
-        } else {
-            textPaint.setColor(0xFF999999);
-            textPaint.setTextSize(dp(11));
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            if (isLeft) {
-                String msg = "超分画面实时预览";
-                canvas.drawText(msg, w / 2f, h / 2f + dp(4), textPaint);
+    @Override protected void onDraw(Canvas c) {
+        int w = getWidth(), h = getHeight();
+        if (w == 0 || h == 0) return;
+        if (singleMode) {
+            Bitmap b = (singleBmp != null) ? singleBmp : orig;
+            if (b != null) {
+                drawLayer(c, b, w, h);
+            } else {
+                c.drawText(placeholderText, w / 2f, h / 2f, hintPaint);
             }
+            drawLabel(c, singleLabel, dp(8), dp(8));
+            return;
         }
+        Bitmap base = (sr != null) ? sr : orig;
+        drawLayer(c, base, w, h);
+        int save = c.save();
+        c.clipRect(0, 0, w * divider, h);
+        drawLayer(c, orig != null ? orig : base, w, h);
+        c.restoreToCount(save);
+        c.drawLine(w * divider, 0, w * divider, h, linePaint);
+        drawLabel(c, leftLabel, dp(8), dp(8));
+        String rt = rightLabel;
+        float tw = labelTextPaint.measureText(rt) + dp(16);
+        drawLabel(c, rt, w - tw - dp(8), dp(8));
     }
 
-    private void drawBadge(Canvas canvas, String s, float x, float y, boolean darkBg) {
-        textPaint.setTextSize(dp(10));
-        textPaint.setFakeBoldText(true);
-        textPaint.setTextAlign(Paint.Align.LEFT);
-        float tw = textPaint.measureText(s);
-        RectF r = new RectF(x - dp(6), y - dp(2), x + tw + dp(6), y + dp(19));
-        fillPaint.setColor(darkBg ? 0xaa000000 : 0xe6ffffff);
-        canvas.drawRoundRect(r, dp(10), dp(10), fillPaint);
-        textPaint.setColor(darkBg ? Color.WHITE : Color.BLACK);
-        canvas.drawText(s, x, y + dp(13), textPaint);
-        textPaint.setFakeBoldText(false);
+    private void drawLayer(Canvas c, Bitmap b, int w, int h) {
+        if (b == null) return;
+        float fit = Math.min(w / (float) b.getWidth(), h / (float) b.getHeight());
+        float bw = b.getWidth() * fit, bh = b.getHeight() * fit;
+        float sc = fit * scale;
+        float left = (w - bw * scale) / 2f + panX;
+        float top = (h - bh * scale) / 2f + panY;
+        c.drawBitmap(b, null, new RectF(left, top, left + bw * scale, top + bh * scale), null);
     }
 
-    private void drawBadgeRight(Canvas canvas, String s, float right, float y) {
-        textPaint.setTextSize(dp(10));
-        float tw = textPaint.measureText(s);
-        drawBadge(canvas, s, right - tw - dp(6), y, false);
-        textPaint.setTextAlign(Paint.Align.LEFT);
+    private void drawLabel(Canvas c, String s, float x, float y) {
+        float tw = labelTextPaint.measureText(s) + dp(16);
+        RectF r = new RectF(x, y, x + tw, y + dp(22));
+        c.drawRoundRect(r, dp(11), dp(11), labelBgPaint);
+        c.drawText(s, x + dp(8), y + dp(15), labelTextPaint);
     }
 }

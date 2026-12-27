@@ -107,6 +107,43 @@ struct ComboTabView: View {
                         }
                     }.cleanCard()
 
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Spacer()
+                            Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
+                        }
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule().fill(Color.primary).frame(width: max(0, g.size.width * CGFloat(min(100, max(0, percent))) / 100))
+                            }
+                        }.frame(height: 4)
+                        Text(statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(2)
+
+                        SingleImageZoomView(
+                            image: preview ?? thumb,
+                            label: outputURL != nil ? "超分补帧预览" : (preview != nil ? "处理中预览" : "素材预览"),
+                            height: 185,
+                            placeholder: "选择视频后在此预览画面（支持 1–8× 放大拖动）",
+                            onExpand: (preview != nil || thumb != nil) ? { showFullPreview = true } : nil
+                        )
+
+                        if let out = outputURL {
+                            HStack(spacing: 10) {
+                                Button("播放") { showPlayer = true }
+                                    .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38)
+                                    .buttonStyle(CleanPressStyle()).vsrApplePrimaryGlass(enabled: true)
+                                Button(saved ? "已存相册" : "保存相册") { saveToPhotos() }
+                                    .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38)
+                                    .buttonStyle(CleanPressStyle()).cleanLiquidButton()
+                                ShareLink(item: out) { Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38) }
+                                    .buttonStyle(CleanPressStyle()).cleanLiquidButton()
+                            }.font(.caption.weight(.semibold))
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }.cleanCard()
+
                     // 超分参数卡
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
@@ -195,39 +232,6 @@ struct ComboTabView: View {
                     .buttonStyle(CleanPressStyle())
                     .disabled(inputURL == nil && !isRunning)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Spacer()
-                            Text("\(Int(percent.rounded()))%").font(.subheadline.weight(.bold)).monospacedDigit()
-                        }
-                        GeometryReader { g in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.primary.opacity(0.08))
-                                Capsule().fill(Color.primary).frame(width: max(0, g.size.width * CGFloat(min(100, max(0, percent))) / 100))
-                            }
-                        }.frame(height: 4)
-                        Text(statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(2)
-
-                        if let out = outputURL, let pimg = preview ?? thumb {
-                            VStack(spacing: 8) {
-                                Image(uiImage: pimg).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12))
-                                    .onTapGesture { showFullPreview = true }
-                                HStack(spacing: 10) {
-                                    Button("播放") { showPlayer = true }
-                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38)
-                                        .buttonStyle(CleanPressStyle()).vsrApplePrimaryGlass(enabled: true)
-                                    Button(saved ? "已存相册" : "保存相册") { saveToPhotos() }
-                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38)
-                                        .buttonStyle(CleanPressStyle()).cleanLiquidButton()
-                                    ShareLink(item: out) { Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 38) }
-                                        .buttonStyle(CleanPressStyle()).cleanLiquidButton()
-                                }.font(.caption.weight(.semibold))
-                            }
-                        } else if preview != nil {
-                            Image(uiImage: preview!).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
-                    }.cleanCard()
                 }
                 .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 32)
             }

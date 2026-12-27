@@ -384,6 +384,96 @@ struct CleanSRView: View {
                             .transition(.opacity)
                     }
 
+                    // 4. 进度与预览框
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack {
+                            Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Spacer()
+                            Text("\(Int(vm.percent.rounded()))%")
+                                .font(.subheadline.weight(.semibold)).monospacedDigit()
+                        }
+                        ProgressView(value: min(100, max(0, vm.percent)), total: 100)
+                            .tint(LiquidGlassTheme.accent)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: vm.percent)
+                        Text(vm.statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+
+                        HStack(spacing: 8) {
+                            previewSegmented
+                            Button { showFullPreview = true } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                    .frame(width: 34, height: 32)
+                                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(CleanPressStyle())
+                            .accessibilityLabel("全屏预览")
+                        }
+
+                        previewContainer
+                            .frame(height: previewBoxHeight + (vm.previewMode == 2 ? 0 : 68))
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .animation(uiSpring, value: previewBoxHeight)
+                            .animation(reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.2), value: vm.previewMode)
+
+                        HStack {
+                            Text(previewHint).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+
+                        if let out = vm.outputURL, !vm.isRunning {
+                            HStack(spacing: 8) {
+                                Button { vm.saveToPhotos() } label: {
+                                    Text(vm.savedToPhotos ? "已保存相册" : "保存到相册")
+                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                                }.buttonStyle(CleanPressStyle())
+                                .cleanLiquidButton()
+
+                                if vm.previewMode != 2 {
+                                    Button {
+                                        withAnimation(uiSpring) { vm.previewMode = 2 }
+                                    } label: {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .frame(width: 42)
+                                            .padding(.vertical, 9)
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(CleanPressStyle())
+                                    .cleanLiquidButton()
+                                    .accessibilityLabel("播放超分成片")
+                                }
+
+                                ShareLink(item: out) {
+                                    Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
+                                        .cleanLiquidButton()
+                                }
+                            }
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        Button {
+                            withAnimation(reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.snappy) { vm.showLogs.toggle() }
+                        } label: {
+                            Text(vm.showLogs ? "收起日志 ▴" : "运行日志 ▾").font(.caption2).foregroundColor(.secondary)
+                        }.buttonStyle(CleanPressStyle())
+
+                        if vm.showLogs {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(vm.logs.suffix(40).enumerated()), id: \.offset) { _, l in
+                                        Text(l).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                            .frame(height: 110)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
+                    .cleanCard()
+                    .animation(.easeOut(duration: 0.2), value: vm.outputURL != nil)
+
                     // 2. 参数卡片：分辨率改为滑块连续调节，范围默认「完整」
                     VStack(alignment: .leading, spacing: 12) {
                         VStack(alignment: .leading, spacing: 7) {
@@ -481,95 +571,7 @@ struct CleanSRView: View {
                     .animation(uiSpring, value: vm.isRunning)
                     .animation(uiSpring, value: otherTaskRunning)
 
-                    // 4. 进度与预览框
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack {
-                            Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Spacer()
-                            Text("\(Int(vm.percent.rounded()))%")
-                                .font(.subheadline.weight(.semibold)).monospacedDigit()
-                        }
-                        ProgressView(value: min(100, max(0, vm.percent)), total: 100)
-                            .tint(LiquidGlassTheme.accent)
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: vm.percent)
-                        Text(vm.statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(1)
 
-                        HStack(spacing: 8) {
-                            previewSegmented
-                            Button { showFullPreview = true } label: {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                    .frame(width: 34, height: 32)
-                                    .background(Capsule().fill(Color.primary.opacity(0.07)))
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(CleanPressStyle())
-                            .accessibilityLabel("全屏预览")
-                        }
-
-                        previewContainer
-                            .frame(height: previewBoxHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .animation(uiSpring, value: previewBoxHeight)
-                            .animation(reduceMotion ? .easeOut(duration: 0.12) : .easeInOut(duration: 0.2), value: vm.previewMode)
-
-                        HStack {
-                            Text(previewHint).font(.caption2).foregroundColor(.secondary).lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-
-                        if let out = vm.outputURL, !vm.isRunning {
-                            HStack(spacing: 8) {
-                                Button { vm.saveToPhotos() } label: {
-                                    Text(vm.savedToPhotos ? "已保存相册" : "保存到相册")
-                                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                }.buttonStyle(CleanPressStyle())
-                                .cleanLiquidButton()
-
-                                if vm.previewMode != 2 {
-                                    Button {
-                                        withAnimation(uiSpring) { vm.previewMode = 2 }
-                                    } label: {
-                                        Image(systemName: "play.fill")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .frame(width: 42)
-                                            .padding(.vertical, 9)
-                                            .contentShape(Capsule())
-                                    }
-                                    .buttonStyle(CleanPressStyle())
-                                    .cleanLiquidButton()
-                                    .accessibilityLabel("播放超分成片")
-                                }
-
-                                ShareLink(item: out) {
-                                    Text("分享").font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 9)
-                                        .cleanLiquidButton()
-                                }
-                            }
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-
-                        Button {
-                            withAnimation(reduceMotion ? .easeOut(duration: 0.15) : VSRAnim.snappy) { vm.showLogs.toggle() }
-                        } label: {
-                            Text(vm.showLogs ? "收起日志 ▴" : "运行日志 ▾").font(.caption2).foregroundColor(.secondary)
-                        }.buttonStyle(CleanPressStyle())
-
-                        if vm.showLogs {
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(Array(vm.logs.suffix(40).enumerated()), id: \.offset) { _, l in
-                                        Text(l).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary)
-                                    }
-                                }
-                            }
-                            .frame(height: 110)
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-                    }
-                    .cleanCard()
-                    .animation(.easeOut(duration: 0.2), value: vm.outputURL != nil)
                 }
                 .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 96)
             }
@@ -687,9 +689,9 @@ struct CleanSRView: View {
 
     private var previewHint: String {
         switch vm.previewMode {
-        case 1: return "同一画面区域放大对比 · 拖动滑块查看两侧细节"
+        case 1: return "局部放大对比 · 支持 1–8× 缩放并拖动调整查看位置"
         case 2: return vm.outputURL != nil ? "可直接播放超分成片，点击右上角按钮全屏" : "尚未生成成片，当前可预览原始视频"
-        default: return "拖动分隔线对比，双指缩放或点右下角放大细节"
+        default: return "拖动对比线对比 · 双指放大后单指拖动调位置（最高 8×）"
         }
     }
 

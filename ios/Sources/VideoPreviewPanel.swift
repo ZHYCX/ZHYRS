@@ -122,7 +122,7 @@ struct PreviewFullScreenSheet: View {
                             BeforeAfterCompareView(
                                 orig: orig, sr: sr,
                                 leftTitle: leftTitle, rightTitle: rightTitle,
-                                height: max(240, geo.size.height - 24)
+                                height: max(190, geo.size.height - 108)
                             )
                         }
                         .frame(width: geo.size.width, height: geo.size.height)

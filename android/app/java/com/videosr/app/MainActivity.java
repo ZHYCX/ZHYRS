@@ -140,7 +140,7 @@ public class MainActivity extends Activity {
     private Button intStartBtn;
     private ProgressBar intProgress;
     private android.widget.SeekBar intFpsSeek;
-    private ImageView intPreviewIv;
+    private CompareView intPreviewCv;
     private Bitmap intThumb = null, intPreviewBmp = null;
     private Uri intOutputUri = null;
 
@@ -858,7 +858,7 @@ public class MainActivity extends Activity {
         srVideoView.setVisibility(View.GONE);
         android.widget.FrameLayout.LayoutParams vvLp = new android.widget.FrameLayout.LayoutParams(-1, -1, Gravity.CENTER);
         pvFrame.addView(srVideoView, vvLp);
-        rc.addView(pvFrame, new LinearLayout.LayoutParams(-1, dp(192)));
+        rc.addView(pvFrame, new LinearLayout.LayoutParams(-1, dp(198)));
         srCompareBar = buildCompareBar(srCompare);
         LinearLayout.LayoutParams scbLp = new LinearLayout.LayoutParams(-1, -2);
         scbLp.setMargins(0, dp(6), 0, 0);
@@ -897,7 +897,7 @@ public class MainActivity extends Activity {
         srLogBox.addView(srLogTv);
         rc.addView(srLogBox);
 
-        root.addView(rc);
+        root.addView(rc, 2);
         updateSrEstText();
         return sv;
     }
@@ -1295,11 +1295,17 @@ public class MainActivity extends Activity {
     }
 
     private void showBitmapDialog(Bitmap bmp, String title) {
-        ImageView iv = new ImageView(this);
-        iv.setImageBitmap(bmp);
-        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        iv.setBackgroundColor(Color.BLACK);
-        new AlertDialog.Builder(MainActivity.this).setTitle(title).setView(iv).setPositiveButton("关闭", null).show();
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        CompareView cv = new CompareView(this);
+        cv.setSingleMode(true, title, "暂无预览图");
+        cv.setSingleBitmap(bmp);
+        wrap.addView(cv, new LinearLayout.LayoutParams(-1, dp(390)));
+        LinearLayout bar = buildCompareBar(cv);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.setMargins(dp(10), dp(8), dp(10), dp(4));
+        wrap.addView(bar, blp);
+        new AlertDialog.Builder(this).setTitle(title).setView(wrap).setPositiveButton("关闭", null).show();
     }
 
     // ==================== 第 1 页：补帧 ====================
@@ -1498,15 +1504,15 @@ public class MainActivity extends Activity {
         rc.addView(intProgress, pLp);
         intStatsTv = tv("支持 1–4× 倍率或 24–240fps 定帧率补帧", 11, SUB, false);
         rc.addView(intStatsTv);
-        intPreviewIv = new ImageView(this);
-        intPreviewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        intPreviewIv.setBackground(bg(Color.BLACK, 12, 0));
-        intPreviewIv.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(180));
+        intPreviewCv = new CompareView(this);
+        intPreviewCv.setSingleMode(true, "补帧预览", "补帧预览画面 · 支持 1–8× 放大并拖动调位置");
+        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(188));
         ivLp.setMargins(0, dp(8), 0, 0);
-        intPreviewIv.setLayoutParams(ivLp);
-        intPreviewIv.setOnClickListener(v -> { if (intPreviewBmp != null) showBitmapDialog(intPreviewBmp, "补帧预览"); });
-        rc.addView(intPreviewIv);
+        rc.addView(intPreviewCv, ivLp);
+        LinearLayout intBar = buildCompareBar(intPreviewCv);
+        LinearLayout.LayoutParams iblp = new LinearLayout.LayoutParams(-1, -2);
+        iblp.topMargin = dp(6);
+        rc.addView(intBar, iblp);
 
         intDoneRow = new LinearLayout(this);
         intDoneRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1524,7 +1530,7 @@ public class MainActivity extends Activity {
         intShareBtn.setOnClickListener(v -> shareOutput(intOutputUri, "video/mp4"));
         intDoneRow.addView(intPlayBtn); intDoneRow.addView(intShareBtn);
         rc.addView(intDoneRow);
-        root.addView(rc);
+        root.addView(rc, 2);
         refreshIntFpsVisibility();
         updateIntFpsLabel();
         return sv;
@@ -1692,7 +1698,7 @@ public class MainActivity extends Activity {
                     @Override public void onPreview(Bitmap orig, Bitmap sr, Bitmap co, Bitmap cs, int idx, int ow, int oh) {
                         runOnUiThread(() -> {
                             intPreviewBmp = orig;
-                            intPreviewIv.setImageBitmap(orig); intPreviewIv.setVisibility(View.VISIBLE);
+                            intPreviewBmp = orig; intPreviewCv.setSingleBitmap(orig);
                         });
                     }
                     @Override public void onDone(Uri uri, String p, int frames, double sec, double mb) {
@@ -1851,11 +1857,10 @@ public class MainActivity extends Activity {
         imgResultTv.setPadding(0, dp(4), 0, dp(6));
         rc.addView(imgResultTv);
         imgCompare = new CompareView(this);
-        imgCompare.setLabels("原图", "超分后");
-        imgCompare.setLabels("原图", "超分后");
+        imgCompare.setLabels("原图", "AI 超分");
         imgCompare.setBackground(bg(Color.BLACK, 14, 0));
         imgCompare.setClipToOutline(true);
-        rc.addView(imgCompare, new LinearLayout.LayoutParams(-1, dp(172)));
+        rc.addView(imgCompare, new LinearLayout.LayoutParams(-1, dp(198)));
         LinearLayout.LayoutParams icbLp = new LinearLayout.LayoutParams(-1, -2);
         icbLp.setMargins(0, dp(6), 0, 0);
         rc.addView(buildCompareBar(imgCompare), icbLp);
@@ -1871,7 +1876,7 @@ public class MainActivity extends Activity {
         imgShareBtn.setOnClickListener(v -> { if (imgOutputMediaUri != null) shareOutput(imgOutputMediaUri, "image/png"); });
         imgDoneRow.addView(imgShareBtn, new LinearLayout.LayoutParams(-1, dp(36)));
         rc.addView(imgDoneRow);
-        root.addView(rc);
+        root.addView(rc, 2);
         return sv;
     }
 
@@ -2509,79 +2514,117 @@ public class MainActivity extends Activity {
 
     // ==================== 预览框底部对比控制条（画面内零遮挡） ====================
 
-    private View buildCompareBar(final CompareView cv) {
+    private LinearLayout buildCompareBar(final CompareView cv) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(chipDrawable(false));
+        box.setPadding(dp(8), dp(6), dp(8), dp(7));
+
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(12), dp(4), dp(8), dp(4));
-        bar.setBackground(chipDrawable(false));
+        TextView lbl = tv("对比", 11, SUB, false);
+        if (!cv.isSingleMode()) bar.addView(lbl, new LinearLayout.LayoutParams(dp(30), dp(28)));
 
-        TextView lbl = tv("对比", 11, SUB, true);
-        bar.addView(lbl, new LinearLayout.LayoutParams(dp(30), dp(30)));
-
-        final TextView posTv = tv("50%", 10, SUB, true);
-        posTv.setGravity(Gravity.CENTER);
-        final android.view.View[] trackHolder = new android.view.View[1];
-
-        android.view.View track = new android.view.View(this) {
+        final View[] trackHolder = new View[1];
+        View track = new View(this) {
             float pos = cv.getDividerRatio();
-            final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-            @Override protected void onDraw(android.graphics.Canvas canvas) {
-                super.onDraw(canvas);
-                float w = getWidth(), cy = getHeight() / 2f;
-                paint.setColor(isNight ? 0x44ffffff : 0x22000000);
-                float r = (float) (dp(2) * 1.25);
-                canvas.drawRoundRect(dp(8), cy - r, Math.max(dp(8), w - dp(8)), cy + r, r, r, paint);
-                float knobX = dp(8) + (w - dp(16)) * pos;
-                paint.setColor(isNight ? 0xeeffffff : 0xff1c1c1e);
-                canvas.drawCircle(knobX, cy, (float) dp(9), paint);
-                paint.setColor(isNight ? 0xff1c1c1e : 0xffffffff);
-                canvas.drawCircle(knobX, cy, (float) dp(3) * 1.1f, paint);
+            @Override protected void onDraw(android.graphics.Canvas c) {
+                super.onDraw(c);
+                Object tg = getTag();
+                float cur = (tg instanceof Float) ? (Float) tg : pos;
+                android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                p.setColor(isNight ? 0x33FFFFFF : 0x22000000);
+                c.drawRoundRect(new android.graphics.RectF(0, dp(5), getWidth(), getHeight() - dp(5)), dp(3), dp(3), p);
+                float kx = getWidth() * cur;
+                p.setColor(TEXT);
+                c.drawRoundRect(new android.graphics.RectF(0, dp(5), kx, getHeight() - dp(5)), dp(3), dp(3), p);
+                p.setColor(isNight ? Color.WHITE : Color.BLACK);
+                p.setShadowLayer(dp(2), 0, 0, Color.argb(50, 0, 0, 0));
+                c.drawCircle(kx, getHeight() / 2f, dp(9), p);
             }
         };
+        track.setTag(cv.getDividerRatio());
         trackHolder[0] = track;
-        track.setContentDescription("拖动调整对比线位置");
-        track.setOnTouchListener((v, ev) -> {
-            int action = ev.getActionMasked();
-            if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_MOVE) {
-                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
-                float w = Math.max(1f, track.getWidth());
-                float rel = (ev.getX() - dp(8)) / Math.max(1f, w - dp(16));
-                cv.setDividerRatio(rel);
-                return true;
-            }
-            if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
-                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
-                return true;
-            }
+        track.setOnTouchListener((v, e) -> {
+            float rel = Math.max(0.03f, Math.min(0.97f, e.getX() / Math.max(1, v.getWidth())));
+            v.setTag(rel);
+            v.invalidate();
+            if (cv.isSingleMode()) return true;
+            cv.setDividerRatio(rel);
             return true;
         });
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(32), 1f);
-        tlp.setMargins(dp(4), 0, dp(4), 0);
-        bar.addView(track, tlp);
+        final TextView posTv = tv(Math.round(cv.getDividerRatio() * 100) + "%", 11, SUB, false);
+        posTv.setGravity(Gravity.CENTER);
+        if (!cv.isSingleMode()) {
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(28), 1f);
+            tlp.setMargins(dp(6), 0, dp(6), 0);
+            bar.addView(track, tlp);
+            bar.addView(posTv, new LinearLayout.LayoutParams(dp(32), dp(28)));
+        } else {
+            TextView hintTv = tv("放大后单指拖动调位置", 10, SUB, false);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, dp(28), 1f);
+            hlp.setMargins(dp(6), 0, dp(6), 0);
+            bar.addView(hintTv, hlp);
+        }
 
-        bar.addView(posTv, new LinearLayout.LayoutParams(dp(34), dp(30)));
-
-        final TextView zoomTv = tv("100%", 10, TEXT, true);
+        TextView minus = cleanChip("−", false, v -> cv.stepZoomBy(-0.5f));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        mlp.setMargins(dp(4), 0, 0, 0);
+        bar.addView(minus, mlp);
+        final TextView zoomTv = tv("100%", 11, TEXT, true);
         zoomTv.setGravity(Gravity.CENTER);
+        bar.addView(zoomTv, new LinearLayout.LayoutParams(dp(38), dp(28)));
+        TextView plus = cleanChip("+", false, v -> cv.stepZoomBy(0.5f));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        plp.setMargins(dp(4), 0, dp(4), 0);
+        bar.addView(plus, plp);
+        TextView reset = cleanChip("↺", false, v -> cv.resetCompare());
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        rlp.setMargins(dp(4), 0, 0, 0);
+        bar.addView(reset, rlp);
+        box.addView(bar, new LinearLayout.LayoutParams(-1, dp(28)));
+
+        // 第二行：快捷倍率 1× / 2× / 4× / 8× + 回中
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        TextView zlbl = tv("倍率", 10, SUB, false);
+        LinearLayout.LayoutParams zlp = new LinearLayout.LayoutParams(dp(30), dp(28));
+        row2.addView(zlbl, zlp);
+
+        final float[] presets = {1f, 2f, 4f, 8f};
+        final String[] pnames = {"1×", "2×", "4×", "8×"};
+        final TextView[] pchips = new TextView[4];
+        final boolean[] lastSel = {true, false, false, false};
+        for (int i = 0; i < 4; i++) {
+            final float pv = presets[i];
+            TextView chip = cleanChip(pnames[i], Math.abs(cv.getScale() - pv) < 0.06f, v -> cv.setZoomScale(pv));
+            styleChip(chip, Math.abs(cv.getScale() - pv) < 0.06f);
+            pchips[i] = chip;
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(28), 1f);
+            clp.setMargins(dp(4), 0, 0, 0);
+            row2.addView(chip, clp);
+        }
+        TextView recenter = cleanChip("回中", false, v -> cv.recenterPosition());
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(dp(52), dp(28));
+        rclp.setMargins(dp(8), 0, 0, 0);
+        row2.addView(recenter, rclp);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, dp(28));
+        r2lp.setMargins(0, dp(5), 0, 0);
+        box.addView(row2, r2lp);
 
         cv.setOnCompareChangeListener((divider, scale) -> runOnUiThread(() -> {
             posTv.setText(Math.round(divider * 100) + "%");
             zoomTv.setText(Math.round(scale * 100) + "%");
-            trackHolder[0].postInvalidate();
+            trackHolder[0].setTag(divider);
+            trackHolder[0].invalidate();
+            for (int i = 0; i < 4; i++) {
+                boolean sel = Math.abs(scale - presets[i]) < 0.06f;
+                if (lastSel[i] != sel) { lastSel[i] = sel; styleChip(pchips[i], sel); }
+            }
         }));
-
-        TextView bMinus = tv("−", 15, TEXT, true), bPlus = tv("+", 14, TEXT, true), bReset = tv("↺", 13, TEXT, true);
-        bMinus.setGravity(Gravity.CENTER); bPlus.setGravity(Gravity.CENTER); bReset.setGravity(Gravity.CENTER);
-        zoomTv.setGravity(Gravity.CENTER);
-        bMinus.setOnClickListener(v -> cv.stepZoomBy(-0.5f));
-        bPlus.setOnClickListener(v -> cv.stepZoomBy(0.5f));
-        bReset.setOnClickListener(v -> cv.resetCompare());
-        bar.addView(bMinus, new LinearLayout.LayoutParams(dp(28), dp(30)));
-        bar.addView(zoomTv, new LinearLayout.LayoutParams(dp(36), dp(30)));
-        bar.addView(bPlus, new LinearLayout.LayoutParams(dp(28), dp(30)));
-        bar.addView(bReset, new LinearLayout.LayoutParams(dp(28), dp(30)));
-        return bar;
+        return box;
     }
 
     // ==================== 底部菜单栏长按液态玻璃滑动（兼容点按与直接横滑） ====================
@@ -2747,7 +2790,7 @@ public class MainActivity extends Activity {
     private int comboImportSeq = 0;
     private LinearLayout comboFactorRow, comboFpsRow, comboModeRow, comboDurRow;
     private ProgressBar comboProgress;
-    private ImageView comboPreviewIv;
+    private CompareView comboPreviewCv;
     private Bitmap comboPreviewBmp = null;
     private Uri comboOutputUri = null;
     private LinearLayout comboDoneRow;
@@ -2969,14 +3012,15 @@ public class MainActivity extends Activity {
         rc.addView(comboProgress, pLp);
         comboStatsTv = tv("AI 超分 + 光流补帧一次完成", 11, SUB, false);
         rc.addView(comboStatsTv);
-        comboPreviewIv = new ImageView(this);
-        comboPreviewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        comboPreviewIv.setBackground(bg(Color.BLACK, 12, 0));
-        comboPreviewIv.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(180));
-        ivLp.setMargins(0, dp(8), 0, 0);
-        comboPreviewIv.setLayoutParams(ivLp);
-        rc.addView(comboPreviewIv);
+        comboPreviewCv = new CompareView(this);
+        comboPreviewCv.setSingleMode(true, "超分补帧预览", "超分补帧预览画面 · 支持 1–8× 放大并拖动调位置");
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, dp(188));
+        clp.setMargins(0, dp(8), 0, 0);
+        rc.addView(comboPreviewCv, clp);
+        LinearLayout comboBar = buildCompareBar(comboPreviewCv);
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(-1, -2);
+        cblp.topMargin = dp(6);
+        rc.addView(comboBar, cblp);
 
         comboDoneRow = new LinearLayout(this);
         comboDoneRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2994,7 +3038,7 @@ public class MainActivity extends Activity {
         shareBtn.setOnClickListener(v -> shareOutput(comboOutputUri, "video/mp4"));
         comboDoneRow.addView(playBtn); comboDoneRow.addView(shareBtn);
         rc.addView(comboDoneRow);
-        root.addView(rc);
+        root.addView(rc, 2);
         refreshComboChips();
         updateComboFpsLabel();
         return sv;
@@ -3126,7 +3170,7 @@ public class MainActivity extends Activity {
                     @Override public void onPreview(Bitmap orig, Bitmap sr, Bitmap co, Bitmap cs, int idx, int ow, int oh) {
                         runOnUiThread(() -> {
                             comboPreviewBmp = sr;
-                            if (sr != null) { comboPreviewIv.setImageBitmap(sr); comboPreviewIv.setVisibility(View.VISIBLE); }
+                            comboPreviewBmp = sr; if (sr != null) comboPreviewCv.setSingleBitmap(sr);
                         });
                     }
                     @Override public void onDone(Uri uri, String p, int frames, double sec, double mb) {

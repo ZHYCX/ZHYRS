@@ -950,6 +950,76 @@ struct MacVideoSRView: View {
                     DropZoneView(vm: vm)
                 }
 
+                // 进度与画面（预览框置于素材选择下方，打开即见）
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                        Text(String(format: "%.1f%%", vm.progress)).font(.system(size: 18, weight: .bold)).monospacedDigit()
+                    }
+                    ProgressView(value: vm.progress, total: 100).tint(.accentColor)
+                    HStack {
+                        Text(statsText).font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                        if !vm.outRes.isEmpty && vm.outRes != "-" {
+                            Text("输出：\(vm.outRes)").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+
+                    if !vm.statusBanner.isEmpty {
+                        Text(vm.statusBanner)
+                            .font(.caption).foregroundColor(vm.bannerIsError ? .red : .primary)
+                    }
+
+                    HStack(spacing: 10) {
+                        MacGlassSegBar(
+                            options: [
+                                MacSegOption(id: "p0", title: "滑块对比", value: 0),
+                                MacSegOption(id: "p1", title: "1:1 滑块", value: 1),
+                                MacSegOption(id: "p2", title: "双图并排", value: 2),
+                                MacSegOption(id: "p3", title: "视频预览", value: 3)
+                            ],
+                            selection: Binding(get: { vm.previewMode }, set: { v in withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) { vm.previewMode = v } })
+                        )
+                        .frame(maxWidth: 440)
+                        Spacer()
+                        if vm.desktopOutputURL != nil {
+                            Button("在访达中显示") { vm.revealInFinder() }.buttonStyle(OutlineButtonStyle())
+                            Button("播放视频") { vm.playOutput() }.buttonStyle(PrimaryButtonStyle())
+                        }
+                    }
+
+                    Group {
+                        if vm.previewMode == 0 {
+                            BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分",
+                                                   height: 280, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
+                        } else if vm.previewMode == 1 {
+                            BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 细节 1:1",
+                                                   height: 280, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
+                        } else if vm.previewMode == 2 {
+                            HStack(spacing: 12) {
+                                PreviewImageCard(title: "原图", image: vm.origImage, nearest: false)
+                                PreviewImageCard(title: "超分后（实时）", image: vm.srImage, isActive: vm.isRunning)
+                            }
+                            .frame(minHeight: 280)
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(vm.desktopOutputURL != nil ? "超分成片实时预览（可拖动进度 / 声音播放）" : "原片视频预览（超分完成后自动切换为成片）")
+                                    .font(.caption).foregroundColor(.secondary)
+                                VideoPlayerRepresentable(url: vm.desktopOutputURL ?? vm.inputURL)
+                                    .frame(height: 300)
+                                    .background(Color.black)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                        }
+                    }
+                    .id(vm.previewMode)
+                    .transition(.opacity.combined(with: .scale(scale: 0.99)))
+                    .animation(.easeOut(duration: 0.22), value: vm.previewMode)
+                }
+                .padding(12)
+                .macGlassCard(cornerRadius: 18)
+
                 // 2. 输出分辨率
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
@@ -1089,75 +1159,7 @@ struct MacVideoSRView: View {
                     .macGlassPanel()
                 }
 
-                // 4. 进度与画面
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(vm.stage).font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Spacer()
-                        Text(String(format: "%.1f%%", vm.progress)).font(.system(size: 18, weight: .bold)).monospacedDigit()
-                    }
-                    ProgressView(value: vm.progress, total: 100).tint(.accentColor)
-                    HStack {
-                        Text(statsText).font(.caption).foregroundColor(.secondary)
-                        Spacer()
-                        if !vm.outRes.isEmpty && vm.outRes != "-" {
-                            Text("输出：\(vm.outRes)").font(.caption).foregroundColor(.secondary)
-                        }
-                    }
 
-                    if !vm.statusBanner.isEmpty {
-                        Text(vm.statusBanner)
-                            .font(.caption).foregroundColor(vm.bannerIsError ? .red : .primary)
-                    }
-
-                    HStack(spacing: 10) {
-                        MacGlassSegBar(
-                            options: [
-                                MacSegOption(id: "p0", title: "滑块对比", value: 0),
-                                MacSegOption(id: "p1", title: "1:1 滑块", value: 1),
-                                MacSegOption(id: "p2", title: "双图并排", value: 2),
-                                MacSegOption(id: "p3", title: "视频预览", value: 3)
-                            ],
-                            selection: Binding(get: { vm.previewMode }, set: { v in withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) { vm.previewMode = v } })
-                        )
-                        .frame(maxWidth: 440)
-                        Spacer()
-                        if vm.desktopOutputURL != nil {
-                            Button("在访达中显示") { vm.revealInFinder() }.buttonStyle(OutlineButtonStyle())
-                            Button("播放视频") { vm.playOutput() }.buttonStyle(PrimaryButtonStyle())
-                        }
-                    }
-
-                    Group {
-                        if vm.previewMode == 0 {
-                            BeforeAfterCompareView(orig: vm.origImage, sr: vm.srImage, leftTitle: "原图", rightTitle: "AI 超分",
-                                                   height: 280, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
-                        } else if vm.previewMode == 1 {
-                            BeforeAfterCompareView(orig: vm.cropOrigImage, sr: vm.cropSrImage, leftTitle: "原图 1:1", rightTitle: "AI 细节 1:1",
-                                                   height: 280, initialDivider: testArgVal("-initDivider", 0.5), initialZoom: testArgVal("-initZoom", 1.0))
-                        } else if vm.previewMode == 2 {
-                            HStack(spacing: 12) {
-                                PreviewImageCard(title: "原图", image: vm.origImage, nearest: false)
-                                PreviewImageCard(title: "超分后（实时）", image: vm.srImage, isActive: vm.isRunning)
-                            }
-                            .frame(minHeight: 280)
-                        } else {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(vm.desktopOutputURL != nil ? "超分成片实时预览（可拖动进度 / 声音播放）" : "原片视频预览（超分完成后自动切换为成片）")
-                                    .font(.caption).foregroundColor(.secondary)
-                                VideoPlayerRepresentable(url: vm.desktopOutputURL ?? vm.inputURL)
-                                    .frame(height: 300)
-                                    .background(Color.black)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                        }
-                    }
-                    .id(vm.previewMode)
-                    .transition(.opacity.combined(with: .scale(scale: 0.99)))
-                    .animation(.easeOut(duration: 0.22), value: vm.previewMode)
-                }
-                .padding(12)
-                .macGlassCard(cornerRadius: 18)
 
                 // 可折叠日志
                 VStack(alignment: .leading, spacing: 8) {

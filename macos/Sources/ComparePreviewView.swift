@@ -45,7 +45,7 @@ struct BeforeAfterCompareView: View {
     }
 
     private func handleDragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 1)
+        DragGesture(minimumDistance: 3)
             .onChanged { val in
                 if handleStartDivider == nil { handleStartDivider = divider }
                 let base = handleStartDivider ?? 0.5
@@ -70,16 +70,64 @@ struct BeforeAfterCompareView: View {
                 zoomBar
             }
             .padding(.horizontal, 2)
+
+            presetBar
         }
+    }
+
+    private var presetBar: some View {
+        HStack(spacing: 7) {
+            Text("倍率").font(.caption2).foregroundColor(.secondary)
+            ForEach([1.0, 2.0, 4.0, 8.0], id: \.self) { p in
+                let sel = abs(scale - p) < 0.06
+                Button { setZoomScale(p) } label: {
+                    Text("\(Int(p))×").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        .foregroundColor(sel ? Color(nsColor: .windowBackgroundColor) : .primary)
+                        .frame(minWidth: 34)
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(Capsule().fill(sel ? Color.primary : Color.primary.opacity(0.07)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            Button("回中") { recenterOnly() }
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.primary)
+                .buttonStyle(.plain)
+                .padding(.horizontal, 11).padding(.vertical, 4)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                .contentShape(Capsule())
+            Spacer(minLength: 4)
+            Text("放大后拖动调位置 · 双击指向放大 · 滚轮缩放最高 8×").font(.caption2).foregroundColor(.secondary).lineLimit(1)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func setZoomScale(_ target: CGFloat) {
+        let next = min(8.0, max(1.0, target))
+        withAnimation(springAnim) {
+            scale = next
+            offset = clampedOffset(next <= 1.01 ? .zero : offset, in: viewSize, at: next)
+        }
+    }
+
+    private func recenterOnly() {
+        withAnimation(springAnim) { offset = .zero }
     }
 
     private func stageView(in sz: CGSize) -> some View {
         let w = max(1, sz.width), h = max(1, sz.height)
         return ZStack {
             Color.black
-            layerView(image: sr, placeholder: "超分画面将在此实时显示", in: sz)
+            layerView(image: sr, placeholder: nil, in: sz)
             layerView(image: orig, placeholder: nil, in: sz)
                 .mask(alignment: .leading) { Rectangle().frame(width: max(0, min(w, w * divider))) }
+            if sr == nil {
+                Text("超分画面将在此实时显示").font(.caption).foregroundColor(.gray)
+                    .frame(width: w / 2, height: h)
+                    .position(x: w * 0.75, y: h / 2)
+                    .allowsHitTesting(false)
+            }
 
             Rectangle().fill(Color.white.opacity(0.96)).frame(width: 2, height: h)
                 .shadow(color: .black.opacity(0.45), radius: 2)
@@ -100,17 +148,26 @@ struct BeforeAfterCompareView: View {
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .simultaneousGesture(dragGesture(in: sz))
         .simultaneousGesture(magnifyGesture(in: sz))
-        .onTapGesture(count: 2) {
-            withAnimation(springAnim) {
-                if scale > 1.05 { scale = 1.0; offset = .zero }
-                else { scale = 2.5; offset = clampedOffset(.zero, in: sz, at: 2.5) }
-            }
-        }
+        .simultaneousGesture(
+            SpatialTapGesture(count: 2)
+                .onEnded { val in
+                    withAnimation(springAnim) {
+                        if scale > 1.05 { scale = 1.0; offset = .zero }
+                        else {
+                            let ns: CGFloat = 2.5
+                            let r = ns / max(1.0, scale)
+                            let dx = val.location.x - w / 2, dy = val.location.y - h / 2
+                            offset = clampedOffset(CGSize(width: dx * (1 - r) + offset.width * r, height: dy * (1 - r) + offset.height * r), in: viewSize, at: ns)
+                            scale = ns
+                        }
+                    }
+                }
+        )
         .onAppear { viewSize = sz }
         .onChange(of: sz) { ns in viewSize = ns; offset = clampedOffset(offset, in: ns, at: scale) }
         .onChange(of: scale) { ns in offset = clampedOffset(offset, in: viewSize, at: ns) }
         .background(MouseWheelZoomView { delta in
-            stepZoom(delta > 0 ? 0.2 : -0.2)
+            stepZoom(delta > 0 ? 0.25 : -0.25)
         })
     }
 
@@ -162,7 +219,7 @@ struct BeforeAfterCompareView: View {
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 1)
+        DragGesture(minimumDistance: 3)
             .onChanged { val in
                 if scale > 1.01 {
                     if dragStartOffset == nil { dragStartOffset = offset }
