@@ -450,6 +450,8 @@ final class MacPythonTaskRunner: ObservableObject {
     private var lastResTag: String = ""
     private var lastPreviewApplyTime: CFAbsoluteTime = 0
     private var keepTempInput: URL? = nil
+    private var lastActivityAt = Date()
+    private var activityWatchdog: DispatchSourceTimer? = nil
 
     private static let qaLogPath: String? = {
         let a = ProcessInfo.processInfo.arguments
@@ -485,16 +487,52 @@ final class MacPythonTaskRunner: ObservableObject {
         DispatchQueue.main.async { self.banner = text; self.bannerIsError = isError }
     }
 
+    private func startActivityWatchdog() {
+        stopActivityWatchdog()
+        lastActivityAt = Date()
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.isRunning && !self.processExited
+            let idleSec = Date().timeIntervalSince(self.lastActivityAt)
+            self.lock.unlock()
+            if active && idleSec > 150.0 {
+                self.stopActivityWatchdog()
+                self.appendLog("稳定性看门狗：子进程超过 150 秒无任何进展输出，已自动终止防止永久卡死（可重试或开启稳定 CPU 模式）")
+                self.lock.lock()
+                let p = self.process
+                self.lock.unlock()
+                if let p, p.isRunning {
+                    let pid = p.processIdentifier
+                    p.terminate()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak p] in
+                        if let p, p.isRunning { kill(pid, SIGKILL) }
+                    }
+                }
+            }
+        }
+        t.resume()
+        activityWatchdog = t
+    }
+
+    private func stopActivityWatchdog() {
+        activityWatchdog?.cancel()
+        activityWatchdog = nil
+    }
+
     func cancel() {
         guard isRunning else { return }
         cancelledByUser = true
+        stopActivityWatchdog()
         appendLog("用户请求取消任务，正在终止子进程…")
         stage = "正在停止…"
         if let p = process {
             p.terminate()
             let pid = p.processIdentifier
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) {
-                kill(pid, SIGKILL)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak p] in
+                if let p, p.isRunning { kill(pid, SIGKILL) }
             }
         }
     }
@@ -504,6 +542,7 @@ final class MacPythonTaskRunner: ObservableObject {
         cancelledByUser = false; didReceiveDone = false; processExited = false
         stdoutEOF = false; stderrEOF = false; finalExitCode = 0
         stdoutBuffer = Data(); stderrBuffer = Data()
+        lastActivityAt = Date()
         progress = 0; eta = 0; fps = 0; elapsed = 0; outputURL = nil
         origImage = nil; srImage = nil; outRes = ""
         banner = ""; logs = []
@@ -558,7 +597,9 @@ final class MacPythonTaskRunner: ObservableObject {
             self.lock.lock()
             defer { self.lock.unlock() }
             if data.isEmpty { self.stdoutEOF = true; self.finishIfReady(); return }
+            self.lastActivityAt = Date()
             self.stdoutBuffer.append(data)
+            if self.stdoutBuffer.count > 4_194_304 { self.stdoutBuffer.removeFirst(self.stdoutBuffer.count - 1_048_576) }
             while let range = self.stdoutBuffer.range(of: Data([0x0A])) {
                 let lineData = self.stdoutBuffer.subdata(in: 0..<range.lowerBound)
                 self.stdoutBuffer.removeSubrange(0...range.lowerBound)
@@ -572,6 +613,8 @@ final class MacPythonTaskRunner: ObservableObject {
             defer { self.lock.unlock() }
             if data.isEmpty { self.stderrEOF = true; self.finishIfReady(); return }
             self.stderrBuffer.append(data)
+            self.lastActivityAt = Date()
+            if self.stderrBuffer.count > 4_194_304 { self.stderrBuffer.removeFirst(self.stderrBuffer.count - 1_048_576) }
             while let range = self.stderrBuffer.range(of: Data([0x0A])) {
                 let lineData = self.stderrBuffer.subdata(in: 0..<range.lowerBound)
                 self.stderrBuffer.removeSubrange(0...range.lowerBound)
@@ -591,6 +634,7 @@ final class MacPythonTaskRunner: ObservableObject {
         }
         do {
             try p.run()
+            startActivityWatchdog()
             appendLog("Python 引擎进程已启动 (PID: \(p.processIdentifier))，ffmpeg：\(MacEngineSupport.resolveFFmpeg())")
         } catch {
             isRunning = false
@@ -603,6 +647,7 @@ final class MacPythonTaskRunner: ObservableObject {
         DispatchQueue.main.async {
             guard self.isRunning else { return }
             self.isRunning = false
+            self.stopActivityWatchdog()
             self.outPipeRef?.fileHandleForReading.readabilityHandler = nil
             self.errPipeRef?.fileHandleForReading.readabilityHandler = nil
             self.outPipeRef = nil; self.errPipeRef = nil; self.process = nil

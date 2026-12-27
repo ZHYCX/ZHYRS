@@ -267,6 +267,7 @@ final class FrameInterpolator {
             }
             let smallA = makeSmallBuf(), smallB = makeSmallBuf()
             let flowQueue = DispatchQueue(label: "zhyrs.vision.flow")
+            var flowBroken = false
             func fillSmall(_ src: CVPixelBuffer, into dst: CVPixelBuffer) {
                 CVPixelBufferLockBaseAddress(src, .readOnly)
                 CVPixelBufferLockBaseAddress(dst, [])
@@ -295,27 +296,34 @@ final class FrameInterpolator {
                 return sum / Float(12 * 16 * 3)
             }
             func estimateFlow(_ pA: CVPixelBuffer, _ pB: CVPixelBuffer) -> ([Float], Int, Int)? {
-                let res = zhyrsRunWithTimeout(seconds: 20.0, queue: flowQueue) { () -> ([Float], Int, Int)? in
-                    let req = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: pB, options: [:])
-                    req.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
-                    req.computationAccuracy = flowAccuracy
-                    let handler = VNImageRequestHandler(cvPixelBuffer: pA, options: [:])
-                    do { try handler.perform([req]) } catch { return nil }
-                    guard let fp = req.results?.first?.pixelBuffer else { return nil }
-                    CVPixelBufferLockBaseAddress(fp, .readOnly)
-                    defer { CVPixelBufferUnlockBaseAddress(fp, .readOnly) }
-                    let fw = CVPixelBufferGetWidth(fp), fh = CVPixelBufferGetHeight(fp)
-                    guard fw > 0, fh > 0, let base = CVPixelBufferGetBaseAddress(fp) else { return nil }
-                    let bpr = CVPixelBufferGetBytesPerRow(fp)
-                    var tmp = [Float](repeating: 0, count: fw * fh * 2)
-                    tmp.withUnsafeMutableBufferPointer { dst in
-                        if let d = dst.baseAddress {
-                            for row in 0..<fh { memcpy(d + row * fw * 2, base.assumingMemoryBound(to: UInt8.self) + row * bpr, fw * 2 * MemoryLayout<Float>.size) }
+                if flowBroken { return nil }
+                let res = zhyrsRunWithTimeout(seconds: 12.0, queue: flowQueue) { () -> ([Float], Int, Int)? in
+                    autoreleasepool {
+                        let req = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: pB, options: [:])
+                        req.outputPixelFormat = kCVPixelFormatType_TwoComponent32Float
+                        req.computationAccuracy = flowAccuracy
+                        let handler = VNImageRequestHandler(cvPixelBuffer: pA, options: [:])
+                        do { try handler.perform([req]) } catch { return nil }
+                        guard let fp = req.results?.first?.pixelBuffer else { return nil }
+                        CVPixelBufferLockBaseAddress(fp, .readOnly)
+                        defer { CVPixelBufferUnlockBaseAddress(fp, .readOnly) }
+                        let fw = CVPixelBufferGetWidth(fp), fh = CVPixelBufferGetHeight(fp)
+                        guard fw > 0, fh > 0, let base = CVPixelBufferGetBaseAddress(fp) else { return nil }
+                        let bpr = CVPixelBufferGetBytesPerRow(fp)
+                        var tmp = [Float](repeating: 0, count: fw * fh * 2)
+                        tmp.withUnsafeMutableBufferPointer { dst in
+                            if let d = dst.baseAddress {
+                                for row in 0..<fh { memcpy(d + row * fw * 2, base.assumingMemoryBound(to: UInt8.self) + row * bpr, fw * 2 * MemoryLayout<Float>.size) }
+                            }
                         }
+                        return (tmp, fw, fh)
                     }
-                    return (tmp, fw, fh)
                 }
-                if res.timedOut { return nil }
+                if res.timedOut {
+                    // 光流队列一旦挂死即熔断，后续所有帧直接走平滑插值，绝不每帧再白等 12 秒造成龟速假死
+                    flowBroken = true
+                    return nil
+                }
                 return res.value ?? nil
             }
 
@@ -419,8 +427,13 @@ final class FrameInterpolator {
             let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
             aReader.add(aOut)
             if aReader.startReading() {
+                let audioLoopDeadline = Date().addingTimeInterval(25)
                 while aReader.status == .reading && !cancelled {
                     if writer.status != .writing { break }
+                    if Date() > audioLoopDeadline {
+                        onLog("[音频] 音轨读取耗时过长，已停止继续读取音轨以优先保证成片完整输出")
+                        break
+                    }
                     let shouldBreak: Bool = autoreleasepool {
                         guard let s = aOut.copyNextSampleBuffer() else { return true }
                         if sessionStarted && CMSampleBufferGetPresentationTimeStamp(s) < sessionStartPTS { return false }
@@ -643,15 +656,18 @@ enum ZHYRSFinalMux {
                 }
             }
         }
-        try? fm.removeItem(at: videoPart)
         if expStatus == .completed, fm.fileExists(atPath: output.path),
            ((try? fm.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0) > 0 {
+            // 只有确认音画合成后的成片已成功落盘，才删除临时纯视频文件
+            try? fm.removeItem(at: videoPart)
             return
         }
-        // Passthrough 对个别非标准音轨不兼容：无损把纯画面 MP4 落盘，避免整段计算白跑
+        // Passthrough 对个别非标准音轨不兼容或超时：保留纯画面 MP4 落盘，避免整段计算白跑
         try? fm.removeItem(at: output)
         if fm.fileExists(atPath: videoPart.path) {
             try fm.moveItem(at: videoPart, to: output)
+        } else if !fm.fileExists(atPath: output.path) {
+            throw FrameInterpError.writerFailed("音轨合并未完成且临时纯视频文件缺失，已拒绝返回不存在的输出")
         }
     }
 }

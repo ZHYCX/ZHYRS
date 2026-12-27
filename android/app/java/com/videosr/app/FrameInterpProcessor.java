@@ -53,13 +53,16 @@ public class FrameInterpProcessor {
 
         void pump(boolean block) throws Exception {
             long pumpStart = System.currentTimeMillis();
+            int burst = 0;
             while (!finished) {
+                if (cancelFlag) throw new Exception("已取消补帧");
                 if (block && System.currentTimeMillis() - pumpStart > 20000) {
                     throw new Exception("补帧编码器缓冲等待超时");
                 }
                 int idx = encoder.dequeueOutputBuffer(info, block ? 20000 : 0);
                 if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!block) break;
+                    if (System.currentTimeMillis() - pumpStart > 20000) throw new Exception("补帧编码器缓冲等待超时");
                     continue;
                 }
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -78,7 +81,7 @@ public class FrameInterpProcessor {
                 boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 encoder.releaseOutputBuffer(idx, false);
                 if (eos) { finished = true; break; }
-                if (!block) continue;
+                if (!block && ++burst >= 32) break;
             }
         }
 
@@ -98,6 +101,7 @@ public class FrameInterpProcessor {
         EncPump pump = null;
         MediaExtractor extractor = new MediaExtractor();
         File outFile = null;
+        boolean interpDelivered = false;
         try {
             cb.onLog("正在读取视频信息…");
             extractor.setDataSource(inputFile.getAbsolutePath());
@@ -142,15 +146,9 @@ public class FrameInterpProcessor {
             outFile = new File(ctx.getCacheDir(), "interp_" + System.currentTimeMillis() + ".mp4");
             int encFpsInt = Math.max(15, Math.min(120, (int) Math.round(outFps))); // 编码器提示上限120，成片帧率由真实PTS驱动
             int bitrate = (int) Math.min(45_000_000L, Math.max(6_000_000L, (long) (outW * (double) outH * encFpsInt * 0.14)));
-            MediaFormat ef = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH);
-            ef.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            ef.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            ef.setInteger(MediaFormat.KEY_FRAME_RATE, encFpsInt);
-            ef.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            encoder.configure(ef, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            gl = new GlEncoderSurface(encoder.createInputSurface(), outW, outH);
-            encoder.start();
+            VideoProcessor.EncoderPair ep = VideoProcessor.startSurfaceEncoder(outW, outH, outFps > 120 ? 120 : Math.max(1, (int) Math.round(outFps)), bitrate, encFpsInt, cb);
+            encoder = ep.enc;
+            gl = new GlEncoderSurface(ep.surf, outW, outH);
             pump = new EncPump(encoder, new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4));
 
             reader = ImageReader.newInstance(codedW, codedH, android.graphics.ImageFormat.YUV_420_888, 4);
@@ -166,18 +164,25 @@ public class FrameInterpProcessor {
             double nextT = 0;
             long lastDrawnNs = -1, lastDrawnPtsUs = 0;
             long eosSentAtMs = 0;
+            long lastOutBeatMs = System.currentTimeMillis();
+
 
             while (!pump.finished) {
                 if (eosSent) {
                     if (eosSentAtMs == 0) eosSentAtMs = System.currentTimeMillis();
-                    else if (System.currentTimeMillis() - eosSentAtMs > 45000) {
-                        throw new Exception("补帧编码器收尾超时（45 秒未收到结束标记），已自动中止");
+                    else if (System.currentTimeMillis() - eosSentAtMs > 25000) {
+                        throw new Exception("补帧编码器收尾超时（25 秒未收到结束标记），已自动中止");
                     }
                 }
-                if (cancelFlag) { cb.onError("已取消补帧"); return; }
+                if (cancelFlag) throw new InterruptedException("已取消补帧");
+                long nowMs = System.currentTimeMillis();
+                // 全局无进展截止线：首帧前 45s（含初始化预热），稳态 30s（Java 运动估计大单帧亦有余量）
+                if (nowMs - lastOutBeatMs > (outFrames == 0 ? 45000L : 30000L)) {
+                    throw new Exception("补帧流水线超过 " + (outFrames == 0 ? 45 : 30) + " 秒无新帧产出，已自动中止防卡死");
+                }
 
                 if (!inputDone) {
-                    int inIdx = decoder.dequeueInputBuffer(2000);
+                    int inIdx = decoder.dequeueInputBuffer(50);
                     if (inIdx >= 0) {
                         ByteBuffer b = decoder.getInputBuffer(inIdx);
                         b.clear();
@@ -193,11 +198,12 @@ public class FrameInterpProcessor {
                     }
                 }
 
-                int outIdx = decoder.dequeueOutputBuffer(decInfo, 10000);
+                int outIdx = decoder.dequeueOutputBuffer(decInfo, 200_000);
                 if (outIdx >= 0) {
                     boolean eos = (decInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     if (decInfo.size > 0) {
                         decoder.releaseOutputBuffer(outIdx, true);
+                        lastOutBeatMs = System.currentTimeMillis();
                         Image img = null;
                         for (int r = 0; r < 20 && img == null; r++) { img = reader.acquireLatestImage(); if (img == null) Thread.sleep(5); }
                         if (img != null) {
@@ -314,11 +320,12 @@ public class FrameInterpProcessor {
             Uri collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
             Uri item = ctx.getContentResolver().insert(collection, v);
             if (item == null) throw new Exception("创建相册记录失败");
-            OutputStream out = ctx.getContentResolver().openOutputStream(item, "w");
-            FileInputStream in = new FileInputStream(outFile);
-            byte[] buf = new byte[262144]; int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            in.close(); out.close();
+            try (OutputStream out = ctx.getContentResolver().openOutputStream(item, "w");
+                 FileInputStream in = new FileInputStream(outFile)) {
+                if (out == null) throw new Exception("无法写入相册文件");
+                byte[] buf = new byte[262144]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues d = new ContentValues(); d.put(MediaStore.Video.Media.IS_PENDING, 0);
                 ctx.getContentResolver().update(item, d, null, null);
@@ -327,17 +334,19 @@ public class FrameInterpProcessor {
             outFile.delete();
             double elapsed = (System.currentTimeMillis() - tStart) / 1000.0;
             cb.onLog("全部完成！已保存到相册 Movies/VideoSR：" + fileName);
+            interpDelivered = true;
             cb.onDone(item, "Movies/VideoSR/" + fileName, outFrames, elapsed, sizeMB);
         } catch (Throwable e) {
             Log.e("VideoSRApp", "补帧异常", e);
             cb.onError(e.getMessage() != null ? e.getMessage() : e.toString());
         } finally {
+            try { if (gl != null) gl.release(); } catch (Exception ignored) {}
             try { if (decoder != null) decoder.release(); } catch (Exception ignored) {}
             try { if (encoder != null) encoder.release(); } catch (Exception ignored) {}
             try { if (reader != null) reader.close(); } catch (Exception ignored) {}
-            try { if (gl != null) gl.release(); } catch (Exception ignored) {}
             try { if (pump != null) pump.stopMuxer(); } catch (Exception ignored) {}
             try { extractor.release(); } catch (Exception ignored) {}
+            try { if (!interpDelivered && outFile != null && outFile.exists()) outFile.delete(); } catch (Exception ignored) {}
         }
     }
 

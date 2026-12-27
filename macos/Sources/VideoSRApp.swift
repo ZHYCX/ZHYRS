@@ -343,6 +343,8 @@ final class VideoSRViewModel: ObservableObject {
     private var lastPreviewApplyTime: CFAbsoluteTime = 0
     private var pendingPreview: [String: Any]? = nil
     private let lock = NSLock()
+    private var lastActivityAt = Date()
+    private var activityWatchdog: DispatchSourceTimer? = nil
     private var processExited = false
     private var stdoutEOF = false
     private var stderrEOF = false
@@ -500,6 +502,7 @@ final class VideoSRViewModel: ObservableObject {
         finalExitCode = 0
         stdoutBuffer = Data()
         stderrBuffer = Data()
+        lastActivityAt = Date()
         desktopOutputURL = nil
         statusBanner = ""
         progress = 0
@@ -587,7 +590,9 @@ final class VideoSRViewModel: ObservableObject {
                 self.finishIfReady()
                 return
             }
+            self.lastActivityAt = Date()
             self.stdoutBuffer.append(data)
+            if self.stdoutBuffer.count > 4_194_304 { self.stdoutBuffer.removeFirst(self.stdoutBuffer.count - 1_048_576) }
             while let range = self.stdoutBuffer.range(of: Data([0x0A])) {
                 let lineData = self.stdoutBuffer.subdata(in: 0..<range.lowerBound)
                 self.stdoutBuffer.removeSubrange(0...range.lowerBound)
@@ -608,6 +613,8 @@ final class VideoSRViewModel: ObservableObject {
                 return
             }
             self.stderrBuffer.append(data)
+            self.lastActivityAt = Date()
+            if self.stderrBuffer.count > 4_194_304 { self.stderrBuffer.removeFirst(self.stderrBuffer.count - 1_048_576) }
             while let range = self.stderrBuffer.range(of: Data([0x0A])) {
                 let lineData = self.stderrBuffer.subdata(in: 0..<range.lowerBound)
                 self.stderrBuffer.removeSubrange(0...range.lowerBound)
@@ -635,6 +642,7 @@ final class VideoSRViewModel: ObservableObject {
 
         do {
             try p.run()
+            startActivityWatchdog()
             appendLog("Python 推理进程已启动 (PID: \(p.processIdentifier))，设备：\(UserDefaults.standard.bool(forKey: "mac_cpu_only") ? "稳定 CPU 模式" : "Apple 神经网络引擎 (CoreML ANE)")，ffmpeg：\(ffmpegPath)")
         } catch {
             isRunning = false
@@ -648,6 +656,7 @@ final class VideoSRViewModel: ObservableObject {
         DispatchQueue.main.async {
             guard self.isRunning else { return }
             self.isRunning = false
+            self.stopActivityWatchdog()
             self.outPipeRef?.fileHandleForReading.readabilityHandler = nil
             self.errPipeRef?.fileHandleForReading.readabilityHandler = nil
             self.outPipeRef = nil
@@ -666,15 +675,51 @@ final class VideoSRViewModel: ObservableObject {
         }
     }
 
+    private func startActivityWatchdog() {
+        stopActivityWatchdog()
+        lastActivityAt = Date()
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.isRunning && !self.processExited
+            let idleSec = Date().timeIntervalSince(self.lastActivityAt)
+            self.lock.unlock()
+            if active && idleSec > 150.0 {
+                self.stopActivityWatchdog()
+                self.appendLog("稳定性看门狗：子进程超过 150 秒无任何进展输出，已自动终止防止永久卡死（可重试或开启稳定 CPU 模式）")
+                self.lock.lock()
+                let p = self.process
+                self.lock.unlock()
+                if let p, p.isRunning {
+                    let pid = p.processIdentifier
+                    p.terminate()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak p] in
+                        if let p, p.isRunning { kill(pid, SIGKILL) }
+                    }
+                }
+            }
+        }
+        t.resume()
+        activityWatchdog = t
+    }
+
+    private func stopActivityWatchdog() {
+        activityWatchdog?.cancel()
+        activityWatchdog = nil
+    }
+
     func cancel() {
         guard isRunning else { return }
         cancelledByUser = true
+        stopActivityWatchdog()
         appendLog("用户请求取消任务，正在终止子进程…")
-        process?.terminate()
-        // 同时杀掉孙进程（python 内部 SIGTERM 会清理 ffmpeg）
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            if let p = self?.process, p.isRunning {
-                kill(p.processIdentifier, SIGKILL)
+        if let p = process {
+            let pid = p.processIdentifier
+            p.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak p] in
+                if let p, p.isRunning { kill(pid, SIGKILL) }
             }
         }
     }

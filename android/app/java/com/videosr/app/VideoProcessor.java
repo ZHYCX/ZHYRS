@@ -247,10 +247,80 @@ public class VideoProcessor {
         try { new File(ctx.getFilesDir(), "task_running.flag").delete(); } catch (Exception ignored) {}
     }
 
+    // ---- 编码器回退链（不改变用户设定的输出宽高；默认编码器打不开时换本机其他支持该尺寸的 AVC Surface 编码器） ----
+    static class EncoderPair {
+        MediaCodec enc;
+        Surface surf;
+        EncoderPair(MediaCodec e, Surface s) { enc = e; surf = s; }
+    }
+
+    private static MediaFormat makeEncFormat(int outW, int outH, int fps, int bitrate, int maxFpsHint) {
+        MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH);
+        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        return f;
+    }
+
+    static EncoderPair startSurfaceEncoder(int outW, int outH, int fps, int bitrate, int encFpsForFormat, Callback cb) throws Exception {
+        java.util.List<String> candidates = new java.util.ArrayList<>();
+        candidates.add(null); // 系统默认编码器
+        try {
+            android.media.MediaCodecList list = new android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS);
+            // 先备选其他硬编，再备选软件编码器（参照编码器回退链：同类硬件优先，不同实现兜底）
+            for (int pass = 0; pass < 2; pass++) {
+                for (android.media.MediaCodecInfo info : list.getCodecInfos()) {
+                    if (!info.isEncoder()) continue;
+                    boolean soft = info.getName().startsWith("OMX.google.") || info.getName().startsWith("c2.android.");
+                    if ((pass == 0 && soft) || (pass == 1 && !soft)) continue;
+                    boolean hasAvc = false;
+                    for (String t : info.getSupportedTypes()) {
+                        if (MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(t)) { hasAvc = true; break; }
+                    }
+                    if (!hasAvc) continue;
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                        if (!java.util.Arrays.asList(caps.colorFormats).contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue;
+                        MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                        if (vc != null && !vc.isSizeSupported(outW, outH)) continue;
+                        String nm = info.getName();
+                        if (!candidates.contains(nm)) candidates.add(nm);
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+
+        Exception lastErr = null;
+        for (int i = 0; i < candidates.size(); i++) {
+            String name = candidates.get(i);
+            MediaCodec enc = null;
+            Surface surf = null;
+            try {
+                enc = (name == null) ? MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                                     : MediaCodec.createByCodecName(name);
+                MediaFormat fmt = makeEncFormat(outW, outH, encFpsForFormat, bitrate, fps);
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                surf = enc.createInputSurface();
+                enc.start();
+                if (i > 0 && cb != null) {
+                    cb.onLog("编码保护：默认编码器初始化不可用，已自动切换编码器（" + enc.getName() + "）继续，输出分辨率不变");
+                }
+                return new EncoderPair(enc, surf);
+            } catch (Exception e) {
+                lastErr = e;
+                try { if (surf != null) surf.release(); } catch (Exception ignored) {}
+                try { if (enc != null) { enc.reset(); enc.release(); } } catch (Exception ignored) {}
+            }
+        }
+        throw new Exception("无法初始化视频编码器（" + outW + "×" + outH + "）：" + (lastErr != null ? lastErr.getMessage() : "无可用编码器"));
+    }
+
     public static void run(Context ctx, File inputFile, String displayBaseName,
                            String modelBase, int scale, double maxDurationSec,
                            int targetShortEdge, float softening, Callback cb) {
         runningCancel = false;
+        EngineGuards.AppCtx.set(ctx);
         writeFlag(ctx);
         long tStart = System.currentTimeMillis();
         MediaCodec decoder = null;
@@ -261,6 +331,9 @@ public class VideoProcessor {
         MediaMuxer muxer = null;
         GlEncoderSurface glSurface = null;
         boolean muxerStarted = false;
+        boolean muxerStoppedCleanly = false;
+        boolean completedOk = false;
+        File outFileRef = null;
         int videoTrack = -1;
         int audioTrack = -1;
 
@@ -362,29 +435,30 @@ public class VideoProcessor {
             boolean isEmu = Build.FINGERPRINT.contains("generic") || Build.FINGERPRINT.contains("emulator")
                     || Build.MODEL.contains("Emulator") || Build.HARDWARE.contains("ranchu") || Build.HARDWARE.contains("goldfish");
             boolean useGpu = !isEmu && !forceCpu;
+            boolean gpuRecovered = useGpu && EngineGuards.GpuWatch.recover(SRNative.runWatchTagFor(modelFiles[1].getAbsolutePath()));
+            if (gpuRecovered) {
+                useGpu = false;
+                cb.onLog("稳定保护：检测到该模型上次 GPU 推理长时间未正常结束，本次自动使用稳定 CPU 完成（不更改你的加速设置开关）");
+            }
             String inputName = "auto";
-            cb.onLog("推理设备策略：" + (isEmu ? "检测到模拟器，使用 CPU 多线程避免虚拟显卡兼容问题" : (forceCpu ? "稳定 CPU 模式" : "真机启用 Vulkan GPU 加速（256 瓦片低显存）")));
+            cb.onLog("推理设备策略：" + (isEmu ? "检测到模拟器，使用 CPU 多线程避免虚拟显卡兼容问题" : (forceCpu ? "稳定 CPU 模式" : (gpuRecovered ? "GPU 异常保护回退 CPU" : "真机启用 Vulkan GPU 加速（动态低显存瓦片）"))));
             String backend = SRNative.initModel(
                     modelFiles[0].getAbsolutePath(),
                     modelFiles[1].getAbsolutePath(),
                     useGpu, inputName, scale);
             if (backend == null) throw new Exception("AI 模型加载失败");
-            cb.onLog("AI 模型就绪！推理后端：" + backend + "，采用 256×256 瓦片逐块超分（低内存占用）");
+            long usableMem = EngineGuards.MemGuard.usableBytes(ctx, true);
+            int tileCap = EngineGuards.MemGuard.tileLimit(scale, usableMem);
+            SRNative.setTileLimit(tileCap);
+            cb.onLog("AI 模型就绪！推理后端：" + backend + "，采用 " + tileCap + "×" + tileCap + " 动态瓦片逐块超分（低内存占用）");
 
-            // 配置编码器（OpenGL Surface 输入）
+            // 配置编码器（OpenGL Surface 输入，带回退链）
             File outFile = new File(ctx.getCacheDir(), "output_" + System.currentTimeMillis() + ".mp4");
+            outFileRef = outFile;
             int bitrate = (int) Math.min(50_000_000L, Math.max(6_000_000L, (long) (outW * (double) outH * fps * 0.15)));
-            MediaFormat encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH);
-            encFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            encFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            encFormat.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-            encFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            Surface encInput = encoder.createInputSurface();
-            glSurface = new GlEncoderSurface(encInput, outW, outH);
-            encoder.start();
+            EncoderPair ep = startSurfaceEncoder(outW, outH, fps, bitrate, fps, cb);
+            encoder = ep.enc;
+            glSurface = new GlEncoderSurface(ep.surf, outW, outH);
 
             muxer = new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
 
@@ -403,36 +477,49 @@ public class VideoProcessor {
             boolean encoderDone = false;
             boolean eosSignaled = false;
             int frames = 0;
+            int writtenVideoSamples = 0;
+            long lastPipelineBeatMs = System.currentTimeMillis();
+            EngineGuards.CodecDeadline deadline = new EngineGuards.CodecDeadline(lastPipelineBeatMs);
             long maxFramesLimit = maxDurationSec > 0 ? (long) Math.ceil(effDurSec * fps) + 1 : Long.MAX_VALUE;
 
             while (!encoderDone) {
                 if (runningCancel) throw new CancelException();
+                long nowLoop = System.currentTimeMillis();
+                try {
+                    // 首帧 30s / 后续 20s 无产出（含单帧推理与解码），排空阶段 20s 截止
+                    deadline.check(runningCancel, nowLoop, "视频超分流水线");
+                } catch (InterruptedException ice) {
+                    throw new CancelException();
+                }
 
-                // 1) 喂解码输入
+                // 1) 喂解码输入（50ms 短等待，不在输入缓冲上阻塞数秒导致编码器无人排空）
                 if (!inputDone) {
-                    int inIdx = decoder.dequeueInputBuffer(5000);
+                    int inIdx = decoder.dequeueInputBuffer(50);
                     if (inIdx >= 0) {
                         ByteBuffer inBuf = decoder.getInputBuffer(inIdx);
                         inBuf.clear();
                         int n = extractor.readSampleData(inBuf, 0);
-                        if (n < 0 || extractor.getSampleTime() > maxTimeUs) {
+                        long sampleT = extractor.getSampleTime();
+                        if (n < 0 || sampleT > maxTimeUs || sampleT < 0) {
                             decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inputDone = true;
+                            deadline.onEndInput(System.currentTimeMillis());
                         } else {
-                            decoder.queueInputBuffer(inIdx, 0, n, extractor.getSampleTime(), 0);
+                            decoder.queueInputBuffer(inIdx, 0, n, sampleT, 0);
                             extractor.advance();
                         }
                     }
                 }
 
-                // 2) 收解码输出并推理
-                int outIdx = decoder.dequeueOutputBuffer(decInfo, 5000);
+                // 2) 收解码输出并推理（200ms 短轮询，每轮都回去排空编码器与响应取消）
+                int outIdx = decoder.dequeueOutputBuffer(decInfo, 200_000);
                 if (outIdx >= 0) {
                     boolean isEos = (decInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     if (decInfo.size > 0) {
                         decoder.releaseOutputBuffer(outIdx, true);
                         Image img = null;
                         for (int retry = 0; retry < 20; retry++) {
+                            if (runningCancel) { throw new CancelException(); }
                             img = reader.acquireLatestImage();
                             if (img != null) break;
                             Thread.sleep(5);
@@ -458,6 +545,14 @@ public class VideoProcessor {
                             byte[] srRgb = SRNative.processVideoFrame(rgb, frameW, frameH, modelW, modelH, outW, outH, softening);
                             long frameMs = System.currentTimeMillis() - tF;
                             if (srRgb == null) throw new Exception("第 " + (frames + 1) + " 帧 AI 推理返回空");
+                            lastPipelineBeatMs = System.currentTimeMillis();
+                            deadline.onProgress(lastPipelineBeatMs);
+
+                            // 帧间动态调整内部瓦片上限（缩小立即生效，内存宽裕也不中途改变当前帧分块）
+                            if (frames % 15 == 0) {
+                                int newCap = EngineGuards.MemGuard.tileLimit(scale, EngineGuards.MemGuard.usableBytes(ctx, false));
+                                SRNative.setTileLimit(newCap);
+                            }
 
                             frames++;
                             long ptsNs = (long) (frames * 1_000_000_000.0 / fps);
@@ -505,7 +600,8 @@ public class VideoProcessor {
                     if (isEos) decoderEos = true;
                 }
 
-                // 3) 排空编码器输出到 muxer
+                // 3) 排空编码器输出到 muxer（限制单轮连包数防自旋，随时响应取消）
+                int burst = 0;
                 while (true) {
                     int eIdx = encoder.dequeueOutputBuffer(encInfo, 0);
                     if (eIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break;
@@ -520,14 +616,26 @@ public class VideoProcessor {
                         cb.onLog("MP4 封装器已启动，写入超分视频流…");
                         continue;
                     }
-                    if (eIdx < 0) continue;
+                    if (eIdx < 0) {
+                        if (++burst >= 16) { burst = 0; if (runningCancel) throw new CancelException(); }
+                        continue;
+                    }
                     ByteBuffer eBuf = encoder.getOutputBuffer(eIdx);
                     if ((encInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) encInfo.size = 0;
                     if (encInfo.size > 0 && muxerStarted) {
                         muxer.writeSampleData(videoTrack, eBuf, encInfo);
+                        writtenVideoSamples++;
+                        lastPipelineBeatMs = System.currentTimeMillis();
+                        deadline.onProgress(lastPipelineBeatMs);
                     }
+                    boolean encEos = (encInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     encoder.releaseOutputBuffer(eIdx, false);
-                    if ((encInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    if (++burst >= 32) {
+                        burst = 0;
+                        if (runningCancel) throw new CancelException();
+                        try { Thread.sleep(1); } catch (InterruptedException ignored) {}
+                    }
+                    if (encEos) {
                         encoderDone = true;
                         break;
                     }
@@ -535,11 +643,12 @@ public class VideoProcessor {
 
                 if (decoderEos && frames > 0) {
                     if (!eosSignaled) { encoder.signalEndOfInputStream(); eosSignaled = true; }
-                    // 再循环一轮排空剩余编码帧（30 秒超时兜底，防止编码器 EOS 不来导致永久卡进度）
-                    long eosDrainDeadline = System.currentTimeMillis() + 30000;
+                    // 编码 EOS 排空 20 秒截止线（输入结束后计时，背压期不计时）
+                    long eosDrainDeadline = System.currentTimeMillis() + 20000;
                     while (!encoderDone) {
+                        if (runningCancel) throw new CancelException();
                         if (System.currentTimeMillis() > eosDrainDeadline) {
-                            throw new Exception("编码器收尾排空超时（30 秒未完成），已中止避免任务卡死");
+                            throw new Exception("编码器收尾排空超时（20 秒未完成），已中止避免任务卡死");
                         }
                         int eIdx = encoder.dequeueOutputBuffer(encInfo, 100000);
                         if (eIdx == MediaCodec.INFO_TRY_AGAIN_LATER) continue;
@@ -555,7 +664,7 @@ public class VideoProcessor {
                         if (eIdx < 0) continue;
                         ByteBuffer eBuf = encoder.getOutputBuffer(eIdx);
                         if ((encInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) encInfo.size = 0;
-                        if (encInfo.size > 0 && muxerStarted) muxer.writeSampleData(videoTrack, eBuf, encInfo);
+                        if (encInfo.size > 0 && muxerStarted) { muxer.writeSampleData(videoTrack, eBuf, encInfo); writtenVideoSamples++; }
                         encoder.releaseOutputBuffer(eIdx, false);
                         if ((encInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { encoderDone = true; break; }
                     }
@@ -564,21 +673,36 @@ public class VideoProcessor {
             }
 
             // 确保最后阶段编码缓冲排空
-            if (!encoderDone && muxerStarted) {
+            if (!encoderDone) {
                 cb.onProgress(99.4, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在排空编码器缓存…");
                 if (!eosSignaled) { encoder.signalEndOfInputStream(); eosSignaled = true; }
                 long drainEnd = System.currentTimeMillis() + 20000;
                 while (!encoderDone && System.currentTimeMillis() < drainEnd) {
+                    if (runningCancel) throw new CancelException();
                     int eIdx = encoder.dequeueOutputBuffer(encInfo, 50000);
-                    if (eIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
+                    if (eIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (!muxerStarted) {
+                            videoTrack = muxer.addTrack(encoder.getOutputFormat());
+                            if (audioFormat != null && audioTrackIdx >= 0) audioTrack = muxer.addTrack(audioFormat);
+                            muxer.start();
+                            muxerStarted = true;
+                        }
+                        continue;
+                    }
                     if (eIdx < 0) continue;
                     ByteBuffer eBuf = encoder.getOutputBuffer(eIdx);
                     if ((encInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) encInfo.size = 0;
-                    if (encInfo.size > 0 && muxerStarted) muxer.writeSampleData(videoTrack, eBuf, encInfo);
+                    if (encInfo.size > 0 && muxerStarted) { muxer.writeSampleData(videoTrack, eBuf, encInfo); writtenVideoSamples++; }
                     encoder.releaseOutputBuffer(eIdx, false);
                     if ((encInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) { encoderDone = true; break; }
                 }
             }
+
+            // 完整发布门禁：未正常结束或编码输出帧数明显缺失时拒绝发布残片
+            EngineGuards.CodecDeadline.requireComplete(
+                    frames > 0 && eosSignaled,
+                    muxerStarted && writtenVideoSamples > 0 && writtenVideoSamples >= Math.max(1, frames - 1) && encoderDone,
+                    true);
 
             cb.onProgress(99.6, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在写入音轨并封装…");
             cb.onLog("视频流封装完成，开始写入音轨…");
@@ -587,33 +711,45 @@ public class VideoProcessor {
                 audioExtractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
                 ByteBuffer aBuf = ByteBuffer.allocateDirect(256 * 1024);
                 MediaCodec.BufferInfo aInfo = new MediaCodec.BufferInfo();
-                long maxAudioPts = Long.MAX_VALUE;
+                long lastWrittenAudioPts = -1L;
                 int aPktCount = 0;
                 while (true) {
+                    if (runningCancel) throw new CancelException();
                     int n = audioExtractor.readSampleData(aBuf, 0);
                     if (n < 0) break;
                     long pts = audioExtractor.getSampleTime();
                     if (pts > maxTimeUs) break;
-                    aInfo.set(0, n, pts, audioExtractor.getSampleFlags());
+                    if (n == 0 || pts < 0) { audioExtractor.advance(); continue; }
+                    // 时间戳单调保护：源音轨 PTS 回跳/重复会导致 MediaMuxer 抛错或文件损坏
+                    long usePts = Math.max(pts, lastWrittenAudioPts + 1L);
+                    aInfo.set(0, n, usePts, audioExtractor.getSampleFlags() & MediaCodec.BUFFER_FLAG_KEY_FRAME);
                     muxer.writeSampleData(audioTrack, aBuf, aInfo);
+                    lastWrittenAudioPts = usePts;
                     aPktCount++;
                     if (aPktCount % 128 == 0) {
                         cb.onProgress(99.7, frames, totalFrames, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在写入音轨与封装…");
                     }
                     audioExtractor.advance();
-                    maxAudioPts = pts;
                 }
             }
 
-            if (muxer != null && muxerStarted) {
-                muxer.stop();
-                muxer.release();
+            if (muxer != null) {
+                if (muxerStarted) {
+                    try {
+                        muxer.stop();
+                        muxerStoppedCleanly = true;
+                    } catch (Exception se) {
+                        throw new Exception("MP4 封装器收尾失败（已拒绝生成残缺文件）：" + se.getMessage());
+                    }
+                }
+                try { muxer.release(); } catch (Exception ignored) {}
                 muxer = null;
             }
             muxerStarted = false;
 
-            if (decoder != null) { decoder.stop(); decoder.release(); decoder = null; }
-            if (encoder != null) { encoder.stop(); encoder.release(); encoder = null; }
+            EngineGuards.CodecDeadline.requireComplete(true, muxerStoppedCleanly, true);
+            if (decoder != null) { try { decoder.stop(); } catch (Exception ignored) {} try { decoder.release(); } catch (Exception ignored) {} decoder = null; }
+            if (encoder != null) { try { encoder.stop(); } catch (Exception ignored) {} try { encoder.release(); } catch (Exception ignored) {} encoder = null; }
 
             cb.onLog("正在将成品写入相册 Movies/VideoSR …");
             double sizeMB = outFile.length() / 1024.0 / 1024.0;
@@ -645,6 +781,7 @@ public class VideoProcessor {
                 ctx.getContentResolver().update(item, doneVals, null, null);
             }
 
+            completedOk = true;
             outFile.delete();
             double elapsed = (System.currentTimeMillis() - tStart) / 1000.0;
             cb.onLog("全部完成！已保存到 相册/视频 与 文件管理/Movies/VideoSR 目录：" + fileName);
@@ -659,13 +796,14 @@ public class VideoProcessor {
             cb.onLog("处理出错：" + msg);
             cb.onError(msg);
         } finally {
-            try { if (decoder != null) { decoder.release(); } } catch (Exception ignored) {}
-            try { if (encoder != null) { encoder.release(); } } catch (Exception ignored) {}
+            try { if (glSurface != null) glSurface.release(); } catch (Exception ignored) {}
+            try { if (decoder != null) { try { decoder.stop(); } catch (Exception ignored) {} decoder.release(); } } catch (Exception ignored) {}
+            try { if (encoder != null) { try { encoder.stop(); } catch (Exception ignored) {} encoder.release(); } } catch (Exception ignored) {}
             try { if (reader != null) reader.close(); } catch (Exception ignored) {}
             try { if (extractor != null) extractor.release(); } catch (Exception ignored) {}
             try { if (audioExtractor != null) audioExtractor.release(); } catch (Exception ignored) {}
-            try { if (muxer != null && muxerStarted) muxer.release(); } catch (Exception ignored) {}
-            try { if (glSurface != null) glSurface.release(); } catch (Exception ignored) {}
+            try { if (muxer != null) muxer.release(); } catch (Exception ignored) {}
+            try { if (!completedOk && outFileRef != null && outFileRef.exists()) outFileRef.delete(); } catch (Exception ignored) {}
             clearFlag(ctx);
         }
     }

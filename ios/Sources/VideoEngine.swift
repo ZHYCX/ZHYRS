@@ -498,6 +498,17 @@ final class VideoEngine {
             writer.cancelWriting()
             throw VideoSRError.cancelled
         }
+        if reader.status == .failed {
+            audioTask?.cancel()
+            reader.cancelReading()
+            writer.cancelWriting()
+            throw VideoSRError.writerFailed("源视频解码中断：\(reader.error?.localizedDescription ?? "解码器异常退出")，已拒绝发布残缺成片")
+        }
+        guard idx > 0 else {
+            audioTask?.cancel()
+            writer.cancelWriting()
+            throw VideoSRError.writerFailed("未解码出任何有效视频帧，已中止")
+        }
 
         paceBox.lock.lock(); paceBox.videoDone = true; paceBox.lock.unlock()
         onStage("正在封装音视频并收尾…")
@@ -507,7 +518,32 @@ final class VideoEngine {
         vInput.markAsFinished()
 
         if let audioTask {
-            await audioTask.value
+            // 限时等待音轨收尾（15s）：杜绝内部同步 copyNextSampleBuffer 卡住导致永久停在 99.6%
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let abox = FinishOnceBox()
+                let tw = DispatchWorkItem {
+                    abox.lock.lock()
+                    let once = !abox.resumed
+                    abox.resumed = true
+                    abox.lock.unlock()
+                    guard once else { return }
+                    audioTask.cancel()
+                    onLog("[音频] 音轨收尾等待超时，已取消音轨等待并继续完成封装（画面完整保留）")
+                    cont.resume(returning: ())
+                }
+                abox.lock.lock(); abox.timeoutItem = tw; abox.lock.unlock()
+                Task.detached {
+                    await audioTask.value
+                    abox.lock.lock()
+                    let once = !abox.resumed
+                    abox.resumed = true
+                    abox.lock.unlock()
+                    guard once else { return }
+                    abox.timeoutItem?.cancel()
+                    cont.resume(returning: ())
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: tw)
+            }
         }
         aInput?.markAsFinished()
 

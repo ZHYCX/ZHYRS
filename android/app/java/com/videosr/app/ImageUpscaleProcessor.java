@@ -64,7 +64,9 @@ public class ImageUpscaleProcessor {
 
     private static void runInternal(final Context ctx, final Uri imageUri, final Bitmap externalSrc, final String modelBase, final int modelScale,
                                     final double outMult, final boolean forceCpu, final float softening, final DoneCallback cb) {
+        EngineGuards.AppCtx.set(ctx);
         new Thread(() -> {
+            Uri pendingItem = null;
             try {
                 Bitmap src = externalSrc != null ? externalSrc : loadImageOnly(ctx, imageUri);
                 int w = src.getWidth() & ~1, h = src.getHeight() & ~1;
@@ -87,10 +89,14 @@ public class ImageUpscaleProcessor {
                     rgb[i * 3 + 1] = (byte) ((p >> 8) & 0xff);
                     rgb[i * 3 + 2] = (byte) (p & 0xff);
                 }
+                srcPix = null;
 
                 boolean isEmu = isEmulator();
                 File[] mf = CustomModelStore.resolveFiles(ctx, modelBase);
-                String backend = SRNative.initModel(mf[0].getAbsolutePath(), mf[1].getAbsolutePath(), !forceCpu && !isEmu, "auto", Math.max(1, modelScale));
+                boolean wantGpu = !forceCpu && !isEmu;
+                boolean gpuRecovered = wantGpu && EngineGuards.GpuWatch.recover(SRNative.runWatchTagFor(mf[1].getAbsolutePath()));
+                if (gpuRecovered) wantGpu = false;
+                String backend = SRNative.initModel(mf[0].getAbsolutePath(), mf[1].getAbsolutePath(), wantGpu, "auto", Math.max(1, modelScale));
                 if (backend == null) throw new Exception("AI 模型加载失败，请尝试切换其他模型");
 
                 // 与视频超分一致的低内存策略：模型输入按「目标尺寸 / 模型倍率」规划，避免把大图原尺寸硬塞给模型
@@ -98,16 +104,27 @@ public class ImageUpscaleProcessor {
                 inScale = Math.min(inScale, ((double) outH / Math.max(1, modelScale)) / h);
                 int mw = Math.max(16, (int) Math.round(w * inScale));
                 int mh = Math.max(16, (int) Math.round(h * inScale));
+                int tileCap = EngineGuards.MemGuard.tileLimit(modelScale, EngineGuards.MemGuard.usableBytes(ctx, true));
+                SRNative.setTileLimit(tileCap);
                 long t0 = System.currentTimeMillis();
                 byte[] srRgb = SRNative.processVideoFrame(rgb, w, h, mw, mh, outW, outH, softening);
-                if (srRgb == null || srRgb.length != outW * outH * 3) throw new Exception("超分推理返回异常");
+                if (srRgb == null || srRgb.length != (long) outW * outH * 3) throw new Exception("超分推理返回异常");
 
-                int[] outPix = new int[outW * outH];
-                for (int i = 0; i < outW * outH; i++) {
-                    int r = srRgb[i * 3] & 0xff, g = srRgb[i * 3 + 1] & 0xff, b = srRgb[i * 3 + 2] & 0xff;
-                    outPix[i] = 0xff000000 | (r << 16) | (g << 8) | b;
+                // 分条带转像素（不分配整幅 int[]，大图峰值内存降低约 1/3；输出尺寸严格保持用户设定）
+                Bitmap srBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+                int stripH = 64;
+                int[] strip = new int[outW * stripH];
+                for (int y = 0; y < outH; y += stripH) {
+                    int rows = Math.min(stripH, outH - y);
+                    int base = y * outW;
+                    for (int i = 0, n = rows * outW; i < n; i++) {
+                        int p = (base + i) * 3;
+                        strip[i] = 0xff000000 | ((srRgb[p] & 0xff) << 16) | ((srRgb[p + 1] & 0xff) << 8) | (srRgb[p + 2] & 0xff);
+                    }
+                    srBmp.setPixels(strip, 0, outW, 0, y, outW, rows);
                 }
-                Bitmap srBmp = Bitmap.createBitmap(outPix, outW, outH, Bitmap.Config.ARGB_8888);
+                strip = null;
+                srRgb = null;
 
                 // 保存无损 PNG 到相册 Pictures/ZHYRS
                 ContentValues v = new ContentValues();
@@ -121,15 +138,17 @@ public class ImageUpscaleProcessor {
                 Uri collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
                 Uri item = ctx.getContentResolver().insert(collection, v);
                 if (item == null) throw new Exception("创建相册图片记录失败");
-                OutputStream out = ctx.getContentResolver().openOutputStream(item, "w");
-                if (out == null) throw new Exception("无法写入 PNG 文件");
-                srBmp.compress(Bitmap.CompressFormat.PNG, 100, out);
-                out.close();
+                pendingItem = item;
+                try (OutputStream out = ctx.getContentResolver().openOutputStream(item, "w")) {
+                    if (out == null) throw new Exception("无法写入 PNG 文件");
+                    if (!srBmp.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new Exception("PNG 编码失败");
+                }
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues done = new ContentValues();
                     done.put(MediaStore.Images.Media.IS_PENDING, 0);
                     ctx.getContentResolver().update(item, done, null, null);
                 }
+                pendingItem = null;
 
                 long sizeBytes = (long) (itemBytes(ctx, item));
                 double sizeMB = sizeBytes / 1048576.0;
@@ -141,6 +160,9 @@ public class ImageUpscaleProcessor {
                 Log.i("VideoSRApp", "图片放大完成 " + outW + "x" + outH + " 耗时 " + (System.currentTimeMillis() - t0) + "ms 后端 " + backend);
                 cb.onDone(item, "相册 Pictures/ZHYRS", origP, srP, outW, outH, sizeMB);
             } catch (Throwable e) {
+                if (pendingItem != null) {
+                    try { ctx.getContentResolver().delete(pendingItem, null, null); } catch (Exception ignored) {}
+                }
                 String m = e.getMessage() != null ? e.getMessage() : e.toString();
                 cb.onError(m);
             }

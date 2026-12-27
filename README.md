@@ -7,14 +7,15 @@ ZHYRS 是一款**完全在本地运行、不联网不上传**的多端 AI 画质
 - **液态水滴形变动画（v1.3.0 / v1.2.8 新增）**：点击或拖动切换分段器 / 底部菜单时，选中玻璃胶囊像水滴一样**拉长成不对称水滴形吸附过去再回弹收缩**（iOS / macOS 26 使用原生 `glassEffectID` 液态形变，Android 使用前后缘非对称弹簧 + 速度横向拉伸模拟），文字始终清晰显示在最上层
 - **液态玻璃滑块全面回归**：参数 chips 采用「磨砂胶囊底托 + 液态玻璃水滴透镜」，所有数值微调均使用「玻璃轨道 + 玻璃球拇指滑块」
 - **隐私零上传**：全部解码、AI 推理、编码均在设备本地完成，成品直接写入相册或桌面
+- **底层稳定架构升级（v1.3.1，UI 保持不变）**：借鉴开源社区移动端推理工具的防崩溃/防卡死思路，以自有代码独立重构三端推理与编解码底座：常驻专属推理线程、硬件超时投毒自动恢复（不改设置开关）、编解码背压短轮询与无进展截止线、残片拒发与失败临时文件清理、瓦片/队列三级后端熔断、macOS 双管道并发排空与 150 秒零输出看门狗
 
 ## 📦 当前版本与安装方式
 
 | 平台 | 当前版本 | 安装包形态 | 安装说明 |
 | :--- | :--- | :--- | :--- |
-| **iOS** | **1.3.0**（build 13） | 未签名 `.ipa`（`com.videosr.ios`，显示名 ZHYRsPro） | 用 **小白签 / Sideloadly / AltStore** 自签安装；自签时保持默认设置让工具一并签名内嵌的灵动岛 `.appex` 扩展 |
-| **Android** | **1.2.8**（versionCode 11） | 已签名 `.apk`（`com.videosr.app`，显示名 ZHYRsPro） | 签名与历史版本一致，可直接覆盖安装，最低 Android 8.0（API 26） |
-| **macOS** | **1.3.0**（build 7，Apple Silicon） | `.dmg`（`arm64`，显示名 ZHYRsPro） | 拖入「应用程序」即可；首次打开若提示未验证开发者，右键「打开」即可 |
+| **iOS** | **1.3.1**（build 14） | 未签名 `.ipa`（`com.videosr.ios`，显示名 ZHYRsPro） | 用 **小白签 / Sideloadly / AltStore** 自签安装；自签时保持默认设置让工具一并签名内嵌的灵动岛 `.appex` 扩展 |
+| **Android** | **1.3.1**（versionCode 12） | 已签名 `.apk`（`com.videosr.app`，显示名 ZHYRsPro） | 签名与历史版本一致，可直接覆盖安装，最低 Android 8.0（API 26） |
+| **macOS** | **1.3.1**（build 8，Apple Silicon） | `.dmg`（`arm64`，显示名 ZHYRsPro） | 拖入「应用程序」即可；首次打开若提示未验证开发者，右键「打开」即可 |
 
 ---
 
@@ -75,6 +76,31 @@ ZHYRS 是一款**完全在本地运行、不联网不上传**的多端 AI 画质
   - Android JNI C++ 异常全拦截、开启 `largeHeap`、异常哨兵自动恢复；运行中禁用自动熄屏并申请后台任务。
   - 三端均持久化上次素材与参数：退出或任务中断后重进 App 自动恢复素材和设置，无需重新选文件。
 
+### 5. 底层防崩溃与防卡死架构（v1.3.1 重点升级，UI 完全不变）
+本版本参考开源移动端推理工具（如 ALH Pro 的稳定性工程思路，按 GPL 边界仅用自有代码独立实现，不引用其源码、名称或图标）重构底层引擎保护机制，界面布局、按钮、文案、开关状态与液态玻璃动画保持原样：
+
+- **专属常驻推理线程，杜绝 OpenMP 线程漂移与竞争**：
+  - Android 新增 `EngineGuards.InferenceThread`：超分、图片超分、自定义模型试跑（`probeModel`）与光流预处理全部串行投递到唯一常驻 `HandlerThread` 执行 NCNN 推理；JNI 侧全部入口统一加全局互斥锁，关闭 `fp16_arithmetic` 减少半精度溢出。
+- **硬件长调用超时落盘「投毒标记」，下次自动绕开故障单元（不改用户开关）**：
+  - Android（`GpuWatch`）与 iOS（`ZHYRSModelStallGuard`）与 macOS（`_write_disk_mark`）在硬件推理/加载超过阈值（12s）仍未返回时把标记写入磁盘；正常完成立即清除；若进程被看门狗杀死、驱动卡死导致进程崩溃或被系统回收，下次启动 24 小时内自动绕开对应加速单元，在局部变量内回退 CPU 继续完成任务。
+  - **设置页「硬件加速 / 稳定 CPU」开关状态与持久化偏好完全不被改动**，界面显示的档位保持用户原选择。
+- **瓦片动态内存调档与流式柔化降峰值内存**：
+  - Android NCNN 瓦片按可用内存动态选择 192 / 256 / 320（输出宽高保持用户设定不变）；C++ 原生柔化改为 7 行环形缓冲流式处理替代两份全分辨率 `float` 缓冲，大幅降低大图被 LMK 回收概率；柔化与转像素过程分条（strip）读取 bitmap，不再额外分配整幅 `int[]`；推理输出做 NaN/Inf 校验，异常瓦片自动熔断当前后端并只重算当前瓦片。
+  - 图片超分严格遵循「只提示、不限制」：超过像素参考阈值仅写日志提示，绝不自动缩小输出尺寸。
+- **多级独立后端队列与永久熔断**：
+  - iOS `SRTiler` 与 macOS `TiledSuperRes`：主硬件加速 → 备用 GPU → 纯 CPU 各自独立队列与独立模型实例/超时保护；任一队列超时一次即**永久熔断该队列**，后续瓦片立即跳过，绝不向已挂死队列继续塞任务白等几十秒；模型加载也放入专属队列并加超时与 `autoreleasepool`。
+  - iOS 光流 `estimateFlow` 12s 超时后永久熔断光流估算并自动退化为纯叠化/非光流路径，防止一帧光流挂死导致后续每帧白等 20s。
+- **编解码背压短轮询、无进展截止线与 EOS 硬超时**：
+  - Android `MediaCodec` 统一改为 `dequeueInputBuffer(50ms)` / `dequeueOutputBuffer(200ms)` 短轮询，补帧编码器每轮泵送同步排空防止高帧率反压卡死；`CodecDeadline` 监控「距上次取得进展」时间（首次产出帧 30s、稳态 20s），EOS 后排空单独设硬超时；循环内随时响应取消请求（补帧、超分取消延迟从秒级降到百毫秒级）。
+  - 编码器初始化/运行时异常时走编码器回退链（换兼容编码器并写日志说明，不改变输出宽高）。
+- **残片拒发与失败清理（绝不把没写完的文件当成功交付）**：
+  - Android 核对实际封装视频样本数与解码帧数一致才发布；muxer 未正常 start 也安全 release；失败或取消时删除相册 `IS_PENDING` 占位记录及 `cacheDir` 下 `output_*.mp4` / `interp_*.mp4` 临时文件。
+  - iOS `reader.status == .failed` 立即报错不再按正常流程封装；修复 `ZHYRSFinalMux.mergeAudio` **先删纯视频临时文件再合并音轨**的顺序错误（合并失败时保留纯视频 fallback 且报真实错误，绝不静默丢片）；补帧音轨拷贝加 25s 限时。
+  - macOS `sr_worker.py` 完成前核对 `idx > 0` 且输出实际探测分辨率与期望一致，否则拒绝交付。
+- **macOS 子进程管道死锁根治与双层看门狗**：
+  - `dec.stderr` 与 `enc.stderr` 各自独立守护线程持续排空到定长 `deque`，根治 64KB 管道缓冲写满导致 ffmpeg 假死；原始帧读取改用 `select` 非阻塞限时（30s），写编码器 stdin 改用非阻塞 `write_all_timed`（20s）替代阻塞写，`enc.wait` 从 600s 收紧到 45s，`finally` 无条件回收 `dec` 与 `enc`；模型加载期间每 2–3s 发进度心跳。
+  - `run_interp` 读取 `select` 非阻塞化并配首帧 25s / 稳态 45s 看门狗；Swift 两个进程 runner（`VideoSRViewModel` 与 `MacPythonTaskRunner`）增加 **150 秒零 stdout/stderr 活动看门狗**（超时先 `terminate`、2s 后 `SIGKILL`）与 stdout/stderr 4MB 环形上限，`cancel()` 仅对已确认仍在运行的固定 PID 发送 `SIGKILL`。
+
 ---
 
 ## 📂 仓库目录结构
@@ -86,7 +112,7 @@ ZHYRS/
 │   ├── ActivityExtension/    # 灵动岛/锁屏实时活动小组件扩展 (.appex)
 │   └── build_ios.sh          # 一键编译模拟器版或真机未签名 IPA（自动编译内嵌扩展与 ObjC 守卫）
 ├── android/                  # Android 原生 App（Java + JNI NCNN C++）
-│   ├── app/java/com/videosr/app/  # 四菜单同构 UI、GlassWidgets（玻璃透镜/滑块）、超分/补帧/图片超分管线、NCNN 自定义模型库
+│   ├── app/java/com/videosr/app/  # 四菜单同构 UI、GlassWidgets（玻璃透镜/滑块）、EngineGuards（推理线程/投毒标记/截止线/内存护栏）、超分/补帧/图片超分管线
 │   ├── app/jni/              # C++ 超分推理与 JNI（带异常防护）
 │   ├── build_apk.sh          # 一键 aapt2 / clang / javac / d8 / apksigner 打包签名 APK
 │   └── prepare_x4plus_model.py

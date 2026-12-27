@@ -6,11 +6,16 @@ VideoSR 本地 AI 超分引擎（CoreML Apple 神经网络引擎版）
 - 向 stdout 输出结构化 JSON 事件（进度 / 实时预览路径 / 完成），向 stderr 输出可读日志
 """
 import argparse
+from collections import deque
+import hashlib
 import json
 import os
+import queue
 import re
+import select
 import subprocess
 import sys
+import tempfile
 import time
 import signal
 from pathlib import Path
@@ -90,7 +95,10 @@ def emit(obj: dict):
 
 
 def probe_video(path: str):
-    p = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True)
+    try:
+        p = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("读取视频信息超时（30 秒未响应），源文件或解码器可能异常")
     info = p.stderr
     m_dur = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", info)
     duration = 0.0
@@ -116,11 +124,20 @@ def probe_video(path: str):
     return {"width": w, "height": h, "fps": fps, "duration": duration, "hasAudio": has_audio}
 
 
-def read_exact_fast(stream, n: int):
+def read_exact_fast(stream, n: int, timeout_s: float = 30.0):
+    """基于 select 可读等待读取精确字节：解码器彻底静默卡死超过 timeout_s 即抛超时，绝不无限阻塞在 read。"""
+    fd = stream.fileno()
     chunks = []
     remaining = n
+    deadline = time.time() + timeout_s
     while remaining > 0:
-        chunk = stream.read(remaining)
+        rem = deadline - time.time()
+        if rem <= 0:
+            raise TimeoutError(f"解码器超过 {timeout_s:.0f} 秒未产出新帧（无字节可读），已中止防卡死")
+        r, _, _ = select.select([fd], [], [], min(1.0, rem))
+        if not r:
+            continue
+        chunk = os.read(fd, min(remaining, 262144))
         if not chunk:
             break
         chunks.append(chunk)
@@ -128,9 +145,205 @@ def read_exact_fast(stream, n: int):
     return b"".join(chunks)
 
 
+def write_all_timed(pipe, data: bytes, timeout_s: float = 20.0):
+    """非阻塞写编码器 stdin：编码器反压超过 timeout_s 吃不进数据即抛超时，杜绝进程互等死锁。"""
+    fd = pipe.fileno()
+    view = memoryview(data)
+    off = 0
+    deadline = time.time() + timeout_s
+    os.set_blocking(fd, False)
+    try:
+        while off < len(view):
+            rem = deadline - time.time()
+            if rem <= 0:
+                raise TimeoutError(f"编码器写入超过 {timeout_s:.0f} 秒未完成（编码器持续繁忙/反压卡死）")
+            _, w, _ = select.select([], [fd], [], min(1.0, rem))
+            if not w:
+                continue
+            try:
+                n = os.write(fd, view[off:off + 262144])
+                if n <= 0:
+                    raise BrokenPipeError("编码器管道已关闭")
+                off += n
+            except BlockingIOError:
+                continue
+    finally:
+        try:
+            os.set_blocking(fd, True)
+        except Exception:
+            pass
+
+
+# ---- 模型后端隔离与跨启动卡顿标记（借鉴常驻线程与投毒标记思想，ZHYRS 独立实现） ----
+_SESSION_BAD_CU = set()
+_SESSION_BAD_LOCK = threading.Lock()
+
+
+def _watch_dir() -> Path:
+    d = Path.home() / "Library" / "Caches" / "ZHYRS" / "watch"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    except Exception:
+        d2 = Path(tempfile.gettempdir()) / "zhyrs_watch"
+        d2.mkdir(parents=True, exist_ok=True)
+        return d2
+
+
+def _watch_file(model_path: str, cu: str) -> Path:
+    h = hashlib.sha1(f"{model_path}|{cu}".encode("utf-8")).hexdigest()[:20]
+    return _watch_dir() / f"{h}.json"
+
+
+def _write_disk_mark(model_path: str, cu: str):
+    try:
+        wf = _watch_file(model_path, cu)
+        tmp = wf.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ts": time.time(), "model": Path(model_path).name, "cu": cu}), encoding="utf-8")
+        os.replace(tmp, wf)
+    except Exception:
+        pass
+
+
+def _clear_disk_mark(model_path: str, cu: str):
+    try:
+        wf = _watch_file(model_path, cu)
+        if wf.exists():
+            wf.unlink()
+    except Exception:
+        pass
+
+
+def _consume_recent_disk_mark(model_path: str, cu: str) -> bool:
+    try:
+        wf = _watch_file(model_path, cu)
+        if not wf.exists():
+            return False
+        data = json.loads(wf.read_text(encoding="utf-8"))
+        wf.unlink()
+        ts = float(data.get("ts", 0))
+        now = time.time()
+        return -60.0 <= (now - ts) < 86400.0
+    except Exception:
+        return False
+
+
+class _SerialWorker:
+    """专属常驻守护线程：每个后端模型只在自己的线程上加载与推理，超时后挂死线程不拖住新通道。"""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.q = queue.Queue()
+        self.thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            fn, box, ev = item
+            try:
+                box.append(fn())
+            except BaseException as e:
+                box.append(e)
+            finally:
+                ev.set()
+
+    def call(self, fn, timeout: float):
+        box, ev = [], threading.Event()
+        self.q.put((fn, box, ev))
+        if not ev.wait(timeout):
+            raise TimeoutError(f"{self.name} 推理线程超过 {timeout:.0f} 秒未返回")
+        r = box[0]
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+
+class _PredBackend:
+    """单个独立 CoreML 计算后端：独占一条推理线程、一份模型实例与 MLState。"""
+
+    def __init__(self, model_path: str, is_proxy: bool, cu_str: str, base_tile: int,
+                 in_key_req: str, out_key_req: str, label: str):
+        self.model_path = model_path
+        self.is_proxy = is_proxy
+        self.cu_str = cu_str
+        self.base_tile = base_tile
+        self.in_key_req = in_key_req
+        self.out_key_req = out_key_req
+        self.label = label
+        self.worker = _SerialWorker(f"zhyrs-{cu_str.lower()}-{hashlib.md5(cu_str.encode()).hexdigest()[:4]}")
+        self.model = None
+        self.state = None
+        self.loaded = False
+        self.broken = False
+        self.fail_count = 0
+        self.in_key = in_key_req or "input"
+        self.out_key = out_key_req or ""
+        self.T = base_tile
+
+    def _load_impl(self):
+        if self.loaded and self.model is not None:
+            return True
+        if self.is_proxy:
+            if _MLModelProxy is None:
+                raise RuntimeError("coremltools 原生代理不可用，无法加载 .mlmodelc")
+            self.model = _MLModelProxy(self.model_path, self.cu_str, "", {}, None)
+            self.state = self.model.newState()
+            self.in_key = self.in_key_req or "input"
+            self.out_key = self.out_key_req or ""
+            self.T = self.base_tile
+        else:
+            cu_enum = getattr(ct.ComputeUnit, self.cu_str)
+            self.model = MLModel(self.model_path, compute_units=cu_enum)
+            spec = self.model.get_spec()
+            multi_in = [i for i in spec.description.input if i.type.WhichOneof("Type") == "multiArrayType"] or list(spec.description.input)
+            self.in_key = self.in_key_req or multi_in[0].name
+            multi_out = [o for o in spec.description.output if o.type.WhichOneof("Type") == "multiArrayType"] or list(spec.description.output)
+            self.out_key = self.out_key_req or multi_out[0].name
+            arr_shape = list(multi_in[0].type.multiArrayType.shape)
+            if len(arr_shape) == 4 and arr_shape[2] > 0 and arr_shape[3] > 0:
+                self.T = int(arr_shape[2])
+        self.loaded = True
+        return True
+
+    def ensure_loaded(self, timeout_s: float = 120.0):
+        if not self.loaded:
+            self.worker.call(self._load_impl, timeout_s)
+        return self.in_key, self.out_key, self.T
+
+    def _infer_impl(self, t):
+        if self.is_proxy:
+            pred = self.model.predict({self.in_key: t}, self.state)
+            out_val = pred[self.out_key] if (self.out_key and self.out_key in pred) else next(iter(pred.values()))
+            res = np.asarray(out_val)
+        else:
+            res = np.asarray(self.model.predict({self.in_key: t})[self.out_key])
+        # 在 nan_to_num 之前统计非有限值比例，防止硬件溢出被静默抹成黑块而不熔断
+        with np.errstate(all="ignore"):
+            bad = ~np.isfinite(res)
+            bad_frac = float(bad.mean()) if res.size > 0 else 1.0
+        return res, bad_frac
+
+    def run_tile(self, t, timeout_s: float):
+        return self.worker.call(lambda: self._infer_impl(t), timeout_s)
+
+
+def _tile_output_ok(res, bad_frac: float) -> bool:
+    if res is None or bad_frac > 0.5:
+        return False
+    if res.ndim == 4:
+        return res.shape[0] >= 1 and res.shape[1] >= 3 and res.shape[2] >= 16 and res.shape[3] >= 16
+    if res.ndim == 3:
+        return res.shape[2] >= 3 and res.shape[0] >= 16 and res.shape[1] >= 16
+    return False
+
+
 class TiledSuperRes:
     """原生尺度模型输入 + 最少瓦片非重叠内部直写：模型输入短边≈目标短边/倍率，
-    模型原生输出直接切分对应目标区间，无需整幅原生大图、无浮点重叠累加。"""
+    模型原生输出直接切分对应目标区间，无需整幅原生大图、无浮点重叠累加。
+    内部具备三级后端超时熔断（主硬件 → 备用 GPU → 纯 CPU）与跨启动卡顿持久化标记。"""
 
     def __init__(self, model_path: str, scale: int, w: int, h: int, tile: int = 256, stride: int = 224,
                  use_gpu: bool = False, in_key: str = "", out_key: str = "",
@@ -139,42 +352,70 @@ class TiledSuperRes:
         self.T = tile
         self.w, self.h = w, h
         self.tw, self.th = (target_w or w * scale), (target_h or h * scale)
-        s = scale
-        self.is_proxy = model_path.endswith(".mlmodelc")
-        if self.is_proxy:
-            if _MLModelProxy is None:
-                raise RuntimeError("coremltools 原生代理不可用，无法加载 .mlmodelc")
-            cu = "CPU_AND_GPU" if use_gpu else "ALL"
-            try:
-                self.proxy = _MLModelProxy(model_path, cu, "", {}, None)
-            except Exception:
-                cu = "CPU_AND_GPU"
-                self.proxy = _MLModelProxy(model_path, cu, "", {}, None)
-                use_gpu = True
-            self.state = self.proxy.newState()
-            self.in_key = in_key or "input"
-            self.out_key = out_key or ""
-            tile = self.T
+        self.model_path_str = str(model_path)
+        self.is_proxy = str(model_path).endswith(".mlmodelc")
+
+        if cpu_only:
+            tier_plan = [("CPU_ONLY", "纯 CPU 稳定通道")]
+        elif use_gpu:
+            tier_plan = [("CPU_AND_GPU", "Metal GPU 加速通道"), ("ALL", "ANE/GPU 混合加速通道"), ("CPU_ONLY", "纯 CPU 稳定通道")]
         else:
-            if cpu_only:
-                self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_ONLY)
-            elif use_gpu:
-                self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_AND_GPU)
-            else:
-                try:
-                    self.m = MLModel(model_path, compute_units=ct.ComputeUnit.ALL)
-                except Exception:
-                    self.m = MLModel(model_path, compute_units=ct.ComputeUnit.CPU_AND_GPU)
-                    use_gpu = True
-            spec = self.m.get_spec()
-            multi_in = [i for i in spec.description.input if i.type.WhichOneof("Type") == "multiArrayType"] or list(spec.description.input)
-            self.in_key = in_key or multi_in[0].name
-            multi_out = [o for o in spec.description.output if o.type.WhichOneof("Type") == "multiArrayType"] or list(spec.description.output)
-            self.out_key = out_key or multi_out[0].name
-            arr_shape = list(multi_in[0].type.multiArrayType.shape)
-            if len(arr_shape) == 4 and arr_shape[2] > 0 and arr_shape[3] > 0:
-                tile = int(arr_shape[2])
-                self.T = tile
+            tier_plan = [("ALL", "Apple 神经网络引擎 (ANE) 通道"), ("CPU_AND_GPU", "Metal GPU 备用加速通道"), ("CPU_ONLY", "纯 CPU 稳定通道")]
+
+        backends = []
+        for cu, label in tier_plan:
+            b = _PredBackend(str(model_path), self.is_proxy, cu, tile, in_key, out_key, label)
+            backends.append(b)
+
+        # 跨启动投毒标记 + 本次会话内已熔断后端过滤（不修改任何用户开关）
+        skipped_notice = ""
+        usable = []
+        for b in backends:
+            key_pair = (str(model_path), b.cu_str)
+            with _SESSION_BAD_LOCK:
+                in_session_bad = key_pair in _SESSION_BAD_CU
+            if in_session_bad:
+                b.broken = True
+                continue
+            if b.cu_str != "CPU_ONLY" and _consume_recent_disk_mark(str(model_path), b.cu_str):
+                b.broken = True
+                with _SESSION_BAD_LOCK:
+                    _SESSION_BAD_CU.add(key_pair)
+                skipped_notice = (f"[稳定保护] 检测到「{Path(model_path).name}」上次在 {b.label} 下推理超时未完成，"
+                                  f"本次已自动绕开该硬件单元（不更改你的设置开关）")
+                log(skipped_notice)
+                continue
+            usable.append(b)
+
+        # 按顺序尝试加载可用后端（模型加载限时 120s，在各自专属线程上完成）
+        self.primary_backend = None
+        self.fallback_backends = []
+        load_errs = []
+        for idx, b in enumerate(usable):
+            try:
+                b.ensure_loaded(timeout_s=120.0)
+                self.primary_backend = b
+                self.fallback_backends = [x for x in usable[idx + 1:] if not x.broken]
+                if idx > 0 and not skipped_notice:
+                    log(f"[稳定保护] 首选硬件后端不可用，已自动切换至 {b.label} 继续")
+                break
+            except Exception as e:
+                b.broken = True
+                with _SESSION_BAD_LOCK:
+                    _SESSION_BAD_CU.add((str(model_path), b.cu_str))
+                _write_disk_mark(str(model_path), b.cu_str)
+                load_errs.append(f"{b.label}: {e}")
+                log(f"[稳定保护] {b.label} 加载失败或超时，切换下一后端… ({str(e)[:120]})")
+
+        if self.primary_backend is None:
+            # 若纯 CPU 也加载失败则明确报错
+            raise RuntimeError("CoreML 模型在所有可用后端加载失败：" + " | ".join(load_errs[-3:]))
+
+        self.in_key = self.primary_backend.in_key
+        self.out_key = self.primary_backend.out_key
+        tile = self.primary_backend.T
+        self.T = tile
+        self._last_good_label = self.primary_backend.label
 
         # 将输入轴均分为 n 段（每段宽度 <= T），窗口以段中心居中放置，保证段完全落在窗口内
         def axis_plan(length, out_len):
@@ -203,6 +444,80 @@ class TiledSuperRes:
         self.coords = [(xs[0], ys[0]) for ys in self.ysegs for xs in self.xsegs]
         self.tile_count = len(self.coords)
 
+    def _predict_tile_guarded(self, t):
+        """单瓦片限时推理 + 三级后端熔断：只重算当前失败这一块，绝不拿已挂死后端逐帧白等。"""
+        b = self.primary_backend
+        if b is not None and not b.broken:
+            timer = threading.Timer(12.0, _write_disk_mark, args=(self.model_path_str, b.cu_str))
+            timer.daemon = True
+            timer.start()
+            ok = False
+            res, bad_frac = None, 1.0
+            timed_out = False
+            err_str = ""
+            try:
+                res, bad_frac = b.run_tile(t, 20.0)
+                ok = _tile_output_ok(res, bad_frac)
+                if not ok:
+                    err_str = "输出维度异常或存在大面积 NaN/Inf"
+            except TimeoutError as te:
+                timed_out = True
+                err_str = str(te)
+            except Exception as e:
+                err_str = str(e)
+            finally:
+                timer.cancel()
+                _clear_disk_mark(self.model_path_str, b.cu_str)
+
+            if ok:
+                b.fail_count = 0
+                return res
+            if timed_out or bad_frac > 0.5:
+                b.broken = True
+            else:
+                b.fail_count += 1
+                if b.fail_count >= 3:
+                    b.broken = True
+            if b.broken:
+                _write_disk_mark(self.model_path_str, b.cu_str)
+                with _SESSION_BAD_LOCK:
+                    _SESSION_BAD_CU.add((self.model_path_str, b.cu_str))
+                self.primary_backend = None
+                log(f"[熔断保护] {b.label} 异常（{err_str[:100]}），已熔断并切换备用通道继续，不再向该后端投递")
+
+        for fb in self.fallback_backends:
+            if fb.broken:
+                continue
+            try:
+                if not fb.loaded:
+                    fb.ensure_loaded(timeout_s=120.0)
+            except Exception as e:
+                fb.broken = True
+                log(f"[熔断保护] 备用后端 {fb.label} 加载失败/超时：{str(e)[:100]}")
+                continue
+            limit_s = 30.0 if fb.cu_str == "CPU_ONLY" else 25.0
+            try:
+                res, bad_frac = fb.run_tile(t, limit_s)
+                if _tile_output_ok(res, bad_frac):
+                    fb.fail_count = 0
+                    if self._last_good_label != fb.label:
+                        self._last_good_label = fb.label
+                        log(f"[推理切换] 当前瓦片起使用「{fb.label}」推理，最终输出尺寸保持不变")
+                    return res
+                fb.fail_count += 1
+            except TimeoutError as te:
+                fb.broken = True
+                log(f"[熔断保护] {fb.label} 超时（{str(te)[:80]}），切换下一级通道")
+                continue
+            except Exception as e:
+                fb.fail_count += 1
+                err_short = str(e)[:80]
+            if fb.fail_count >= 3:
+                fb.broken = True
+                log(f"[熔断保护] {fb.label} 连续推理失败，已熔断")
+
+        raise RuntimeError("所有推理后端（硬件加速 / 备用 GPU / 纯 CPU）均异常或超时，已安全中止避免永久卡死")
+
     def upscale_rgb_bytes(self, raw: bytes, on_progress=None):
         h, w, s = self.h, self.w, self.scale
         frame = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
@@ -218,12 +533,7 @@ class TiledSuperRes:
             for xs in self.xsegs:
                 x, sx0, sx1, ox0, ox1 = xs
                 t = np.ascontiguousarray(chw[:, y:y + self.T, x:x + self.T][None, ...])
-                if self.is_proxy:
-                    pred = self.proxy.predict({self.in_key: t}, self.state)
-                    out_val = pred[self.out_key] if (self.out_key and self.out_key in pred) else next(iter(pred.values()))
-                    res = np.asarray(out_val)
-                else:
-                    res = np.asarray(self.m.predict({self.in_key: t})[self.out_key])
+                res = self._predict_tile_guarded(t)
                 if res.ndim == 4:
                     res = res[0].transpose(1, 2, 0)
                 res = np.clip(np.nan_to_num(res, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
@@ -382,7 +692,24 @@ def main():
 
     use_gpu = bool(mconf.get("gpu", False))
     log("[模型加载] 正在加载 CoreML 模型到 " + ("Metal GPU ..." if use_gpu else "苹果神经网络引擎 (ANE) ..."))
-    tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key, target_w=sw, target_h=sh, cpu_only=getattr(args, 'cpu_only', False))
+    load_done_v = threading.Event()
+    def _load_tick_v():
+        sec = 0
+        while not load_done_v.is_set():
+            if load_done_v.wait(3.0):
+                break
+            sec += 3
+            emit({"type": "progress", "frame": 0, "total": total_frames, "fps": 0, "frameMs": 0,
+                  "percent": round(min(4.0, 0.5 + sec * 0.05), 2), "eta": 0,
+                  "elapsed": round(time.time() - t_start, 1),
+                  "stage": f"正在加载并编译 CoreML 模型 · 已等待 {sec}s"})
+    _ltv = threading.Thread(target=_load_tick_v, daemon=True)
+    _ltv.start()
+    try:
+        tiler = TiledSuperRes(str(model_path), scale, mw, mh, mconf["tile"], mconf["stride"], use_gpu=use_gpu, in_key=args.in_key, out_key=args.out_key, target_w=sw, target_h=sh, cpu_only=getattr(args, 'cpu_only', False))
+    finally:
+        load_done_v.set()
+        _ltv.join(timeout=1.0)
     log(f"[模型加载] CoreML 模型已就绪（输入 {tiler.in_key} / 输出 {tiler.out_key}），模型输入 {mw}×{mh}，每帧仅 {tiler.tile_count} 个 {tiler.T}×{tiler.T} 瓦片直写目标 {sw}×{sh}")
 
     dec_cmd = [FFMPEG, "-v", "error"]
@@ -407,6 +734,20 @@ def main():
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=10**7)
     _running_procs.append(enc)
 
+    # 解码器与编码器 stderr 各自独立守护线程持续排空：防止 64KB 管道写满把 ffmpeg 堵死
+    dec_err_tail = deque(maxlen=30)
+    enc_err_tail = deque(maxlen=40)
+    def _drain_pipe(pstream, tail):
+        try:
+            for ln in iter(pstream.readline, b""):
+                if not ln:
+                    break
+                tail.append(ln.decode("utf-8", errors="ignore").rstrip())
+        except Exception:
+            pass
+    threading.Thread(target=_drain_pipe, args=(dec.stderr, dec_err_tail), daemon=True).start()
+    threading.Thread(target=_drain_pipe, args=(enc.stderr, enc_err_tail), daemon=True).start()
+
     frame_bytes = w * h * 3
     idx = 0
     stage = "AI 超分推理中"
@@ -414,7 +755,7 @@ def main():
 
     try:
         while True:
-            raw = read_exact_fast(dec.stdout, frame_bytes)
+            raw = read_exact_fast(dec.stdout, frame_bytes, timeout_s=30.0)
             if not raw or len(raw) < frame_bytes:
                 break
             t_f0 = time.time()
@@ -438,10 +779,9 @@ def main():
             out_rgb = out_img.tobytes()
             idx += 1
             try:
-                enc.stdin.write(out_rgb)
+                write_all_timed(enc.stdin, out_rgb, timeout_s=20.0)
             except BrokenPipeError:
-                err_txt = enc.stderr.read().decode("utf-8", errors="ignore")
-                raise RuntimeError(f"编码器异常退出 (BrokenPipe): {err_txt[-1500:]}")
+                raise RuntimeError("编码器异常退出 (BrokenPipe): " + " | ".join(list(enc_err_tail)[-8:])[-1500:])
 
             now = time.time()
             elapsed = now - t_start
@@ -465,36 +805,49 @@ def main():
                 if idx == 1 or idx % 15 == 0:
                     log(f"[AI 推理] 第 {idx}" + (f"/{total_frames}" if total_frames else "") +
                         f" 帧完成 | 本帧耗时 {(time.time()-t_f0)*1000:.0f}ms（{t_tot} 瓦片）| 平均 {avg_fps:.2f} 帧/秒 | 预计剩余 {eta:.0f} 秒")
-    finally:
-        try:
-            dec.stdout.close()
-        except Exception:
-            pass
-        if dec.poll() is None:
-            dec.terminate()
+
         try:
             if enc.stdin and not enc.stdin.closed:
                 enc.stdin.close()
-        except Exception:
+        except BrokenPipeError:
             pass
 
-    emit({"type": "stage", "stage": "正在封装音视频与 MP4 索引…"})
-    emit({"type": "progress", "frame": idx, "total": max(idx, total_frames), "fps": 0, "frameMs": 0,
-          "percent": 99.6, "eta": 0, "elapsed": round(time.time() - t_start, 1), "stage": "正在封装音视频与 MP4"})
-    try:
-        enc_ret = enc.wait(timeout=600)
-    except Exception as _wait_exc:
+        emit({"type": "stage", "stage": "正在封装音视频与 MP4 索引…"})
+        emit({"type": "progress", "frame": idx, "total": max(idx, total_frames), "fps": 0, "frameMs": 0,
+              "percent": 99.6, "eta": 0, "elapsed": round(time.time() - t_start, 1), "stage": "正在封装音视频与 MP4"})
         try:
-            enc.kill()
-        except Exception:
-            pass
-        raise RuntimeError(f"ffmpeg 收尾封装超时或异常：{_wait_exc}")
-    err_bytes = enc.stderr.read() if enc.stderr else b""
-    if enc_ret != 0:
-        raise RuntimeError(f"ffmpeg 编码失败 (code={enc_ret}): {err_bytes.decode('utf-8', errors='ignore')[-1500:]}")
+            enc_ret = enc.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("ffmpeg 收尾封装超过 45 秒未完成，已强制终止防止永久卡死")
+        if enc_ret != 0:
+            raise RuntimeError(f"ffmpeg 编码失败 (code={enc_ret}): " + " | ".join(list(enc_err_tail)[-8:])[-1500:] + " | " + " | ".join(list(dec_err_tail)[-4:]))
 
-    if not os.path.exists(args.output) or os.path.getsize(args.output) < 1024:
-        raise RuntimeError("输出文件生成失败或体积异常")
+        if idx <= 0:
+            raise RuntimeError("未解码出任何有效视频帧，已拒绝发布残缺成片")
+        if not os.path.exists(args.output) or os.path.getsize(args.output) < 1024:
+            raise RuntimeError("输出文件生成失败或体积异常")
+        out_info = probe_video(args.output)
+        if out_info["width"] != sw or out_info["height"] != sh:
+            raise RuntimeError(f"成片分辨率校验失败：期望 {sw}×{sh}，实际 {out_info['width']}×{out_info['height']}，已拒绝交付残缺文件")
+    finally:
+        for pipe_obj in (dec.stdout, enc.stdin):
+            try:
+                if pipe_obj and not pipe_obj.closed:
+                    pipe_obj.close()
+            except Exception:
+                pass
+        for p_obj in (dec, enc):
+            try:
+                if p_obj.poll() is None:
+                    p_obj.kill()
+                    p_obj.wait(timeout=3)
+            except Exception:
+                pass
+            try:
+                if p_obj in _running_procs:
+                    _running_procs.remove(p_obj)
+            except Exception:
+                pass
 
     emit({"type": "stage", "stage": "封装完成"})
     elapsed = time.time() - t_start
@@ -690,7 +1043,9 @@ def run_interp(args, out_dir: Path):
     last_emit = 0.0
     try:
         while True:
-            line = proc.stdout.readline()
+            # select 非阻塞可读等待（1 秒一轮）：ffmpeg 完全静默卡死时看门狗依然能检查并触发
+            rlist, _, _ = select.select([proc.stdout], [], [], 1.0)
+            line = proc.stdout.readline() if rlist else None
             if line:
                 last_beat[0] = time.time()
                 ls = line.strip()
@@ -718,6 +1073,9 @@ def run_interp(args, out_dir: Path):
             if now - last_beat[0] > 45.0:
                 proc.kill()
                 raise RuntimeError("补帧编码超过 45 秒无进展，已自动终止防卡死（可调低画质档重试）")
+            if proc.poll() is None and now - last_beat[0] > 25.0 and last_frame[0] == 0:
+                proc.kill()
+                raise RuntimeError("补帧首帧超过 25 秒未产出（编码器未响应），已自动终止防卡死")
             if now - last_emit > 0.3:
                 last_emit = now
                 done_f = max(last_frame[0], int(last_sec[0] * out_fps))
@@ -727,14 +1085,29 @@ def run_interp(args, out_dir: Path):
                 emit({"type": "progress", "frame": done_f, "total": max(done_f, total_est),
                       "fps": round(fps_v, 2), "percent": round(pct, 1), "eta": 0,
                       "elapsed": round(el, 1), "stage": "原帧直通处理中" if is_pass else "目标帧率插值计算中"})
+            if not rlist:
+                time.sleep(0.05)
     finally:
         try:
             proc.stdout.close()
-            proc.stderr.close()
+        except Exception:
+            pass
+        try:
+            if proc.stderr:
+                proc.stderr.close()
         except Exception:
             pass
         if proc.poll() is None:
             proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        try:
+            if proc in _running_procs:
+                _running_procs.remove(proc)
+        except Exception:
+            pass
 
     if proc.returncode != 0 or not os.path.exists(video_only) or os.path.getsize(video_only) < 1024:
         raise RuntimeError(f"补帧视频编码失败（退出码 {proc.returncode}）：" + " | ".join(err_tail[-6:]))
