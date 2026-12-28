@@ -44,6 +44,8 @@ struct ComboTabView: View {
     @State private var errorMsg: String? = nil
     @State private var showFullPreview = false
     @State private var showPlayer = false
+    @State private var resultSeg = 1
+    @State private var measuredOutFPS: Double = 0
 
     @State private var engine: FrameInterpolator? = nil
     @State private var transformer: ComboSRTransformer? = nil
@@ -132,13 +134,28 @@ struct ComboTabView: View {
                         }.frame(height: 4)
                         Text(statsLine).font(.caption2).foregroundColor(.secondary).lineLimit(2)
 
-                        SingleImageZoomView(
-                            image: preview ?? thumb,
-                            label: outputURL != nil ? "超分补帧预览" : (preview != nil ? "处理中预览" : "素材预览"),
-                            height: 185,
-                            placeholder: "选择视频后在此预览画面（支持 1–8× 放大拖动）",
-                            onExpand: (preview != nil || thumb != nil) ? { showFullPreview = true } : nil
-                        )
+                        if outputURL != nil, !isRunning {
+                            Picker("", selection: $resultSeg) {
+                                Text("原片").tag(0)
+                                Text("超分补帧后").tag(1)
+                            }
+                            .pickerStyle(.segmented)
+                            VideoPreviewPanel(
+                                url: resultSeg == 1 ? outputURL : inputURL,
+                                badge: resultSeg == 1 ? (measuredOutFPS > 0 ? String(format: "超分补帧后 · 实测 %.0f fps", measuredOutFPS) : "超分补帧后成片") : "原片预览",
+                                height: 195,
+                                onExpand: { showPlayer = true }
+                            )
+                            .id(resultSeg)
+                        } else {
+                            SingleImageZoomView(
+                                image: preview ?? thumb,
+                                label: preview != nil ? "处理中预览" : "素材预览",
+                                height: 185,
+                                placeholder: "选择视频后在此预览画面（支持 1–8× 放大拖动）",
+                                onExpand: (preview != nil || thumb != nil) ? { showFullPreview = true } : nil
+                            )
+                        }
 
                         if let out = outputURL {
                             HStack(spacing: 10) {
@@ -347,6 +364,9 @@ struct ComboTabView: View {
         guard let input = inputURL, !isRunning else { return }
         guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         isRunning = true; saved = false; percent = 0; outputURL = nil; upscaledCount = 0
+        final class OutFpsBox: @unchecked Sendable { var fps = 0.0 }
+        let fpsBox = OutFpsBox()
+        measuredOutFPS = 0
         stage = "正在加载 AI 超分模型…"
 
         let maxDur: Double = [3, 5, 10, 0][max(0, min(3, durIndex))]
@@ -388,8 +408,8 @@ struct ComboTabView: View {
                 runToken = nil; isRunning = false; engine = nil; transformer = nil
                 switch result {
                 case .success:
-                    percent = 100; stage = "补帧超分完成"; outputURL = out
-                    statsLine = "补帧超分完成，可播放或保存到相册"
+                    percent = 100; stage = "补帧超分完成"; outputURL = out; resultSeg = 1
+                    statsLine = fpsBox.fps > 0 ? String(format: "超分补帧完成：实测输出 %.0f fps，预览框已自动循环播放", fpsBox.fps) : "补帧超分完成，预览框已自动循环播放成片，可保存到相册"
                 case .failure(let error):
                     if TaskLifecycleCenter.isUserCancellation(error) || error.localizedDescription.contains("取消") {
                         stage = "已停止"
@@ -419,7 +439,11 @@ struct ComboTabView: View {
                         }
                     },
                     onPreview: { img in Task { @MainActor in if isRunning { preview = img } } },
-                    frameTransformer: ft
+                    frameTransformer: ft,
+                    onOutputStats: { fps, _ in
+                        fpsBox.fps = fps
+                        Task { @MainActor in measuredOutFPS = fps }
+                    }
                 )
             }
         )
@@ -456,7 +480,7 @@ struct ComboTabView: View {
     }
 }
 
-private struct ComboPlayerSheet: UIViewControllerRepresentable {
+struct ComboPlayerSheet: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let vc = AVPlayerViewController()

@@ -54,7 +54,7 @@ public class ComboProcessor {
         long tStart = System.currentTimeMillis();
         EngineGuards.AppCtx.set(ctx);
         final int mvBlock = modelProfile == 0 ? 24 : (modelProfile == 2 ? 12 : 16);
-        final int mvSearch = modelProfile == 0 ? 10 : (modelProfile == 2 ? 18 : 12);
+        final int mvSearch = modelProfile == 0 ? 64 : (modelProfile == 2 ? 120 : 88);
 
         MediaCodec decoder = null, encoder = null;
         ImageReader reader = null;
@@ -88,9 +88,11 @@ public class ComboProcessor {
             try { fpsF = vFmt.getFloat(MediaFormat.KEY_FRAME_RATE); }
             catch (Exception e1) { try { fpsF = vFmt.getInteger(MediaFormat.KEY_FRAME_RATE); } catch (Exception ignored) {} }
             final double srcFps = fpsF >= 1 ? fpsF : 30.0;
-            final double outFps = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride))
-                    : (factor == 1 ? srcFps : Math.min(240.0, srcFps * factor));
-            final boolean isPass = (targetFpsOverride <= 0 && factor == 1) || Math.abs(outFps - srcFps) < 0.4;
+            double outFpsCalc = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride))
+                    : (factor <= 1 ? srcFps * 2.0 : Math.min(240.0, srcFps * factor));
+            if (outFpsCalc <= srcFps + 0.4) outFpsCalc = Math.min(240.0, Math.max(srcFps * 2.0, outFpsCalc * 2.0));
+            final double outFps = Math.min(240.0, outFpsCalc);
+            final boolean isPass = Math.abs(outFps - srcFps) < 0.4;
 
             int codedW = vFmt.getInteger(MediaFormat.KEY_WIDTH) & ~1;
             int codedH = vFmt.getInteger(MediaFormat.KEY_HEIGHT) & ~1;
@@ -149,9 +151,9 @@ public class ComboProcessor {
 
             // 只配置一次目标尺寸编码器（在超分后的帧序列上插帧并编码）
             outFile = new File(ctx.getCacheDir(), "combo_" + System.currentTimeMillis() + ".mp4");
-            int encFpsInt = Math.max(15, Math.min(120, (int) Math.round(outFps)));
+            int encFpsInt = Math.max(15, Math.min(240, (int) Math.round(outFps)));
             int bitrate = (int) Math.min(50_000_000L, Math.max(8_000_000L, (long) (outW * (double) outH * outFps * 0.14)));
-            VideoProcessor.EncoderPair ep = VideoProcessor.startSurfaceEncoder(outW, outH, outFps > 120 ? 120 : Math.max(1, (int) Math.round(outFps)), bitrate, encFpsInt, cb);
+            VideoProcessor.EncoderPair ep = VideoProcessor.startSurfaceEncoder(outW, outH, encFpsInt, bitrate, encFpsInt, cb);
             encoder = ep.enc;
             gl = new GlEncoderSurface(ep.surf, outW, outH);
             pump = new FrameInterpProcessor.EncPump(encoder,
@@ -248,20 +250,21 @@ public class ComboProcessor {
                                     outFrames++;
                                     pump.pump(false);
                                 } else {
-                                    int[] mvs = null;
+                                    float[] mvs = null;
                                     boolean mvReady = false;
                                     while (nextT < relB - 1e-6) {
                                         if (cancelFlag) throw new InterruptedException("已取消补帧超分");
                                         if (maxDurationSec > 0 && nextT >= maxDurationSec + 1e-6) break;
                                         double alpha = Math.max(0.0, Math.min(1.0, (nextT - relA) / spanSec));
                                         byte[] outFrame;
-                                        if (alpha <= 0.001) outFrame = prevSr;
+                                        float pd = FrameInterpProcessor.tinyMeanDiff(prevSr, srRgb, finalOutW, finalOutH);
+                                        if (alpha <= 0.001 || pd < 0.05f) outFrame = prevSr;
                                         else if (alpha >= 0.999) outFrame = srRgb;
+                                        else if (pd > 65f) outFrame = alpha < 0.5 ? prevSr : srRgb;
                                         else {
                                             if (!mvReady) {
                                                 mvReady = true;
-                                                mvs = FrameInterpProcessor.tinyMeanDiff(prevSr, srRgb, finalOutW, finalOutH) < 1.5f
-                                                        ? null : FrameInterpProcessor.estimateMotion(prevSr, finalOutW, finalOutH, mvBlock, mvSearch);
+                                                mvs = FrameInterpProcessor.estimateMotion(prevSr, srRgb, finalOutW, finalOutH, mvBlock, mvSearch);
                                             }
                                             outFrame = FrameInterpProcessor.blendMotion(prevSr, srRgb, finalOutW, finalOutH, alpha, mvs, mvBlock, motionPct / 100.0);
                                         }

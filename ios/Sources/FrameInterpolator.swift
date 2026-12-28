@@ -60,7 +60,8 @@ final class FrameInterpolator {
              onLog: (String) -> Void,
              onProgress: (Int, Int, Double, Double) -> Void,
              onPreview: (UIImage) -> Void,
-             frameTransformer: ZHYRSFrameTransformer? = nil) async throws {
+             frameTransformer: ZHYRSFrameTransformer? = nil,
+             onOutputStats: ((Double, Int) -> Void)? = nil) async throws {
         cancelled = false
         let factor = max(1, min(4, factor))
         let asset = AVURLAsset(url: input)
@@ -83,7 +84,12 @@ final class FrameInterpolator {
             let dims = try ft.prepare(srcW: baseW, srcH: baseH)
             w = max(2, dims.outW & ~1); h = max(2, dims.outH & ~1)
         }
-        let targetFPS = targetFPSOverride != nil ? max(1.0, min(240.0, targetFPSOverride!)) : (factor == 1 ? sourceFPS : min(240.0, sourceFPS * Double(factor)))
+        var targetFPS = targetFPSOverride != nil ? max(1.0, min(240.0, targetFPSOverride!)) : (factor == 1 ? sourceFPS : min(240.0, sourceFPS * Double(factor)))
+        if targetFPS <= sourceFPS + 0.4 {
+            let boosted = min(240.0, max(sourceFPS * 2.0, targetFPS * 2.0))
+            targetFPS = boosted
+            onLog("[补帧] 目标帧率不高于源帧率（\(String(format: "%.1f", sourceFPS))fps），已自动提升到 \(String(format: "%.1f", targetFPS))fps 做真实光流补帧")
+        }
         let rawDur = (try? await asset.load(.duration).seconds) ?? 0
         let duration = (rawDur.isFinite && rawDur > 0) ? rawDur : 0
         let effDur = maxDuration > 0 ? (duration > 0 ? min(maxDuration, duration) : maxDuration) : duration
@@ -114,7 +120,7 @@ final class FrameInterpolator {
         func makeWriter(hevc: Bool) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterInput?) {
             if FileManager.default.fileExists(atPath: partURL.path) { try? FileManager.default.removeItem(at: partURL) }
             let wr = try AVAssetWriter(outputURL: partURL, fileType: .mp4)
-            var comp: [String: Any] = [AVVideoAverageBitRateKey: bitrate]
+            var comp: [String: Any] = [AVVideoAverageBitRateKey: bitrate, AVVideoExpectedSourceFrameRateKey: max(1, Int(targetFPS.rounded()))]
             if !hevc { comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
             let s: [String: Any] = [
                 AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
@@ -159,7 +165,7 @@ final class FrameInterpolator {
         var sessionStartPTS = CMTime.zero
         guard reader.startReading() else { throw FrameInterpError.readerFailed(reader.error?.localizedDescription ?? "解码启动失败") }
 
-        let isPassthrough = (targetFPSOverride == nil && factor == 1) || abs(targetFPS - sourceFPS) < 0.4
+        let isPassthrough = abs(targetFPS - sourceFPS) < 0.4
         if isPassthrough {
             onStage("原帧率直通编码中（1× 不空算光流）")
         } else {
@@ -170,6 +176,8 @@ final class FrameInterpolator {
         var lastPreviewIdx = -100
         var flowWarned = false
         var lastPtsSec = -Double.greatestFiniteMagnitude
+        var pairStatic = false
+        var pairSceneCut = false
 
         var frameBuf = [UInt8](repeating: 255, count: w * h * 4)
         let appendQueue = DispatchQueue(label: "zhyrs.interp.append")
@@ -229,7 +237,7 @@ final class FrameInterpolator {
             CVPixelBufferUnlockBaseAddress(opb, [])
             var outPTS = pts
             if pts.seconds.isFinite {
-                if pts.seconds <= lastPtsSec { outPTS = CMTime(seconds: lastPtsSec + 1.0 / max(1.0, targetFPS), preferredTimescale: 600) }
+                if pts.seconds <= lastPtsSec { let stepTicks = max(1, Int64((600000.0 / max(1.0, targetFPS)).rounded())); outPTS = CMTimeAdd(CMTime(seconds: lastPtsSec, preferredTimescale: 600000), CMTime(value: stepTicks, timescale: 600000)) }
                 lastPtsSec = outPTS.seconds
             }
             let appRes = zhyrsRunWithTimeout(seconds: 20.0, queue: appendQueue) { () -> (Bool, String?) in
@@ -356,6 +364,7 @@ final class FrameInterpolator {
             let maxOutGuard = max(estFrames + Int(targetFPS * 5), 1200)
 
             while !cancelled && reader.status == .reading {
+                pairStatic = false; pairSceneCut = false
                 let cont: Bool = try autoreleasepool {
                     while !eof && q.count < 2 {
                         guard let sample = vOut.copyNextSampleBuffer() else { eof = true; break }
@@ -397,30 +406,40 @@ final class FrameInterpolator {
                         if flowKey != lastFlowKey {
                             lastFlowKey = flowKey
                             let md = tinyMeanDiff()
-                            if md < 1.2 {
-                                cachedFlow = nil; dupSkipped += 1
-                            } else if let fl = estimateFlow(fa.pb, fbn) {
+                            if md < 0.05 {
+                                cachedFlow = nil; pairStatic = true; dupSkipped += 1
+                            } else if md > 48.0 {
+                                cachedFlow = nil; pairSceneCut = true
+                            } else if let sa = smallA, let sb = smallB, let fl = estimateFlow(sa, sb) {
                                 cachedFlow = fl.0; cachedFW = fl.1; cachedFH = fl.2
                             } else {
                                 if !flowWarned { flowWarned = true; onLog("[补帧] 光流超时/不可用，本段自动降级平滑插值，流程继续不卡死") }
                                 cachedFlow = nil
                             }
                         }
+                        if pairStatic {
+                            copyFrameToBuf(fa.pb)
+                        } else if pairSceneCut {
+                            copyFrameToBuf(alpha < 0.5 ? fa.pb : (fb ?? fa.pb))
+                        } else {
                         CVPixelBufferLockBaseAddress(fa.pb, .readOnly)
                         CVPixelBufferLockBaseAddress(fbn, .readOnly)
                         if let b0 = CVPixelBufferGetBaseAddress(fa.pb)?.assumingMemoryBound(to: UInt8.self),
                            let b1 = CVPixelBufferGetBaseAddress(fbn)?.assumingMemoryBound(to: UInt8.self) {
                             Self.blendWarp(alpha: alpha, b0: b0, br0: CVPixelBufferGetBytesPerRow(fa.pb), srcW: w, srcH: h,
                                            b1: b1, br1: CVPixelBufferGetBytesPerRow(fbn), flow: cachedFlow, flowW: cachedFW, flowH: cachedFH,
-                                           flowVecScale: 1.0 / flowInScale, maxDisp: max(48.0, 96.0 / flowInScale),
+                                           flowVecScale: 1.0 / flowInScale, maxDisp: max(40.0, 80.0 / flowInScale),
                                            motionScale: motionStrength, into: &frameBuf)
                         }
                         CVPixelBufferUnlockBaseAddress(fa.pb, .readOnly)
                         CVPixelBufferUnlockBaseAddress(fbn, .readOnly)
+                        }
                     } else {
                         copyFrameToBuf(fa.pb)
                     }
-                    try appendCurrentBuf(at: CMTime(seconds: f0 + Double(nextOut) / targetFPS, preferredTimescale: 600))
+                    let startTick = Int64((f0 * 600000.0).rounded())
+                    let tick = Int64((Double(nextOut) * 600000.0 / targetFPS).rounded())
+                    try appendCurrentBuf(at: CMTime(value: startTick + tick, timescale: 600000))
                     nextOut += 1
                     return nextOut <= maxOutGuard
                 }
@@ -522,6 +541,15 @@ final class FrameInterpolator {
                                            audioEndLimit: effDur > 0 ? effDur : 0,
                                            audioStartSec: sessionStartPTS.seconds.isFinite ? max(0, sessionStartPTS.seconds) : 0)
         let outBytes = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0
+        var measuredFPS = 0.0
+        if let outTrack = try? await AVURLAsset(url: output).loadTracks(withMediaType: .video).first,
+           let nf = try? await outTrack.load(.nominalFrameRate), nf > 0 {
+            measuredFPS = Double(nf)
+        }
+        if measuredFPS > 0 {
+            onLog(String(format: "[验证] 成片轨道实测帧率 %.2f fps（源 %.2f fps），共写入 %d 帧", measuredFPS, sourceFPS, outIdx))
+            onOutputStats?(measuredFPS, outIdx)
+        }
         onLog("[完成] 补帧完成，共输出 \(outIdx) 帧，文件大小 \(String(format: "%.1f", Double(outBytes) / 1048576.0)) MB")
     }
 
@@ -543,17 +571,30 @@ final class FrameInterpolator {
                     let sxRatio = flowW > 0 ? Double(flowW) / Double(srcW) : 0
                     let syRatio = flowH > 0 ? Double(flowH) / Double(srcH) : 0
                     for y in y0..<y1 {
-                        let rowF = Int(Double(y) * syRatio) * flowW * 2
                         let outRow = y * srcW * 4
                         let fyPos = Double(y)
                         for x in 0..<srcW {
                             var fx = 0.0, fy = 0.0
                             if fpBits != 0, flowW > 0 {
-                                let gx = min(flowW - 1, Int(Double(x) * sxRatio))
-                                let idx = rowF + gx * 2
+                                let gxF = Double(x) * sxRatio - 0.5
+                                let gyF = fyPos * syRatio - 0.5
+                                let ix0 = max(0, min(flowW - 1, Int(floor(gxF))))
+                                let iy0 = max(0, min(flowH - 1, Int(floor(gyF))))
+                                let ix1 = min(flowW - 1, ix0 + 1)
+                                let iy1 = min(flowH - 1, iy0 + 1)
+                                let wx = max(0.0, min(1.0, gxF - Double(ix0)))
+                                let wy = max(0.0, min(1.0, gyF - Double(iy0)))
                                 let fp = UnsafePointer<Float>(bitPattern: fpBits)!
-                                fx = max(-maxDisp, min(maxDisp, Double(fp[idx]) * motionScale * flowVecScale))
-                                fy = max(-maxDisp, min(maxDisp, Double(fp[idx + 1]) * motionScale * flowVecScale))
+                                let i00 = (iy0 * flowW + ix0) * 2, i10 = (iy0 * flowW + ix1) * 2
+                                let i01 = (iy1 * flowW + ix0) * 2, i11 = (iy1 * flowW + ix1) * 2
+                                let vxTop = Double(fp[i00]) * (1 - wx) + Double(fp[i10]) * wx
+                                let vxBot = Double(fp[i01]) * (1 - wx) + Double(fp[i11]) * wx
+                                let vyTop = Double(fp[i00 + 1]) * (1 - wx) + Double(fp[i10 + 1]) * wx
+                                let vyBot = Double(fp[i01 + 1]) * (1 - wx) + Double(fp[i11 + 1]) * wx
+                                let vxs = (vxTop * (1 - wy) + vxBot * wy) * motionScale * flowVecScale
+                                let vys = (vyTop * (1 - wy) + vyBot * wy) * motionScale * flowVecScale
+                                fx = max(-maxDisp, min(maxDisp, vxs))
+                                fy = max(-maxDisp, min(maxDisp, vys))
                             }
                             let fx0 = min(Double(srcW - 1), max(0, Double(x) - alpha * fx))
                             let fy0 = min(Double(srcH - 1), max(0, fyPos - alpha * fy))

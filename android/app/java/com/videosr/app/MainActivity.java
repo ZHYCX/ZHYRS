@@ -129,6 +129,7 @@ public class MainActivity extends Activity {
     // 补帧页状态与控件
     private Uri intVideoUri = null;
     private File intDirectFile = null;
+    private int intMetaGen = 0;
     private String intName = "", intInfo = "", intBaseName = "video";
     private int intFactor = 2, intDurIdx = 1, intModelIdx = 1;
     private static final String[] INT_MODEL_LABELS = {"极速运动模型", "均衡运动模型", "精细运动模型"};
@@ -147,6 +148,12 @@ public class MainActivity extends Activity {
     private ProgressBar intProgress;
     private android.widget.SeekBar intFpsSeek;
     private CompareView intPreviewCv;
+    private android.widget.VideoView intVideoView;
+    private LinearLayout intResultSegRow;
+    private TextView intOrigChip, intOutChip;
+    private View intCompareBar;
+    private int intResultMode = 1;
+    private String selftestOutPath = null;
     private Bitmap intThumb = null, intPreviewBmp = null;
     private Uri intOutputUri = null;
 
@@ -514,6 +521,7 @@ public class MainActivity extends Activity {
         int prev = currentTab;
         currentTab = Math.max(0, Math.min(PAGE_COUNT - 1, idx));
         if (currentTab < TAB_COUNT) lastMainTab = currentTab;
+        if (prev == 1 && currentTab != 1 && intVideoView != null && intVideoView.isPlaying()) intVideoView.pause();
         final int dir = currentTab >= prev ? 1 : -1;
         for (int i = 0; i < PAGE_COUNT; i++) {
             final int pageIdx = i;
@@ -1411,10 +1419,9 @@ public class MainActivity extends Activity {
         LinearLayout pc = cleanCard();
         intFactorRow = new LinearLayout(this);
         intFactorRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[] fLabels = {"1×", "2×", "3×", "4×"};
-        for (int i = 0; i < 4; i++) {
-            final int f = i + 1;
-            TextView c = cleanChip(fLabels[i], f == intFactor, v -> { intFactor = f; refreshIntChips(); updateIntFpsLabel(); });
+        for (int i = 0; i < 3; i++) {
+            final int f = i + 2;
+            TextView c = cleanChip(f + "×", f == intFactor, v -> { intFactor = f; refreshIntChips(); updateIntFpsLabel(); });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
             if (i > 0) lp.setMargins(dp(5), 0, 0, 0);
             intFactorRow.addView(c, lp);
@@ -1567,8 +1574,26 @@ public class MainActivity extends Activity {
         intPreviewCv.setSingleMode(true, "补帧预览", "补帧预览画面 · 支持 1–8× 放大并拖动调位置");
         LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, dp(188));
         ivLp.setMargins(0, dp(8), 0, 0);
-        rc.addView(intPreviewCv, ivLp);
+        android.widget.FrameLayout intPvFrame = new android.widget.FrameLayout(this);
+        intPvFrame.addView(intPreviewCv, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        intVideoView = new android.widget.VideoView(this);
+        intVideoView.setVisibility(View.GONE);
+        intVideoView.setOnPreparedListener(mp -> { mp.setLooping(true); mp.setVolume(0f, 0f); });
+        intVideoView.setOnClickListener(vv -> { if (intVideoView.isPlaying()) intVideoView.pause(); else intVideoView.start(); });
+        intPvFrame.addView(intVideoView, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        rc.addView(intPvFrame, ivLp);
         LinearLayout intBar = buildCompareBar(intPreviewCv);
+        intCompareBar = intBar;
+
+        intResultSegRow = new LinearLayout(this); intResultSegRow.setOrientation(LinearLayout.HORIZONTAL);
+        intOrigChip = cleanChip("原片", false, v -> setIntResultMode(0));
+        intOutChip = cleanChip("补帧后成片", true, v -> setIntResultMode(1));
+        LinearLayout.LayoutParams slp1 = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(0, dp(32), 1f); slp2.setMargins(dp(6), 0, 0, 0);
+        intResultSegRow.addView(intOrigChip, slp1); intResultSegRow.addView(intOutChip, slp2);
+        intResultSegRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(-1, -2); srLp.topMargin = dp(8);
+        rc.addView(intResultSegRow, srLp);
         LinearLayout.LayoutParams iblp = new LinearLayout.LayoutParams(-1, -2);
         iblp.topMargin = dp(6);
         rc.addView(intBar, iblp);
@@ -1579,7 +1604,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
         dlp.setMargins(0, dp(8), 0, 0);
         intDoneRow.setLayoutParams(dlp);
-        intPlayBtn = tv("播放", 12, TEXT, true); intShareBtn = tv("分享", 12, TEXT, true);
+        intPlayBtn = tv("外部播放", 12, TEXT, true); intShareBtn = tv("分享", 12, TEXT, true);
         styleChip(intPlayBtn, false); styleChip(intShareBtn, false);
         intPlayBtn.setGravity(Gravity.CENTER); intShareBtn.setGravity(Gravity.CENTER);
         intPlayBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(36), 1f));
@@ -1602,12 +1627,13 @@ public class MainActivity extends Activity {
     }
 
     private void refreshIntChips() {
+        if (intFactor < 2 || intFactor > 4) intFactor = 2;
         boolean multMode = !"fps".equals(intFpsMode);
         if (intFactorWrap != null) intFactorWrap.setVisibility(multMode ? View.VISIBLE : View.GONE);
         if (intFpsWrap != null) intFpsWrap.setVisibility(multMode ? View.GONE : View.VISIBLE);
         if (intFpsSeekWrap != null) intFpsSeekWrap.setVisibility(multMode ? View.GONE : View.VISIBLE);
         if (intFactorRow != null) for (int i = 0; i < intFactorRow.getChildCount(); i++) {
-            styleChip((TextView) intFactorRow.getChildAt(i), intFactor == i + 1);
+            styleChip((TextView) intFactorRow.getChildAt(i), intFactor == i + 2);
         }
         if (intDurRow != null) for (int i = 0; i < intDurRow.getChildCount(); i++) {
             styleChip((TextView) intDurRow.getChildAt(i), intDurIdx == i);
@@ -1644,7 +1670,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateIntFpsLabel() {
-        double target = "fps".equals(intFpsMode) ? (double) intTargetFps : (intFactor == 1 ? intSourceFps : Math.min(240, intSourceFps * intFactor));
+        double target = "fps".equals(intFpsMode) ? Math.max((double) intTargetFps, intSourceFps * 2.0) : Math.min(240, intSourceFps * Math.max(2, intFactor));
         if (intFpsTv != null) intFpsTv.setText(String.format(Locale.US, "目标帧率 %.1f fps（原 %.1f fps）", target, intSourceFps));
         if (intFpsSeekTv != null) intFpsSeekTv.setText(intTargetFps + "fps");
     }
@@ -1681,6 +1707,7 @@ public class MainActivity extends Activity {
     }
 
     private void readInterpMeta(final Uri u) {
+        final int gen = ++intMetaGen;
         new Thread(() -> {
             final String resolved = queryFileName(u);
             int w = 0, h = 0; double fps = 30, dur = 0;
@@ -1700,34 +1727,127 @@ public class MainActivity extends Activity {
             final String info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", fps) + "fps · " + String.format(Locale.US, "%.1f", dur) + "秒";
             final double ffps = fps;
             runOnUiThread(() -> {
-                if (intVideoUri != u) return;
+                if (gen != intMetaGen || intVideoUri != u) return;
                 if (!resolved.isEmpty()) intName = resolved;
                 intBaseName = intName.contains(".") ? intName.substring(0, intName.lastIndexOf('.')) : intName;
                 intInfoTv.setText(info); intNameTv.setText(intName);
                 intSourceFps = ffps; updateIntFpsLabel();
                 intOutputUri = null; intDoneRow.setVisibility(View.GONE);
+                resetIntResultPreview();
                 intStageTv.setText("已就绪"); intProgress.setProgress(0); intPctTv.setText("0%");
             });
         }).start();
     }
 
+    private double extractTrackFps(String path, double fallback) {
+        android.media.MediaExtractor ex = new android.media.MediaExtractor();
+        try {
+            ex.setDataSource(path);
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                android.media.MediaFormat mf = ex.getTrackFormat(i);
+                String mime = mf.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    if (mf.containsKey(android.media.MediaFormat.KEY_FRAME_RATE)) {
+                        int fr = mf.getInteger(android.media.MediaFormat.KEY_FRAME_RATE);
+                        if (fr > 0) return fr;
+                    }
+                    break;
+                }
+            }
+        } catch (Exception ignored) {} finally { ex.release(); }
+        return fallback;
+    }
+
     private void readInterpMeta(final String path) {
+        final int gen = ++intMetaGen;
+        final String expectPath = path;
         new Thread(() -> {
             int w = 0, h = 0; double fps = 30, dur = 0;
             try (MediaMetadataRetriever mmr = new MediaMetadataRetriever()) {
                 mmr.setDataSource(path);
                 w = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
                 h = Integer.parseInt(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+                String cap = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+                if (cap != null) fps = Double.parseDouble(cap);
+                if (fps < 1) fps = 30;
                 dur = Double.parseDouble(mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)) / 1000.0;
             } catch (Exception ignored) {}
-            final String info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", fps) + "fps · " + String.format(Locale.US, "%.1f", dur) + "秒";
+            fps = extractTrackFps(path, fps);
+            final double ffps = fps;
+            final String info = w + "×" + h + " · " + String.format(Locale.US, "%.1f", ffps) + "fps · " + String.format(Locale.US, "%.1f", dur) + "秒";
             runOnUiThread(() -> {
+                if (gen != intMetaGen) return;
+                if (intDirectFile == null || !expectPath.equals(intDirectFile.getAbsolutePath())) return;
                 intNameTv.setText(intName); intInfoTv.setText(info);
-                intSourceFps = fps; updateIntFpsLabel();
+                intSourceFps = ffps; updateIntFpsLabel();
                 intOutputUri = null; intDoneRow.setVisibility(View.GONE);
+                resetIntResultPreview();
                 intStageTv.setText("已就绪"); intProgress.setProgress(0); intPctTv.setText("0%");
             });
         }).start();
+    }
+
+    private Uri intSourcePlayUri() {
+        if (intVideoUri != null) return intVideoUri;
+        if (intDirectFile != null) return Uri.fromFile(intDirectFile);
+        return null;
+    }
+
+    private void resetIntResultPreview() {
+        try {
+            if (intVideoView != null) { intVideoView.stopPlayback(); intVideoView.setTag(null); intVideoView.setVisibility(View.GONE); }
+            if (intPreviewCv != null) intPreviewCv.setVisibility(View.VISIBLE);
+            if (intCompareBar != null) intCompareBar.setVisibility(View.VISIBLE);
+            if (intResultSegRow != null) intResultSegRow.setVisibility(View.GONE);
+            intResultMode = 1;
+        } catch (Exception ignored) {}
+    }
+
+    private void setIntResultMode(int mode) {
+        Uri uri = mode == 0 ? intSourcePlayUri() : intOutputUri;
+        int m = mode;
+        if (uri == null) { m = m == 0 ? 1 : 0; uri = m == 0 ? intSourcePlayUri() : intOutputUri; }
+        intResultMode = m;
+        if (intOrigChip != null) styleChip(intOrigChip, intResultMode == 0);
+        if (intOutChip != null) styleChip(intOutChip, intResultMode == 1);
+        if (uri == null || intVideoView == null) return;
+        if (intPreviewCv != null) intPreviewCv.setVisibility(View.GONE);
+        if (intCompareBar != null) intCompareBar.setVisibility(View.GONE);
+        if (intResultSegRow != null) intResultSegRow.setVisibility(View.VISIBLE);
+        intVideoView.setVisibility(View.VISIBLE);
+        intVideoView.bringToFront();
+        Uri cur = (Uri) intVideoView.getTag();
+        if (cur == null || !cur.equals(uri)) {
+            intVideoView.setTag(uri);
+            intVideoView.setVideoURI(uri);
+        }
+        intVideoView.start();
+    }
+
+    private void writeSelftestResult(String outP, int frames, String destPath) {
+        try {
+            java.io.File srcF = new java.io.File(outP), dstF = new java.io.File(destPath);
+            java.io.FileInputStream in = new java.io.FileInputStream(srcF);
+            java.io.FileOutputStream out = new java.io.FileOutputStream(dstF);
+            byte[] buf = new byte[65536]; int r;
+            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            in.close(); out.close();
+            dstF.setReadable(true, false);
+            String json = String.format(Locale.US, "{\"ok\":true,\"sourceFPS\":%.4f,\"measuredFPS\":%.4f,\"outFrames\":%d,\"output\":\"%s\"}",
+                    FrameInterpProcessor.lastMeasuredSrcFps, FrameInterpProcessor.lastMeasuredOutFps, frames, destPath);
+            android.util.Log.i("FrameInterpSelfTest", "RESULT " + json);
+            java.io.FileWriter fw = new java.io.FileWriter(destPath + ".json");
+            fw.write(json); fw.close();
+            new java.io.File(destPath + ".json").setReadable(true, false);
+        } catch (Exception e) {
+            try {
+                String ej = "{\"ok\":false,\"error\":\"" + String.valueOf(e.getMessage()).replace("\"", "'") + "\"}";
+                android.util.Log.e("FrameInterpSelfTest", "RESULT " + ej);
+                java.io.FileWriter fw = new java.io.FileWriter(destPath + ".json");
+                fw.write(ej); fw.close();
+                new java.io.File(destPath + ".json").setReadable(true, false);
+            } catch (Exception ignored) {}
+        }
     }
 
     private void startInterpTask() {
@@ -1735,6 +1855,7 @@ public class MainActivity extends Activity {
         intRunning = true;
         intStartBtn.setText("停止补帧"); styleMainBtn(intStartBtn, true, true);
         intDoneRow.setVisibility(View.GONE);
+        resetIntResultPreview();
         intStageTv.setText("初始化补帧…"); intProgress.setProgress(0); intPctTv.setText("0%");
         final double maxDur = DUR_VALUES[intDurIdx];
         final int factor = intFactor;
@@ -1765,8 +1886,12 @@ public class MainActivity extends Activity {
                             intRunning = false; intOutputUri = uri;
                             intStartBtn.setText("开始补帧"); styleMainBtn(intStartBtn, true, false);
                             intStageTv.setText("补帧完成 · 已存相册"); intProgress.setProgress(1000); intPctTv.setText("100%");
-                            intStatsTv.setText(String.format(Locale.US, "共 %d 帧 · %.1f MB · %.1f 秒", frames, mb, sec));
+                            double mfps = FrameInterpProcessor.lastMeasuredOutFps, sfps = FrameInterpProcessor.lastMeasuredSrcFps;
+                            intStatsTv.setText(String.format(Locale.US, "源 %.1f → 实测 %.1f fps · 共 %d 帧 · %.1f MB", sfps, mfps, frames, mb));
                             intDoneRow.setVisibility(View.VISIBLE);
+                            if (intResultSegRow != null) intResultSegRow.setVisibility(View.VISIBLE);
+                            setIntResultMode(1);
+                            if (selftestOutPath != null) writeSelftestResult(p, frames, selftestOutPath);
                         });
                     }
                     @Override public void onError(String msg) {
@@ -2485,7 +2610,8 @@ public class MainActivity extends Activity {
             if (intent.hasExtra("intShortEdge")) { intShortEdge = intent.getIntExtra("intShortEdge", 0); prefs.edit().putInt("int_short_edge", intShortEdge).apply(); }
             if (intent.hasExtra("intDurIdx")) { intDurIdx = intent.getIntExtra("intDurIdx", 1); prefs.edit().putInt("int_dur_idx", intDurIdx).apply(); }
             adoptInterpDirectFile(new File(intPath));
-            intFactor = intent.getIntExtra("factor", 2); refreshIntChips(); updateIntFpsLabel();
+            if (intent.hasExtra("selftestOut")) selftestOutPath = intent.getStringExtra("selftestOut");
+            intFactor = Math.max(2, intent.getIntExtra("factor", 2)); refreshIntChips(); updateIntFpsLabel();
             switchTab(1);
             new android.os.Handler(getMainLooper()).postDelayed(this::startInterpTask, 600);
         }
@@ -3000,7 +3126,7 @@ public class MainActivity extends Activity {
 
         comboMultWrap = new LinearLayout(this); comboMultWrap.setOrientation(LinearLayout.HORIZONTAL);
         comboFactorRow = new LinearLayout(this); comboFactorRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int f : new int[]{1, 2, 3, 4}) {
+        for (int f : new int[]{2, 3, 4}) {
             final int fv = f;
             TextView c = cleanChip(f + "×", comboFactor == f, v -> {
                 comboFactor = fv; refreshComboChips(); updateComboFpsLabel();
@@ -3162,6 +3288,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshComboChips() {
+        if (comboFactor < 2 || comboFactor > 4) comboFactor = 2;
         if (comboModeRow == null) return;
         boolean mult = "mult".equals(comboFpsMode);
         comboModeRow.getChildAt(0).setSelected(mult); styleChip((TextView) comboModeRow.getChildAt(0), mult);
@@ -3175,7 +3302,7 @@ public class MainActivity extends Activity {
             }
         }
         if (comboFactorRow != null) for (int i = 0; i < comboFactorRow.getChildCount(); i++) {
-            styleChip((TextView) comboFactorRow.getChildAt(i), comboFactor == i + 1);
+            styleChip((TextView) comboFactorRow.getChildAt(i), comboFactor == i + 2);
         }
         refreshComboFpsChipsOnly();
         if (comboFpsSeek != null && comboFpsSeek.getProgress() != comboTargetFps - 24) comboFpsSeek.setProgress(Math.max(0, comboTargetFps - 24));

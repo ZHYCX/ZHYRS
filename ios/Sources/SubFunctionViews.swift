@@ -436,7 +436,10 @@ struct InterpolationTabView: View {
     @State private var isRunning = false
     @State private var percent: Double = 0
     @State private var stage = "待开始"
-    @State private var statsLine = "支持 1–4 倍帧率补帧"
+    @State private var statsLine = "支持 2–4 倍帧率运动补偿补帧"
+    @State private var resultSeg = 1
+    @State private var showResultPlayer = false
+    @State private var measuredOutFPS: Double = 0
     @State private var preview: UIImage?
     @State private var outputURL: URL?
     @State private var saved = false
@@ -452,7 +455,7 @@ struct InterpolationTabView: View {
     @State private var importToken = 0
     @State private var interpRunToken: UUID?
 
-    private let factorOptions = [1, 2, 3, 4].map { CleanChipOption(id: String($0), title: "\($0)×") }
+    private let factorOptions = [2, 3, 4].map { CleanChipOption(id: String($0), title: "\($0)×") }
     private var flowAccuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy {
         switch flowModelId { case "fast": return .low; case "high": return .high; case "ultra": return .veryHigh; default: return .medium }
     }
@@ -553,13 +556,28 @@ struct InterpolationTabView: View {
                             ProgressView(value: min(100, max(0, percent)), total: 100).tint(.primary)
                                 .animation(.easeOut(duration: 0.35), value: percent)
                             Text(statsLine).font(.caption2).foregroundColor(.secondary)
-                            SingleImageZoomView(
-                                image: preview ?? thumb,
-                                label: (preview != nil || thumb != nil) ? "补帧预览" : "视频预览",
-                                height: 185,
-                                placeholder: "选择素材后在此预览画面",
-                                onExpand: (preview != nil || thumb != nil) ? { showFullPreview = true } : nil
-                            )
+                            if outputURL != nil, !isRunning {
+                                Picker("", selection: $resultSeg) {
+                                    Text("原片").tag(0)
+                                    Text("补帧后成片").tag(1)
+                                }
+                                .pickerStyle(.segmented)
+                                VideoPreviewPanel(
+                                    url: resultSeg == 1 ? outputURL : inputURL,
+                                    badge: resultSeg == 1 ? (measuredOutFPS > 0 ? String(format: "补帧后 · 实测 %.0f fps", measuredOutFPS) : "补帧后成片") : String(format: "原片 · %.1f fps", sourceFPS),
+                                    height: 195,
+                                    onExpand: { showResultPlayer = true }
+                                )
+                                .id(resultSeg)
+                            } else {
+                                SingleImageZoomView(
+                                    image: preview ?? thumb,
+                                    label: (preview != nil || thumb != nil) ? "处理中画面预览" : "视频预览",
+                                    height: 185,
+                                    placeholder: "选择素材后在此预览画面",
+                                    onExpand: (preview != nil || thumb != nil) ? { showFullPreview = true } : nil
+                                )
+                            }
                             if outputURL != nil && !isRunning {
                                 HStack(spacing: 8) {
                                     Button { saveToPhotos() } label: {
@@ -626,7 +644,7 @@ struct InterpolationTabView: View {
                                 Text("画质").font(.caption).foregroundColor(.secondary).frame(width: 38, alignment: .leading)
                                 CleanChipGroup(options: [CleanChipOption(id: "0", title: "原生"), CleanChipOption(id: "1080", title: "1080P"), CleanChipOption(id: "720", title: "720P")], selection: Binding(get: { String(shortEdgeOpt) }, set: { shortEdgeOpt = Int($0) ?? 0 }))
                             }
-                            Text("目标帧率 \(targetFPSLabel)\(fpsMode == "fps" ? " · 按时间戳插值，24/30 源也能补到 60/120" : " · 1× 原帧直通最快")").font(.caption2).foregroundColor(.secondary)
+                            Text("目标帧率 \(targetFPSLabel)\(fpsMode == "fps" ? " · 按时间戳插值，24/30 源也能补到 60/120" : " · 2–4× 运动补偿插帧，自动避开源帧率直通")").font(.caption2).foregroundColor(.secondary)
                             Text("大尺寸视频（如 2560×1916）选 1080P 输出更流畅不易拥塞；重复/近似帧自动跳算光流提速").font(.caption2).foregroundColor(.secondary)
                         }.cleanCard()
                         .disabled(isRunning).opacity(isRunning ? 0.75 : 1)
@@ -687,7 +705,10 @@ struct InterpolationTabView: View {
             }
             .onAppear { if inputURL == nil { restoreLast() } }
             .sheet(isPresented: $showFullPreview) {
-                MaterialZoomSheet(image: preview ?? thumb, title: preview != nil ? "补帧输出预览" : inputName)
+                MaterialZoomSheet(image: preview ?? thumb, title: preview != nil ? "处理中预览" : inputName)
+            }
+            .sheet(isPresented: $showResultPlayer) {
+                if let u = (resultSeg == 1 ? outputURL : inputURL) { ComboPlayerSheet(url: u) }
             }
             .alert("提示", isPresented: Binding(get: { errorMsg != nil }, set: { if !$0 { errorMsg = nil } })) {
                 Button("知道了", role: .cancel) {}
@@ -819,8 +840,10 @@ struct InterpolationTabView: View {
     private func startInterp() {
         guard let input = inputURL, !isRunning else { return }
         guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
-        isRunning = true; saved = false; percent = 0; outputURL = nil
-        let factor = self.factor
+        isRunning = true; saved = false; percent = 0; outputURL = nil; measuredOutFPS = 0; resultSeg = 1
+        final class OutFpsBox: @unchecked Sendable { var fps = 0.0 }
+        let fpsBox = OutFpsBox()
+        let factor = max(2, self.factor)
         let maxDur: [Double] = [3, 5, 10, 0]
         let maxDuration = maxDur[min(max(0, durIndex), 3)]
         let outDir = MediaStorage.documentsDir().appendingPathComponent("VideoSR", isDirectory: true)
@@ -849,8 +872,8 @@ struct InterpolationTabView: View {
                 interp = nil
                 switch result {
                 case .success:
-                    percent = 100; stage = "补帧完成"; outputURL = out
-                    statsLine = "补帧完成，可保存到相册或分享"
+                    percent = 100; stage = "补帧完成"; outputURL = out; resultSeg = 1
+                    statsLine = fpsBox.fps > 0 ? String(format: "补帧完成：源 %.1f fps → 实测输出 %.1f fps，预览框已自动循环播放", sourceFPS, fpsBox.fps) : "补帧完成，预览框已自动播放成片，可保存到相册"
                 case .failure(let error):
                     if TaskLifecycleCenter.isUserCancellation(error) || error.localizedDescription != "已取消补帧" && error.localizedDescription == "已取消" {
                         stage = "已停止"
@@ -868,6 +891,7 @@ struct InterpolationTabView: View {
                     targetFPSOverride: fpsModeSnapshot == "fps" ? targetFPSSnapshot : nil, targetShortEdge: shortEdgeSnapshot,
                     onMeta: { m in
                         Task { @MainActor in
+                            sourceFPS = m.sourceFPS
                             if isRunning { statsLine = "原 \(String(format: "%.1f", m.sourceFPS)) → 目标 \(String(format: "%.1f", m.targetFPS)) fps · 约 \(m.estFrames) 帧" }
                         }
                     },
@@ -891,7 +915,11 @@ struct InterpolationTabView: View {
                             }
                         }
                     },
-                    onPreview: { img in Task { @MainActor in if isRunning { preview = img } } }
+                    onPreview: { img in Task { @MainActor in if isRunning { preview = img } } },
+                    onOutputStats: { fps, _ in
+                        fpsBox.fps = fps
+                        Task { @MainActor in measuredOutFPS = fps }
+                    }
                 )
             }
         )

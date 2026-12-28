@@ -28,13 +28,14 @@ import java.util.Locale;
 public class FrameInterpProcessor {
     private static volatile boolean cancelFlag = false;
     public static void cancel() { cancelFlag = true; }
+    public static volatile double lastMeasuredSrcFps = 0, lastMeasuredOutFps = 0;
 
     public static void run(final Context ctx, final File inputFile, final String displayBaseName,
                            final int factor, final double maxDurationSec, final int modelProfile, final int motionPct,
                            final double targetFpsOverride, final int targetShortEdge,
                            final VideoProcessor.Callback cb) {
         cancelFlag = false;
-        final int f = Math.max(1, Math.min(4, factor));
+        final int f = Math.max(2, Math.min(4, factor));
         final int mp = Math.max(0, Math.min(2, modelProfile));
         final int mpct = Math.max(0, Math.min(150, motionPct));
         new Thread(() -> runInternal(ctx, inputFile, displayBaseName, f, maxDurationSec, mp, mpct, targetFpsOverride, targetShortEdge, cb)).start();
@@ -102,7 +103,7 @@ public class FrameInterpProcessor {
     private static void runInternal(Context ctx, File inputFile, String displayBaseName, int factor, double maxDurationSec, int modelProfile, int motionPct, double targetFpsOverride, int targetShortEdge, VideoProcessor.Callback cb) {
         long tStart = System.currentTimeMillis();
         final int mvBlock = modelProfile == 0 ? 24 : (modelProfile == 2 ? 12 : 16);
-        final int mvSearch = modelProfile == 0 ? 10 : (modelProfile == 2 ? 18 : 12);
+        final int mvSearch = modelProfile == 0 ? 64 : (modelProfile == 2 ? 120 : 88);
         MediaCodec decoder = null, encoder = null;
         ImageReader reader = null;
         GlEncoderSurface gl = null;
@@ -133,8 +134,10 @@ public class FrameInterpProcessor {
             try { fpsF = vFmt.getFloat(MediaFormat.KEY_FRAME_RATE); }
             catch (Exception e1) { try { fpsF = vFmt.getInteger(MediaFormat.KEY_FRAME_RATE); } catch (Exception ignored) {} }
             double srcFps = fpsF >= 1 ? fpsF : 30.0;
-            double outFps = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride)) : (factor == 1 ? srcFps : Math.min(240.0, srcFps * factor));
-            final boolean isPass = (targetFpsOverride <= 0 && factor == 1) || Math.abs(outFps - srcFps) < 0.4;
+            double outFpsCalc = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride)) : (factor <= 1 ? srcFps * 2.0 : Math.min(240.0, srcFps * factor));
+            if (outFpsCalc <= srcFps + 0.4) outFpsCalc = Math.min(240.0, Math.max(srcFps * 2.0, outFpsCalc * 2.0));
+            final double outFps = Math.min(240.0, outFpsCalc);
+            final boolean isPass = Math.abs(outFps - srcFps) < 0.4;
             int codedW = vFmt.getInteger(MediaFormat.KEY_WIDTH) & ~1;
             int codedH = vFmt.getInteger(MediaFormat.KEY_HEIGHT) & ~1;
             boolean r90 = (rot % 180) != 0;
@@ -152,9 +155,9 @@ public class FrameInterpProcessor {
             cb.onLog(String.format(Locale.US, "补帧参数：%d×%d 原 %.1f fps → 目标 %.1f fps%s", outW, outH, srcFps, outFps, isPass ? "（原帧直通）" : "（按时间戳插值）"));
 
             outFile = new File(ctx.getCacheDir(), "interp_" + System.currentTimeMillis() + ".mp4");
-            int encFpsInt = Math.max(15, Math.min(120, (int) Math.round(outFps))); // 编码器提示上限120，成片帧率由真实PTS驱动
-            int bitrate = (int) Math.min(45_000_000L, Math.max(6_000_000L, (long) (outW * (double) outH * encFpsInt * 0.14)));
-            VideoProcessor.EncoderPair ep = VideoProcessor.startSurfaceEncoder(outW, outH, outFps > 120 ? 120 : Math.max(1, (int) Math.round(outFps)), bitrate, encFpsInt, cb);
+            int encFpsInt = Math.max(15, Math.min(240, (int) Math.round(outFps))); // KEY_FRAME_RATE 与目标帧率一致，PTS 亦严格按目标步长写入
+            int bitrate = (int) Math.min(50_000_000L, Math.max(6_000_000L, (long) (outW * (double) outH * encFpsInt * 0.14)));
+            VideoProcessor.EncoderPair ep = VideoProcessor.startSurfaceEncoder(outW, outH, encFpsInt, bitrate, encFpsInt, cb);
             encoder = ep.enc;
             gl = new GlEncoderSurface(ep.surf, outW, outH);
             pump = new EncPump(encoder, new MediaMuxer(outFile.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4));
@@ -170,7 +173,7 @@ public class FrameInterpProcessor {
             byte[] prevRgb = null;
             int outFrames = 0, lastPrevCb = -100;
             double nextT = 0;
-            long lastDrawnNs = -1, lastDrawnPtsUs = 0;
+            long lastDrawnNs = -1, lastDrawnPtsUs = 0, firstDrawnNs = -1;
             long eosSentAtMs = 0;
             long lastOutBeatMs = System.currentTimeMillis();
 
@@ -229,13 +232,14 @@ public class FrameInterpProcessor {
                                 if (isPass) {
                                     long ptsNs = (long) Math.round(relA * 1_000_000_000L);
                                     if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + 100_000L;
-                                    lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
+                                    if (firstDrawnNs < 0) firstDrawnNs = ptsNs; lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
                                     gl.drawFrame(prevRgb, ptsNs);
                                     outFrames++;
                                     pump.pump(false);
                                 } else {
-                                    int[] mvs = null;
+                                    float[] mvs = null;
                                     boolean mvReady = false;
+                                    float pairDiff = tinyMeanDiff(prevRgb, rgb, outW, outH);
                                     while (nextT < relB - 1e-6) {
                                         if (cancelFlag) { cb.onError("已取消补帧"); return; }
                                         if (maxDurationSec > 0 && nextT >= maxDurationSec + 1e-6) break;
@@ -243,16 +247,18 @@ public class FrameInterpProcessor {
                                         byte[] outFrame;
                                         if (alpha <= 0.001) outFrame = prevRgb;
                                         else if (alpha >= 0.999) outFrame = rgb;
+                                        else if (pairDiff < 0.05f) outFrame = prevRgb;
+                                        else if (pairDiff > 65f) outFrame = alpha < 0.5 ? prevRgb : rgb;
                                         else {
                                             if (!mvReady) {
                                                 mvReady = true;
-                                                mvs = tinyMeanDiff(prevRgb, rgb, outW, outH) < 1.5f ? null : estimateMotion(prevRgb, outW, outH, mvBlock, mvSearch);
+                                                mvs = estimateMotion(prevRgb, rgb, outW, outH, mvBlock, mvSearch);
                                             }
                                             outFrame = blendMotion(prevRgb, rgb, outW, outH, alpha, mvs, mvBlock, motionPct / 100.0);
                                         }
                                         long ptsNs = (long) Math.round(nextT * 1_000_000_000L);
                                         if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + (long) (1e9 / Math.max(1.0, outFps) / 2.0);
-                                        lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
+                                        if (firstDrawnNs < 0) firstDrawnNs = ptsNs; lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
                                         gl.drawFrame(outFrame, ptsNs);
                                         outFrames++;
                                         pump.pump(false);
@@ -288,7 +294,7 @@ public class FrameInterpProcessor {
                         // 写出最后一帧保持时长完整
                         long finNs = (long) Math.round((lastPtsUs - firstPtsUs + 1000000.0 / outFps) * 1000L);
                         if (finNs <= lastDrawnNs) finNs = lastDrawnNs + Math.max(100_000L, (long) (1e9 / outFps));
-                        lastDrawnNs = finNs; lastDrawnPtsUs = finNs / 1000L;
+                        if (firstDrawnNs < 0) firstDrawnNs = finNs; lastDrawnNs = finNs; lastDrawnPtsUs = finNs / 1000L;
                         gl.drawFrame(prevRgb, finNs);
                         outFrames++;
                         prevRgb = null;
@@ -307,6 +313,11 @@ public class FrameInterpProcessor {
             pump.stopMuxer();
             pump = null;
             extractor.release();
+
+            lastMeasuredSrcFps = srcFps;
+            long spanNs = lastDrawnNs - firstDrawnNs;
+            lastMeasuredOutFps = (outFrames > 1 && spanNs > 0) ? (outFrames - 1) * 1e9 / spanNs : outFps;
+            cb.onLog(String.format(Locale.US, "成片实测输出帧率 %.2f fps（源 %.2f fps），共写入 %d 帧", lastMeasuredOutFps, srcFps, outFrames));
 
             if (outFile.length() >= 1024 && outFrames > 0) {
                 cb.onProgress(99.5, outFrames, estTotal, 0, 0, (System.currentTimeMillis() - tStart) / 1000, "正在无损合并原音轨…");
@@ -358,56 +369,218 @@ public class FrameInterpProcessor {
         }
     }
 
-    static int[] estimateMotion(byte[] rgb0, int w, int h, int block, int search) {
-        int gx = Math.max(1, w / block), gy = Math.max(1, h / block);
-        int[] luma = new int[w * h];
-        for (int i = 0; i < w * h; i++) {
-            int p = i * 3;
-            luma[i] = ((rgb0[p] & 0xff) * 30 + (rgb0[p + 1] & 0xff) * 59 + (rgb0[p + 2] & 0xff) * 11) >> 6;
-        }
-        int[] out = new int[gx * gy * 2];
-        for (int by = 0; by < gy; by++) {
-            int baseY = by * block;
-            for (int bx = 0; bx < gx; bx++) {
-                int baseX = bx * block;
-                int bestCost = Integer.MAX_VALUE, bestDx = 0, bestDy = 0;
-                for (int dy = -search; dy <= search; dy += 2) {
-                    int yy = Math.min(h - block, Math.max(0, baseY + dy));
-                    for (int dx = -search; dx <= search; dx += 2) {
-                        int xx = Math.min(w - block, Math.max(0, baseX + dx));
-                        int cost = 0;
-                        for (int sy = 0; sy < block; sy += 4) {
-                            int r0 = (baseY + sy) * w + baseX, r1 = (yy + sy) * w + xx;
-                            for (int sx = 0; sx < block; sx += 4) cost += Math.abs(luma[r0 + sx] - luma[r1 + sx]);
-                        }
-                        cost += (Math.abs(dx) + Math.abs(dy)) * 2;
-                        if (cost < bestCost) { bestCost = cost; bestDx = xx - baseX; bestDy = yy - baseY; }
-                    }
-                }
-                out[(by * gx + bx) * 2] = bestDx;
-                out[(by * gx + bx) * 2 + 1] = bestDy;
-            }
+    private static byte[] toLumaFull(byte[] rgb, int w, int h) {
+        byte[] out = new byte[w * h];
+        for (int i = 0, p = 0; i < out.length; i++, p += 3) {
+            out[i] = (byte) (((rgb[p] & 0xff) * 77 + (rgb[p + 1] & 0xff) * 150 + (rgb[p + 2] & 0xff) * 29) >> 8);
         }
         return out;
     }
 
-    static byte[] blendMotion(byte[] rgb0, byte[] rgb1, int w, int h, double alpha, int[] mvs, int block, double motionScale) {
+    private static byte[] downsampleLuma(byte[] src, int w, int h, int factor, int[] dims) {
+        int dw = Math.max(1, w / factor), dh = Math.max(1, h / factor);
+        dims[0] = dw; dims[1] = dh;
+        byte[] out = new byte[dw * dh];
+        for (int y = 0; y < dh; y++) {
+            int sy = Math.min(h - 1, y * factor);
+            for (int x = 0; x < dw; x++) out[y * dw + x] = src[sy * w + Math.min(w - 1, x * factor)];
+        }
+        return out;
+    }
+
+    private static long sadLuma(byte[] l0, byte[] l1, int w, int h, int x0, int y0, int bw, int bh, int dx, int dy, int step) {
+        int xe = Math.min(w, x0 + bw), ye = Math.min(h, y0 + bh);
+        long sad = 0;
+        for (int y = Math.max(0, y0); y < ye; y += step) {
+            int yy1 = Math.min(h - 1, Math.max(0, y + dy));
+            int r0 = y * w, r1 = yy1 * w;
+            for (int x = Math.max(0, x0); x < xe; x += step) {
+                int xx1 = Math.min(w - 1, Math.max(0, x + dx));
+                sad += Math.abs((l0[r0 + x] & 0xff) - (l1[r1 + xx1] & 0xff));
+            }
+        }
+        return sad;
+    }
+
+    private static int[] refineLuma(byte[] l0, byte[] l1, int w, int h, int x0, int y0, int bw, int bh, int seedX, int seedY, int radius, int step, long biasRefX, long biasRefY) {
+        int bestDx = seedX, bestDy = seedY;
+        long bestSad = sadLuma(l0, l1, w, h, x0, y0, bw, bh, seedX, seedY, step);
+        int xs = Math.max(1, (int) ((long)(Math.min(w, x0+bw) - Math.max(0, x0)) * (Math.min(h, y0+bh) - Math.max(0, y0)) / (step*step) / 4));
+        long best = bestSad * 100L + (Math.abs(seedX - biasRefX) + Math.abs(seedY - biasRefY)) * 12L;
+        for (int dy = -radius; dy <= radius; dy++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                int tx = seedX + dx, ty = seedY + dy;
+                long sad = sadLuma(l0, l1, w, h, x0, y0, bw, bh, tx, ty, step);
+                long sc = sad * 100L + (Math.abs(tx - biasRefX) + Math.abs(ty - biasRefY)) * 12L;
+                if (sc < best) { best = sc; bestDx = tx; bestDy = ty; bestSad = sad; }
+            }
+        }
+        return new int[]{bestDx, bestDy, (int) Math.min(Integer.MAX_VALUE, bestSad * 10L / Math.max(1, xs * 10))};
+    }
+
+
+    private static final int[][] HEX_BIG = {{-2,-1},{0,-2},{2,-1},{2,1},{0,2},{-2,1}};
+    private static final int[][] HEX_SMALL = {{-1,0},{-1,1},{0,1},{1,0},{1,-1},{0,-1}};
+
+    /** 六边形快速搜索：从预测起点出发，通常 20~60 次匹配即可收敛到全局最优附近 */
+    private static int[] hexSearch(byte[] c0, byte[] c1, int cw, int ch, int x0, int y0, int bw, int bh, int initX, int initY, int srMax, long biasRefX, long biasRefY) {
+        int bx = Math.max(-srMax, Math.min(srMax, initX)), by = Math.max(-srMax, Math.min(srMax, initY));
+        long best = sadLuma(c0, c1, cw, ch, x0, y0, bw, bh, bx, by, 1) * 100L + (Math.abs(bx - biasRefX) + Math.abs(by - biasRefY)) * 6L;
+        for (int it = 0; it < 8; it++) {
+            boolean moved = false;
+            for (int k = 0; k < 6; k++) {
+                int tx = bx + HEX_BIG[k][0], ty = by + HEX_BIG[k][1];
+                if (Math.abs(tx) > srMax || Math.abs(ty) > srMax) continue;
+                long sc = sadLuma(c0, c1, cw, ch, x0, y0, bw, bh, tx, ty, 1) * 100L + (Math.abs(tx - biasRefX) + Math.abs(ty - biasRefY)) * 6L;
+                if (sc < best) { best = sc; bx = tx; by = ty; moved = true; }
+            }
+            if (!moved) break;
+        }
+        // 菱形小六角精修
+        for (int it = 0; it < 3; it++) {
+            boolean moved = false;
+            for (int k = 0; k < 6; k++) {
+                int tx = bx + HEX_SMALL[k][0], ty = by + HEX_SMALL[k][1];
+                long sc = sadLuma(c0, c1, cw, ch, x0, y0, bw, bh, tx, ty, 1) * 100L + (Math.abs(tx - biasRefX) + Math.abs(ty - biasRefY)) * 6L;
+                if (sc < best) { best = sc; bx = tx; by = ty; moved = true; }
+            }
+            if (!moved) break;
+        }
+        return new int[]{bx, by};
+    }
+
+    private static int[] diamondRefine(byte[] l0, byte[] l1, int w, int h, int x0, int y0, int bw, int bh, int seedX, int seedY, int radius, int step, long biasRefX, long biasRefY) {
+        int bx = seedX, by = seedY;
+        long bestSad = sadLuma(l0, l1, w, h, x0, y0, bw, bh, bx, by, step);
+        long best = bestSad * 100L;
+        for (int it = 0; it < 6; it++) {
+            boolean moved = false;
+            int[][] dirs = {{0,-radius},{-radius,0},{radius,0},{0,radius},{-radius/2,-radius/2},{radius/2,-radius/2},{radius/2,radius/2},{-radius/2,radius/2}};
+            for (int k = 0; k < dirs.length; k++) {
+                int tx = bx + dirs[k][0], ty = by + dirs[k][1];
+                long sad = sadLuma(l0, l1, w, h, x0, y0, bw, bh, tx, ty, step);
+                long sc = sad * 100L + (Math.abs(tx - biasRefX) + Math.abs(ty - biasRefY)) * 3L;
+                if (sc < best) { best = sc; bestSad = sad; bx = tx; by = ty; moved = true; }
+            }
+            if (!moved) break;
+        }
+        // 最后 3x3 步长 1 微调保证 1 像素精度
+        int sx = bx, sy = by;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            long sad = sadLuma(l0, l1, w, h, x0, y0, bw, bh, sx+dx, sy+dy, 1);
+            if (sad < bestSad) { bestSad = sad; bx = sx+dx; by = sy+dy; }
+        }
+        return new int[]{bx, by};
+    }
+    /** 三级金字塔（1/6 → 1/3 → 1/1 全分辨率）双帧块匹配，输出每块从 rgb0 到 rgb1 的全分辨率像素位移 */
+    static float[] estimateMotion(byte[] rgb0, byte[] rgb1, int w, int h, int block, int search) {
+        final int cellFull = Math.max(8, block);
+        final byte[] f0 = toLumaFull(rgb0, w, h), f1 = toLumaFull(rgb1, w, h);
+        final int[] d1 = new int[2], d2 = new int[2];
+        final int f1x = Math.max(2, (int) Math.ceil(w / 640.0)); // 中层降采样（约640宽）
+        final int f2x = f1x * 2;                                 // 粗层再降一半
+        byte[] m0 = downsampleLuma(f0, w, h, f1x, d1), m1 = downsampleLuma(f1, w, h, f1x, d1);
+        int mw = d1[0], mh = d1[1];
+        byte[] c0 = downsampleLuma(m0, mw, mh, 2, d2), c1 = downsampleLuma(m1, mw, mh, 2, d2);
+        int cw = d2[0], ch = d2[1];
+
+        final int gx = (w + cellFull - 1) / cellFull, gy = (h + cellFull - 1) / cellFull;
+        final float[] mvs = new float[gx * gy * 2];
+        final int srFull = Math.max(search, Math.round(w * 0.06f));
+        final int srC = Math.min(12, Math.max(4, Math.round(srFull / (float) (f1x * 2))));
+
+        for (int by = 0; by < gy; by++) {
+            for (int bx = 0; bx < gx; bx++) {
+                int x0 = bx * cellFull, y0 = by * cellFull;
+                int bw = Math.min(cellFull, w - x0), bh = Math.min(cellFull, h - y0);
+                // 1) 全分辨率静态块检测：平均绝对误差 < 1.6 直接给 0 矢量
+                long s0 = sadLuma(f0, f1, w, h, x0, y0, bw, bh, 0, 0, 2);
+                long nSamp = Math.max(1, ((bw + 1) / 2) * ((bh + 1) / 2));
+                if (s0 <= nSamp * 3) {
+                    mvs[(by * gx + bx) * 2] = 0; mvs[(by * gx + bx) * 2 + 1] = 0;
+                    continue;
+                }
+                // 2) 以左/上邻域和 (0,0) 为预测起点的六边形粗搜 + 中层精修 + 全分辨率菱形精修
+                int leftX = bx > 0 ? Math.round(mvs[(by * gx + bx - 1) * 2] / (f1x * 2)) : 0;
+                int leftY = bx > 0 ? Math.round(mvs[(by * gx + bx - 1) * 2 + 1] / (f1x * 2)) : 0;
+                int upX = by > 0 ? Math.round(mvs[((by - 1) * gx + bx) * 2] / (f1x * 2)) : 0;
+                int upY = by > 0 ? Math.round(mvs[((by - 1) * gx + bx) * 2 + 1] / (f1x * 2)) : 0;
+                int cx0 = x0 / (f1x * 2), cy0 = y0 / (f1x * 2), cbw = Math.max(2, bw / (f1x * 2)), cbh = Math.max(2, bh / (f1x * 2));
+                int[] h0 = hexSearch(c0, c1, cw, ch, cx0, cy0, cbw, cbh, 0, 0, srC, 0, 0);
+                int[] bestHex = h0;
+                long bestSc = sadLuma(c0, c1, cw, ch, cx0, cy0, cbw, cbh, h0[0], h0[1], 1);
+                if (bx > 0) {
+                    int[] hl = hexSearch(c0, c1, cw, ch, cx0, cy0, cbw, cbh, leftX, leftY, srC, h0[0], h0[1]);
+                    long sc = sadLuma(c0, c1, cw, ch, cx0, cy0, cbw, cbh, hl[0], hl[1], 1);
+                    if (sc < bestSc) { bestSc = sc; bestHex = hl; }
+                }
+                if (by > 0) {
+                    int[] hu = hexSearch(c0, c1, cw, ch, cx0, cy0, cbw, cbh, upX, upY, srC, bestHex[0], bestHex[1]);
+                    long sc = sadLuma(c0, c1, cw, ch, cx0, cy0, cbw, cbh, hu[0], hu[1], 1);
+                    if (sc < bestSc) { bestSc = sc; bestHex = hu; }
+                }
+                int mx0 = x0 / f1x, my0 = y0 / f1x, mbw = Math.max(2, bw / f1x), mbh = Math.max(2, bh / f1x);
+                int[] loc = refineLuma(m0, m1, mw, mh, mx0, my0, mbw, mbh, bestHex[0] * 2, bestHex[1] * 2, 3, 1, bestHex[0] * 2, bestHex[1] * 2);
+                int fdx = loc[0] * f1x, fdy = loc[1] * f1x;
+                int[] fullR = diamondRefine(f0, f1, w, h, x0, y0, bw, bh, fdx, fdy, Math.max(3, f1x + 1), 1, fdx, fdy);
+                int fx = fullR[0], fy = fullR[1];
+                mvs[(by * gx + bx) * 2] = fx;
+                mvs[(by * gx + bx) * 2 + 1] = fy;
+            }
+        }
+        return mvs;
+    }
+
+    private static float mvAt(float[] mvs, int gx, int gy, int bx, int by, int comp) {
+        int cx = Math.min(gx - 1, Math.max(0, bx)), cy = Math.min(gy - 1, Math.max(0, by));
+        return mvs[(cy * gx + cx) * 2 + comp];
+    }
+
+    private static int bilinearCh(byte[] img, int w, int h, double x, double y, int ch) {
+        if (x < 0) x = 0; if (x > w - 1.001) x = w - 1.001;
+        if (y < 0) y = 0; if (y > h - 1.001) y = h - 1.001;
+        int xi = (int) x, yi = (int) y;
+        double fx = x - xi, fy = y - yi;
+        int wx = (int) (fx * 256), wy = (int) (fy * 256);
+        int x1 = Math.min(w - 1, xi + 1), y1 = Math.min(h - 1, yi + 1);
+        int i00 = (yi * w + xi) * 3 + ch, i10 = (yi * w + x1) * 3 + ch;
+        int i01 = (y1 * w + xi) * 3 + ch, i11 = (y1 * w + x1) * 3 + ch;
+        int top = ((img[i00] & 0xff) * (256 - wx) + (img[i10] & 0xff) * wx);
+        int bot = ((img[i01] & 0xff) * (256 - wx) + (img[i11] & 0xff) * wx);
+        return ((top * (256 - wy) + bot * wy) >> 16);
+    }
+
+    /** 双向运动补偿插值：运动矢量场按块中心做双线性平滑插值，对前后帧分别做双线性重采样后按时间权重合成 */
+    static byte[] blendMotion(byte[] rgb0, byte[] rgb1, int w, int h, double alpha, float[] mvs, int block, double motionScale) {
         byte[] out = new byte[w * h * 3];
-        int gx = Math.max(1, w / block), gyMax = Math.max(0, h / block - 1), gxMax = Math.max(0, gx - 1);
+        final int cellFull = Math.max(8, block);
+        final int gx = (w + cellFull - 1) / cellFull, gy = (h + cellFull - 1) / cellFull;
+        final double invA = 1.0 - alpha;
         for (int y = 0; y < h; y++) {
-            int gy = Math.min(gyMax, y / block);
+            double vgy = (y + 0.5) / cellFull - 0.5;
+            int by0 = (int) Math.floor(vgy);
+            double wy = vgy - by0;
             for (int x = 0; x < w; x++) {
-                int bx = Math.min(gxMax, x / block);
                 double vx = 0, vy = 0;
-                if (mvs != null) { int mi = (gy * gx + bx) * 2; vx = mvs[mi] * motionScale; vy = mvs[mi + 1] * motionScale; }
-                int x0 = clampI((int) Math.round(x - alpha * vx), 0, w - 1);
-                int y0 = clampI((int) Math.round(y - alpha * vy), 0, h - 1);
-                int x1 = clampI((int) Math.round(x + (1 - alpha) * vx), 0, w - 1);
-                int y1 = clampI((int) Math.round(y + (1 - alpha) * vy), 0, h - 1);
-                int p0 = (y0 * w + x0) * 3, p1 = (y1 * w + x1) * 3, po = (y * w + x) * 3;
+                if (mvs != null) {
+                    double vgx = (x + 0.5) / cellFull - 0.5;
+                    int bx0 = (int) Math.floor(vgx);
+                    double wx = vgx - bx0;
+                    float v00x = mvAt(mvs, gx, gy, bx0, by0, 0), v10x = mvAt(mvs, gx, gy, bx0 + 1, by0, 0);
+                    float v01x = mvAt(mvs, gx, gy, bx0, by0 + 1, 0), v11x = mvAt(mvs, gx, gy, bx0 + 1, by0 + 1, 0);
+                    float v00y = mvAt(mvs, gx, gy, bx0, by0, 1), v10y = mvAt(mvs, gx, gy, bx0 + 1, by0, 1);
+                    float v01y = mvAt(mvs, gx, gy, bx0, by0 + 1, 1), v11y = mvAt(mvs, gx, gy, bx0 + 1, by0 + 1, 1);
+                    vx = ((v00x * (1 - wx) + v10x * wx) * (1 - wy) + (v01x * (1 - wx) + v11x * wx) * wy) * motionScale;
+                    vy = ((v00y * (1 - wx) + v10y * wx) * (1 - wy) + (v01y * (1 - wx) + v11y * wx) * wy) * motionScale;
+                }
+                double x0 = x - alpha * vx, y0 = y - alpha * vy;
+                double x1 = x + invA * vx, y1 = y + invA * vy;
+                int po = (y * w + x) * 3;
                 for (int c = 0; c < 3; c++) {
-                    int v0 = rgb0[p0 + c] & 0xff, v1 = rgb1[p1 + c] & 0xff;
-                    out[po + c] = (byte) (v0 + (int) Math.round((v1 - v0) * alpha));
+                    int v0 = bilinearCh(rgb0, w, h, x0, y0, c);
+                    int v1 = bilinearCh(rgb1, w, h, x1, y1, c);
+                    out[po + c] = (byte) Math.min(255, Math.max(0, (int) Math.round(v0 * invA + v1 * alpha)));
                 }
             }
         }
@@ -472,12 +645,15 @@ public class FrameInterpProcessor {
 
     static float tinyMeanDiff(byte[] a, byte[] b, int w, int h) {
         long sum = 0; int n = 0;
-        for (int gy = 0; gy < 12; gy++) {
-            int y = gy * h / 12;
-            for (int gx = 0; gx < 16; gx++) {
-                int x = gx * w / 16, i = (y * w + x) * 3;
-                sum += Math.abs((a[i] & 255) - (b[i] & 255)) + Math.abs((a[i+1] & 255) - (b[i+1] & 255)) + Math.abs((a[i+2] & 255) - (b[i+2] & 255));
-                n += 3;
+        int stepY = Math.max(1, h / 90), stepX = Math.max(1, w / 120);
+        for (int y = 0; y < h; y += stepY) {
+            int row = y * w;
+            for (int x = 0; x < w; x += stepX) {
+                int i = (row + x) * 3;
+                int la = ((a[i] & 255) * 77 + (a[i+1] & 255) * 150 + (a[i+2] & 255) * 29) >> 8;
+                int lb = ((b[i] & 255) * 77 + (b[i+1] & 255) * 150 + (b[i+2] & 255) * 29) >> 8;
+                sum += Math.abs(la - lb);
+                n++;
             }
         }
         return n > 0 ? (float) sum / n : 100f;

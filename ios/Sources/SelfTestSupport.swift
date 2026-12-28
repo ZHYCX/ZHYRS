@@ -7,6 +7,30 @@ enum VSRReleaseSelfTest {
     @MainActor
     static func runIfRequested() async -> Bool {
         let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "-selftest_interp"), idx + 1 < args.count {
+            final class Box { var measured = 0.0, src = 0.0, dst = 0.0; var n = 0 }
+            let b = Box()
+            let inPath = args[idx + 1]
+            let outPath = args.firstIndex(of: "-selftest_out").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+                ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("selftest_interp_out.mp4").path
+            let outURL = URL(fileURLWithPath: outPath)
+            try? FileManager.default.removeItem(at: outURL)
+            let eng = FrameInterpolator()
+            do {
+                try await eng.run(input: URL(fileURLWithPath: inPath), output: outURL, factor: 2, maxDuration: 3.0,
+                                  flowAccuracy: .medium, motionStrength: 1.0, targetFPSOverride: 60, targetShortEdge: 0,
+                                  onMeta: { m in b.src = m.sourceFPS; b.dst = m.targetFPS },
+                                  onStage: { _ in }, onLog: { print("[SELFTEST_LOG]", $0) },
+                                  onProgress: { _, _, _, _ in }, onPreview: { _ in },
+                                  onOutputStats: { fps, n in b.measured = fps; b.n = n })
+                let rep: [String: Any] = ["ok": true, "sourceFPS": b.src, "targetFPS": b.dst, "measuredFPS": b.measured, "outFrames": b.n, "output": outURL.path]
+                try JSONSerialization.data(withJSONObject: rep).write(to: URL(fileURLWithPath: outPath + ".json"))
+            } catch {
+                let rep: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                if let d = try? JSONSerialization.data(withJSONObject: rep) { try? d.write(to: URL(fileURLWithPath: outPath + ".json")) }
+            }
+            return true
+        }
         if args.contains("-openSheetTest") {
             struct SheetHost: View {
                 @State var show = true

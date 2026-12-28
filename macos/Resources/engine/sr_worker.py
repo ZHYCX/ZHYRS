@@ -124,6 +124,26 @@ def probe_video(path: str):
     return {"width": w, "height": h, "fps": fps, "duration": duration, "hasAudio": has_audio}
 
 
+def measure_output_video(path: str):
+    """读取成片真实容器帧率与实际写入帧数（解封装不逐帧解码，极快）"""
+    fps = 0.0
+    frames = 0
+    try:
+        info = probe_video(path)
+        fps = float(info.get("fps") or 0.0)
+    except Exception:
+        pass
+    try:
+        p = subprocess.run([FFMPEG, "-hide_banner", "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=60)
+        m = list(re.finditer(r"frame=\s*(\d+)", p.stderr))
+        if m:
+            frames = int(m[-1].group(1))
+    except Exception:
+        pass
+    return fps, frames
+
+
 def read_exact_fast(stream, n: int, timeout_s: float = 30.0):
     """基于 select 可读等待读取精确字节：解码器彻底静默卡死超过 timeout_s 即抛超时，绝不无限阻塞在 read。"""
     fd = stream.fileno()
@@ -974,10 +994,14 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
     info = probe_video(args.input)
     w, h, src_fps = info["width"], info["height"], info["fps"]
     scale = mconf["scale"]
-    factor = max(1, min(4, int(args.factor)))
+    factor = max(2, min(4, int(args.factor)))
     tfps = float(args.target_fps or 0.0)
-    out_fps = max(1.0, min(240.0, tfps if tfps > 0 else (src_fps if factor == 1 else min(240.0, src_fps * factor))))
-    is_pass = (tfps <= 0 and factor == 1) or abs(out_fps - src_fps) < 0.4
+    out_fps = max(1.0, min(240.0, tfps if tfps > 0 else min(240.0, src_fps * factor)))
+    if out_fps <= src_fps + 0.4:
+        boosted = min(240.0, max(src_fps * 2.0, out_fps * 2.0))
+        log(f"[提示] 目标帧率 {out_fps:.1f}fps 不高于源帧率 {src_fps:.2f}fps，已自动提升至 {boosted:.1f}fps 避免原片直通无变化")
+        out_fps = boosted
+    is_pass = False
 
     if args.out_short_edge > 0:
         f = args.out_short_edge / max(1, min(w, h))
@@ -1053,25 +1077,20 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
     else:
         mp = max(0, min(2, int(args.model_profile)))
         mci = [
-            "mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:vsbmc=0",
-            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:vsbmc=1",
-            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:vsbmc=1",
+            "mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:mb_size=8:search_param=48:vsbmc=1",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:mb_size=8:search_param=64:vsbmc=1",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:mb_size=8:search_param=96:vsbmc=1",
         ][mp]
-        pct = float(args.motion_pct)
-        cs = min(1.0, 960.0 / float(max(1, max(sw, sh))))
+        cs = min(1.0, 1280.0 / float(max(1, max(sw, sh))))
         cw = max(64, (int(round(sw * cs)) & ~1))
         ch = max(64, (int(round(sh * cs)) & ~1))
-        if pct <= 1.0:
-            interp_part = f"minterpolate=fps={out_fps:.6f}:mi_mode=blend"
-        else:
-            thr = max(1, int(round(12.0 - (min(150.0, pct) / 150.0) * 10.0)))
-            interp_part = f"minterpolate=fps={out_fps:.6f}:{mci}:scd=fdiff:scd_threshold={thr}"
+        interp_part = f"minterpolate=fps={out_fps:.6f}:{mci}:scd=fdiff:scd_threshold=30"
         vf = (f"scale={cw}:{ch}:flags=bicubic,{interp_part},scale={sw}:{sh}:flags=lanczos,format=yuv420p"
               if (cw, ch) != (sw, sh) else f"{interp_part},format=yuv420p")
 
     enc_cmd = [FFMPEG, "-y", "-v", "warning",
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{sw}x{sh}", "-r", f"{src_fps:.6f}", "-i", "pipe:0",
-               "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}",
+               "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}", "-fps_mode", "cfr",
                "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
                "-tag:v", "avc1", "-movflags", "+faststart", video_only]
 
@@ -1237,10 +1256,13 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
     emit({"type": "stage", "stage": "封装完成"})
     elapsed = round(time.time() - t_start, 2)
     out_frames = max(idx, int(round(vdur_final * out_fps)))
-    log(f"[补帧超分完成] 超分源帧 {idx} 帧，输出约 {out_frames} 帧 @ {out_fps:.2f}fps，{sw}x{sh}，耗时 {elapsed}s，音轨={'已无损合入' if muxed else '无/纯画面'}")
-    emit({"type": "done", "output": args.output, "frames": out_frames, "elapsed": elapsed,
+    mfps, mframes = measure_output_video(args.output)
+    real_fps = mfps if mfps > 0 else out_fps
+    real_frames = mframes if mframes > 0 else out_frames
+    log(f"[补帧超分完成] 超分源帧 {idx} 帧，实测输出 {real_frames} 帧 @ {real_fps:.2f}fps（源 {src_fps:.2f}fps），{sw}x{sh}，耗时 {elapsed}s，音轨={'已无损合入' if muxed else '无/纯画面'}")
+    emit({"type": "done", "output": args.output, "frames": real_frames, "elapsed": elapsed,
           "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
-          "outWidth": sw, "outHeight": sh, "outFps": out_fps})
+          "outWidth": sw, "outHeight": sh, "outFps": real_fps, "srcFps": src_fps})
 
 
 def run_interp(args, out_dir: Path):
@@ -1248,10 +1270,14 @@ def run_interp(args, out_dir: Path):
     emit({"type": "stage", "stage": "正在读取视频信息…"})
     info = probe_video(args.input)
     w, h, src_fps = info["width"], info["height"], info["fps"]
-    factor = max(1, min(4, int(args.factor)))
+    factor = max(2, min(4, int(args.factor)))
     tfps = float(args.target_fps or 0.0)
-    out_fps = max(1.0, min(240.0, tfps if tfps > 0 else (src_fps if factor == 1 else min(240.0, src_fps * factor))))
-    is_pass = (tfps <= 0 and factor == 1) or abs(out_fps - src_fps) < 0.4
+    out_fps = max(1.0, min(240.0, tfps if tfps > 0 else min(240.0, src_fps * factor)))
+    if out_fps <= src_fps + 0.4:
+        boosted = min(240.0, max(src_fps * 2.0, out_fps * 2.0))
+        log(f"[提示] 目标帧率 {out_fps:.1f}fps 不高于源帧率 {src_fps:.2f}fps，已自动提升至 {boosted:.1f}fps 避免原片直通无变化")
+        out_fps = boosted
+    is_pass = False
     se = int(getattr(args, "out_short_edge", 0) or 0)
     if se > 0 and min(w, h) > se:
         f = se / float(min(w, h))
@@ -1279,26 +1305,21 @@ def run_interp(args, out_dir: Path):
     else:
         mp = max(0, min(2, int(args.model_profile)))
         mci = [
-            "mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:vsbmc=0",
-            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:vsbmc=1",
-            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:vsbmc=1",
+            "mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:mb_size=8:search_param=48:vsbmc=1",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:mb_size=8:search_param=64:vsbmc=1",
+            "mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:mb_size=8:search_param=96:vsbmc=1",
         ][mp]
-        pct = float(args.motion_pct)
-        cs = min(1.0, 960.0 / float(max(1, max(w, h))))
+        cs = min(1.0, 1280.0 / float(max(1, max(w, h))))
         cw = max(64, (int(round(w * cs)) & ~1))
         ch = max(64, (int(round(h * cs)) & ~1))
-        if pct <= 1.0:
-            interp_part = f"minterpolate=fps={out_fps:.6f}:mi_mode=blend"
-        else:
-            thr = max(1, int(round(12.0 - (min(150.0, pct) / 150.0) * 10.0)))
-            interp_part = f"minterpolate=fps={out_fps:.6f}:{mci}:scd=fdiff:scd_threshold={thr}"
+        interp_part = f"minterpolate=fps={out_fps:.6f}:{mci}:scd=fdiff:scd_threshold=30"
         vf = (f"scale={cw}:{ch}:flags=bicubic,{interp_part},scale={outW}:{outH}:flags=lanczos,format=yuv420p"
               if (cw, ch) != (outW, outH) else f"{interp_part},format=yuv420p")
 
     cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
     if args.max_duration > 0:
         cmd += ["-t", f"{args.max_duration:.3f}"]
-    cmd += ["-i", args.input, "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}",
+    cmd += ["-i", args.input, "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}", "-fps_mode", "cfr",
             "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
             "-tag:v", "avc1", "-progress", "pipe:1", "-nostats", video_only]
 
@@ -1431,10 +1452,13 @@ def run_interp(args, out_dir: Path):
 
     elapsed = round(time.time() - t_start, 2)
     out_frames = last_frame[0] or max(1, int(round(vdur * out_fps)))
-    emit({"type": "done", "output": args.output, "frames": out_frames, "elapsed": elapsed,
+    mfps, mframes = measure_output_video(args.output)
+    real_fps = mfps if mfps > 0 else out_fps
+    real_frames = mframes if mframes > 0 else out_frames
+    log(f"[补帧完成] 实测输出 {real_frames} 帧 @ {real_fps:.2f}fps（源 {src_fps:.2f}fps），耗时 {elapsed}s，音轨={'已合入' if muxed else '无/纯画面'}")
+    emit({"type": "done", "output": args.output, "frames": real_frames, "elapsed": elapsed,
           "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
-          "outWidth": vinfo["width"], "outHeight": vinfo["height"], "outFps": out_fps})
-    log(f"[补帧完成] {out_frames} 帧，{out_fps:.2f}fps，耗时 {elapsed}s，音轨={'已合入' if muxed else '无/纯画面'}")
+          "outWidth": vinfo["width"], "outHeight": vinfo["height"], "outFps": real_fps, "srcFps": src_fps})
 
 
 if __name__ == "__main__":

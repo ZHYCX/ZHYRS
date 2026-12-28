@@ -418,6 +418,8 @@ final class MacPythonTaskRunner: ObservableObject {
     @Published var origImage: NSImage? = nil
     @Published var srImage: NSImage? = nil
     @Published var outputURL: URL? = nil
+    @Published var outputFPS: Double = 0
+    @Published var outputFrames: Int = 0
     @Published var banner: String = ""
     @Published var bannerIsError: Bool = false
     @Published var logs: [String] = []
@@ -692,6 +694,8 @@ final class MacPythonTaskRunner: ObservableObject {
             applyPreview(obj)
         case "done":
             didReceiveDone = true
+            if let of = obj["outFps"] as? Double { DispatchQueue.main.async { self.outputFPS = of } }
+            if let fr = obj["frames"] as? Int { DispatchQueue.main.async { self.outputFrames = fr } }
             if let p = obj["output"] as? String, FileManager.default.fileExists(atPath: p) {
                 // 立即把成片帧/成品图读出来显示
                 if outExt == "png" {
@@ -730,7 +734,11 @@ final class MacPythonTaskRunner: ObservableObject {
             desktopOutputURL = dest
             outputURL = dest
             stage = "完成 · 已放到桌面"
-            showBanner("已保存到桌面：\(dest.lastPathComponent)", isError: false)
+            if outputFPS > 0 && outExt != "png" {
+                showBanner(String(format: "已保存到桌面 · 实测输出 %.1f fps · %d 帧", outputFPS, outputFrames), isError: false)
+            } else {
+                showBanner("已保存到桌面：\(dest.lastPathComponent)", isError: false)
+            }
             appendLog("任务成功！成品已复制到桌面：\(dest.path)")
             NSSound(named: "Glass")?.play()
             if let tmp = tempDir { try? FileManager.default.removeItem(at: tmp); tempDir = nil }

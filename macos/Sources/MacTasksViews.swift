@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 import AVFoundation
+import AVKit
 
 enum MacImportTypes {
     static let video: [UTType] = [UTType.movie, UTType.video,
@@ -87,9 +88,18 @@ private struct MacRunnerProgressCard: View {
     var leftTitle: String = "原图"
     var rightTitle: String = "AI 超分"
     @State private var compareMode: String = "compare"
+    @State private var resultPlayTab: String = "out"
+
+    private var isVideoDone: Bool {
+        guard let u = runner.outputURL, !runner.isRunning, u.pathExtension.lowercased() != "png" else { return false }
+        return true
+    }
 
     private var statsText: String {
         if runner.outRes.isEmpty { return "准备就绪后即可开始" }
+        if isVideoDone && runner.outputFPS > 0 {
+            return "输出 \(runner.outRes) · 实测 \(String(format: "%.1f", runner.outputFPS)) fps · 共 \(runner.outputFrames) 帧 · 耗时 \(String(format: "%.1f", runner.elapsed)) 秒"
+        }
         if runner.modeIsImageLike {
             return "输出 \(runner.outRes) · 已用时 \(String(format: "%.1f", runner.elapsed)) 秒"
         }
@@ -115,17 +125,47 @@ private struct MacRunnerProgressCard: View {
                     .textSelection(.enabled)
             }
 
-            MacGlassSegBar(options: [MacSegOption(id: "compare", title: "滑块对比", value: "compare"),
-                                     MacSegOption(id: "detail", title: "局部细节", value: "detail")],
-                           selection: $compareMode, minHeight: 26, fontSize: 12)
-                .frame(maxWidth: 280)
+            if isVideoDone {
+                MacGlassSegBar(options: [MacSegOption(id: "out", title: "补帧后成片", value: "out"),
+                                         MacSegOption(id: "orig", title: "原片", value: "orig"),
+                                         MacSegOption(id: "compare", title: "静帧对比", value: "compare")],
+                               selection: $resultPlayTab, minHeight: 26, fontSize: 12)
+                    .frame(maxWidth: 340)
 
-            BeforeAfterCompareView(orig: runner.origImage ?? origPlaceholder ?? runner.thumb,
-                                   sr: runner.srImage,
-                                   leftTitle: leftTitle, rightTitle: rightTitle,
-                                   height: 240,
-                                   initialZoom: compareMode == "detail" ? 2.0 : 1.0)
-                .id(compareMode)
+                if resultPlayTab == "out", let outU = runner.outputURL {
+                    ZStack(alignment: .topLeading) {
+                        MacLoopPlayerView(url: outU)
+                        Text(String(format: "自动循环播放 · %.1f fps", runner.outputFPS))
+                            .font(.caption2.weight(.semibold)).foregroundColor(.white)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Capsule().fill(Color.black.opacity(0.55)))
+                            .padding(10)
+                    }
+                    .frame(height: 270)
+                    .background(Color.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else if resultPlayTab == "orig", let inU = runner.inputURL {
+                    MacLoopPlayerView(url: inU)
+                        .frame(height: 270)
+                        .background(Color.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    BeforeAfterCompareView(orig: runner.origImage ?? origPlaceholder ?? runner.thumb,
+                                           sr: runner.srImage, leftTitle: leftTitle, rightTitle: rightTitle, height: 240)
+                }
+            } else {
+                MacGlassSegBar(options: [MacSegOption(id: "compare", title: "滑块对比", value: "compare"),
+                                         MacSegOption(id: "detail", title: "局部细节", value: "detail")],
+                               selection: $compareMode, minHeight: 26, fontSize: 12)
+                    .frame(maxWidth: 280)
+
+                BeforeAfterCompareView(orig: runner.origImage ?? origPlaceholder ?? runner.thumb,
+                                       sr: runner.srImage,
+                                       leftTitle: leftTitle, rightTitle: rightTitle,
+                                       height: 240,
+                                       initialZoom: compareMode == "detail" ? 2.0 : 1.0)
+                    .id(compareMode)
+            }
 
             if runner.outputURL != nil && !runner.isRunning {
                 HStack(spacing: 10) {
@@ -138,6 +178,58 @@ private struct MacRunnerProgressCard: View {
             MacLogPanel(runner: runner)
         }
         .macGlassPanel()
+        .onChange(of: runner.outputURL) { newVal in
+            if newVal != nil { resultPlayTab = "out" }
+        }
+        .onChange(of: runner.inputURL) { _ in
+            resultPlayTab = "compare"
+        }
+    }
+}
+
+private struct MacLoopPlayerView: NSViewRepresentable {
+    let url: URL
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> AVPlayerView {
+        let v = AVPlayerView()
+        v.controlsStyle = .none
+        v.videoGravity = .resizeAspect
+        v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor.black.cgColor
+        return v
+    }
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if context.coordinator.currentURL != url {
+            context.coordinator.currentURL = url
+            context.coordinator.play(url: url, on: nsView)
+        }
+    }
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+    final class Coordinator {
+        var currentURL: URL? = nil
+        private var player: AVPlayer? = nil
+        private var obs: NSObjectProtocol? = nil
+        func play(url: URL, on view: AVPlayerView) {
+            stop()
+            let item = AVPlayerItem(url: url)
+            let p = AVPlayer(playerItem: item)
+            p.actionAtItemEnd = .none
+            view.player = p
+            player = p
+            obs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
+                p?.seek(to: .zero)
+                p?.play()
+            }
+            p.play()
+        }
+        func stop() {
+            if let o = obs { NotificationCenter.default.removeObserver(o); obs = nil }
+            player?.pause()
+            player = nil
+        }
+        deinit { stop() }
     }
 }
 
@@ -166,7 +258,7 @@ struct MacInterpView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                MacPageHeader(subtitle: "补帧 · 光流运动补偿，支持 24–240fps 定帧率与 1–4× 倍率")
+                MacPageHeader(subtitle: "补帧 · 光流运动补偿，支持 24–240fps 定帧率与 2–4× 倍率，成片内嵌循环播放")
 
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -228,7 +320,7 @@ struct MacInterpView: View {
 
                     if intMode == "mult" {
                         MacParamRow(title: "倍率") {
-                            MacGlassSegBar(options: [1, 2, 3, 4].map { MacSegOption(id: String($0), title: "\($0)×", value: $0) },
+                            MacGlassSegBar(options: [2, 3, 4].map { MacSegOption(id: String($0), title: "\($0)×", value: $0) },
                                            selection: $factor).disabled(runner.isRunning)
                         }
                     } else {
@@ -355,8 +447,8 @@ struct MacInterpView: View {
             extra += ["--target-fps", String(tf), "--factor", "2"]
             fpsTag = "\(tf)"
         } else {
-            extra += ["--target-fps", "0", "--factor", String(max(1, min(4, factor)))]
-            fpsTag = "\(max(1, min(4, factor)))x"
+            extra += ["--target-fps", "0", "--factor", String(max(2, min(4, factor)))]
+            fpsTag = "\(max(2, min(4, factor)))x"
         }
         extra += ["--out-short-edge", String(shortEdgeOpt)]
         runner.run(input: input, mode: "interp", extraArgs: extra, modelArgs: modelArgs(),
@@ -1003,8 +1095,8 @@ struct MacComboSRView: View {
             extra += ["--target-fps", String(tf), "--factor", "2"]
             fpsTag = "\(tf)fps"
         } else {
-            extra += ["--target-fps", "0", "--factor", String(max(1, min(4, factor)))]
-            fpsTag = "\(max(1, min(4, factor)))x"
+            extra += ["--target-fps", "0", "--factor", String(max(2, min(4, factor)))]
+            fpsTag = "\(max(2, min(4, factor)))x"
         }
         runner.run(input: input, mode: "combo", extraArgs: extra, modelArgs: modelArgs(),
                    outSuffix: "补帧超分_\(fpsTag)", ext: "mp4")
