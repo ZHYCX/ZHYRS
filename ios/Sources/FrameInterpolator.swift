@@ -57,7 +57,7 @@ final class FrameInterpolator {
              targetShortEdge: Int = 0,
              onMeta: (Meta) -> Void,
              onStage: (String) -> Void,
-             onLog: (String) -> Void,
+             onLog: @escaping (String) -> Void,
              onProgress: (Int, Int, Double, Double) -> Void,
              onPreview: (UIImage) -> Void,
              frameTransformer: ZHYRSFrameTransformer? = nil,
@@ -175,6 +175,7 @@ final class FrameInterpolator {
         var outIdx = 0
         var lastPreviewIdx = -100
         var flowWarned = false
+            var flowLoggedOK = false
         var lastPtsSec = -Double.greatestFiniteMagnitude
         var pairStatic = false
         var pairSceneCut = false
@@ -294,6 +295,7 @@ final class FrameInterpolator {
             let smallA = makeSmallBuf(), smallB = makeSmallBuf()
             let flowQueue = DispatchQueue(label: "zhyrs.vision.flow")
             var flowBroken = false
+            var flowTimeoutCount = 0
             func fillSmall(_ src: CVPixelBuffer, into dst: CVPixelBuffer) {
                 CVPixelBufferLockBaseAddress(src, .readOnly)
                 CVPixelBufferLockBaseAddress(dst, [])
@@ -310,19 +312,123 @@ final class FrameInterpolator {
                 guard let pa = CVPixelBufferGetBaseAddress(sa)?.assumingMemoryBound(to: UInt8.self),
                       let pb = CVPixelBufferGetBaseAddress(sb)?.assumingMemoryBound(to: UInt8.self) else { return 100 }
                 let ba = CVPixelBufferGetBytesPerRow(sa), bb = CVPixelBufferGetBytesPerRow(sb)
-                var sum: Float = 0
-                for gy in 0..<12 {
-                    let y = gy * flowInH / 12
-                    for gx in 0..<16 {
-                        let x = gx * flowInW / 16
+                var sum: Float = 0, cnt: Float = 0
+                let stepY = max(1, flowInH / 90), stepX = max(1, flowInW / 120)
+                for y in stride(from: 0, to: flowInH, by: stepY) {
+                    for x in stride(from: 0, to: flowInW, by: stepX) {
                         let ia = y * ba + x * 4, ib = y * bb + x * 4
-                        sum += abs(Float(pa[ia]) - Float(pb[ib])) + abs(Float(pa[ia+1]) - Float(pb[ib+1])) + abs(Float(pa[ia+2]) - Float(pb[ib+2]))
+                        let la = Float(pa[ia]) * 0.114 + Float(pa[ia+1]) * 0.587 + Float(pa[ia+2]) * 0.299
+                        let lb = Float(pb[ib]) * 0.114 + Float(pb[ib+1]) * 0.587 + Float(pb[ib+2]) * 0.299
+                        sum += abs(la - lb); cnt += 1
                     }
                 }
-                return sum / Float(12 * 16 * 3)
+                return cnt > 0 ? sum / cnt : 100
             }
+            func estimateBlockFlow(_ pA: CVPixelBuffer, _ pB: CVPixelBuffer) -> ([Float], Int, Int)? {
+                // 纯 CPU 块匹配运动矢量（不依赖 Neural Engine；模拟器与光流异常设备同样输出真实位移插值）
+                CVPixelBufferLockBaseAddress(pA, .readOnly); CVPixelBufferLockBaseAddress(pB, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(pA, .readOnly); CVPixelBufferUnlockBaseAddress(pB, .readOnly) }
+                guard let pa = CVPixelBufferGetBaseAddress(pA)?.assumingMemoryBound(to: UInt8.self),
+                      let pb = CVPixelBufferGetBaseAddress(pB)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                let bra = CVPixelBufferGetBytesPerRow(pA), brb = CVPixelBufferGetBytesPerRow(pB)
+                let fw = flowInW, fh = flowInH
+                var la = [Float](repeating: 0, count: fw * fh)
+                var lb = [Float](repeating: 0, count: fw * fh)
+                for y in 0..<fh {
+                    let ra = y * bra, rb = y * brb, ro = y * fw
+                    for x in 0..<fw {
+                        la[ro + x] = Float(pa[ra + x * 4]) * 0.114 + Float(pa[ra + x * 4 + 1]) * 0.587 + Float(pa[ra + x * 4 + 2]) * 0.299
+                        lb[ro + x] = Float(pb[rb + x * 4]) * 0.114 + Float(pb[rb + x * 4 + 1]) * 0.587 + Float(pb[rb + x * 4 + 2]) * 0.299
+                    }
+                }
+                let gs = 8
+                let gw = max(1, (fw + gs - 1) / gs), gh = max(1, (fh + gs - 1) / gs)
+                var rawX = [Float](repeating: 0, count: gw * gh)
+                var rawY = [Float](repeating: 0, count: gw * gh)
+                let maxSX = min(fw / 4, 24), maxSY = min(fh / 4, 16)
+                rawX.withUnsafeMutableBufferPointer { xb in
+                    rawY.withUnsafeMutableBufferPointer { yb in
+                        la.withUnsafeBufferPointer { ab in
+                            lb.withUnsafeBufferPointer { bb in
+                                let xaBits = UInt(bitPattern: xb.baseAddress!), yaBits = UInt(bitPattern: yb.baseAddress!)
+                                let abBits = UInt(bitPattern: ab.baseAddress!), bbBits = UInt(bitPattern: bb.baseAddress!)
+                                DispatchQueue.concurrentPerform(iterations: gh) { gy in
+                                    let xp = UnsafeMutablePointer<Float>(bitPattern: xaBits)!
+                                    let yp = UnsafeMutablePointer<Float>(bitPattern: yaBits)!
+                                    let laP = UnsafePointer<Float>(bitPattern: abBits)!
+                                    let lbP = UnsafePointer<Float>(bitPattern: bbBits)!
+                                    let cy0 = min(fh - 1, gy * gs + gs / 2)
+                                    for gx in 0..<gw {
+                                        let cx0 = min(fw - 1, gx * gs + gs / 2)
+                                        func sad(_ dx: Int, _ dy: Int) -> Float {
+                                            var sum: Float = 0
+                                            for oy in stride(from: -8, through: 8, by: 2) {
+                                                let yy0 = max(0, min(fh - 1, cy0 + oy))
+                                                let yy1 = max(0, min(fh - 1, cy0 + oy + dy))
+                                                for ox in stride(from: -8, through: 8, by: 2) {
+                                                    let xx0 = max(0, min(fw - 1, cx0 + ox))
+                                                    let xx1 = max(0, min(fw - 1, cx0 + ox + dx))
+                                                    sum += abs(laP[yy0 * fw + xx0] - lbP[yy1 * fw + xx1])
+                                                }
+                                            }
+                                            return sum
+                                        }
+                                        let zeroSad = sad(0, 0)
+                                        var bestDx = 0, bestDy = 0
+                                        var bestCost = zeroSad
+                                        var dx = -maxSX
+                                        while dx <= maxSX {
+                                            if dx % 2 == 0 {
+                                                var dy = -maxSY
+                                                while dy <= maxSY {
+                                                    if dx != 0 || dy != 0 {
+                                                        let c = sad(dx, dy) + Float(dx * dx + dy * dy) * 0.35
+                                                        if c < bestCost - 0.5 { bestCost = c; bestDx = dx; bestDy = dy }
+                                                    }
+                                                    dy += 2
+                                                }
+                                            }
+                                            dx += 1
+                                        }
+                                        for rdy in (bestDy - 1)...(bestDy + 1) {
+                                            for rdx in (bestDx - 1)...(bestDx + 1) {
+                                                if (rdx != bestDx || rdy != bestDy) && rdx >= -maxSX && rdx <= maxSX && rdy >= -maxSY && rdy <= maxSY {
+                                                    let c = sad(rdx, rdy) + Float(rdx * rdx + rdy * rdy) * 0.35
+                                                    if c < bestCost { bestCost = c; bestDx = rdx; bestDy = rdy }
+                                                }
+                                            }
+                                        }
+                                        xp[gy * gw + gx] = Float(bestDx)
+                                        yp[gy * gw + gx] = Float(bestDy)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // 平滑矢量场，抑制同色块内部孔径歧义，让边界运动传播到块内
+                var smX = rawX, smY = rawY
+                for gy in 0..<gh {
+                    for gx in 0..<gw {
+                        var sx: Float = 0, sy: Float = 0, cnt: Float = 0
+                        for ny in max(0, gy - 2)...min(gh - 1, gy + 2) {
+                            for nx in max(0, gx - 2)...min(gw - 1, gx + 2) {
+                                sx += rawX[ny * gw + nx]; sy += rawY[ny * gw + nx]; cnt += 1
+                            }
+                        }
+                        if cnt > 0 { smX[gy * gw + gx] = sx / cnt; smY[gy * gw + gx] = sy / cnt }
+                    }
+                }
+                var flow = [Float](repeating: 0, count: gw * gh * 2)
+                for i in 0..<(gw * gh) { flow[i * 2] = smX[i]; flow[i * 2 + 1] = smY[i] }
+                return (flow, gw, gh)
+            }
+
+            var visionFailCount = 0
             func estimateFlow(_ pA: CVPixelBuffer, _ pB: CVPixelBuffer) -> ([Float], Int, Int)? {
-                if flowBroken { return nil }
+                if flowBroken || visionFailCount >= 3 {
+                    return estimateBlockFlow(pA, pB)
+                }
                 let res = zhyrsRunWithTimeout(seconds: 12.0, queue: flowQueue) { () -> ([Float], Int, Int)? in
                     autoreleasepool {
                         let req = VNGenerateOpticalFlowRequest(targetedCVPixelBuffer: pB, options: [:])
@@ -345,12 +451,20 @@ final class FrameInterpolator {
                         return (tmp, fw, fh)
                     }
                 }
-                if res.timedOut {
-                    // 光流队列一旦挂死即熔断，后续所有帧直接走平滑插值，绝不每帧再白等 12 秒造成龟速假死
-                    flowBroken = true
-                    return nil
+                if let okFlow = res.value as? ([Float], Int, Int), !res.timedOut {
+                    visionFailCount = 0
+                    return okFlow
                 }
-                return res.value ?? nil
+                if res.timedOut {
+                    flowTimeoutCount += 1
+                    if flowTimeoutCount >= 2 { flowBroken = true }
+                } else {
+                    visionFailCount += 1
+                    if visionFailCount >= 3 {
+                        onLog("[补帧] 当前环境 Vision 神经光流不可用，已自动切换内置块匹配运动补偿（真实位移插值，非叠化）")
+                    }
+                }
+                return estimateBlockFlow(pA, pB)
             }
 
             var q: [(t: Double, pb: CVPixelBuffer)] = []
@@ -412,8 +526,9 @@ final class FrameInterpolator {
                                 cachedFlow = nil; pairSceneCut = true
                             } else if let sa = smallA, let sb = smallB, let fl = estimateFlow(sa, sb) {
                                 cachedFlow = fl.0; cachedFW = fl.1; cachedFH = fl.2
+                                if !flowLoggedOK { flowLoggedOK = true; onLog("[补帧] 光流运动补偿已启用") }
                             } else {
-                                if !flowWarned { flowWarned = true; onLog("[补帧] 光流超时/不可用，本段自动降级平滑插值，流程继续不卡死") }
+                                if !flowWarned { flowWarned = true; onLog("[补帧] 本段使用平滑补间保底") }
                                 cachedFlow = nil
                             }
                         }
@@ -559,8 +674,9 @@ final class FrameInterpolator {
         dst.withUnsafeMutableBufferPointer { dstBuf in
             guard let dp = dstBuf.baseAddress else { return }
             let dpBits = UInt(bitPattern: dp), b0Bits = UInt(bitPattern: b0), b1Bits = UInt(bitPattern: b1)
-            flow?.withUnsafeBufferPointer { fbuf in
-                let fpBits = fbuf.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+            let fallbackFlow: [Float] = []
+            (flow ?? fallbackFlow).withUnsafeBufferPointer { fbuf in
+                let fpBits = flow != nil ? (fbuf.baseAddress.map { UInt(bitPattern: $0) } ?? 0) : 0
                 let chunks = max(1, min(16, srcH / 16))
                 DispatchQueue.concurrentPerform(iterations: chunks) { c in
                     let dp = UnsafeMutablePointer<UInt8>(bitPattern: dpBits)!
@@ -604,7 +720,7 @@ final class FrameInterpolator {
                             let c1 = bilinear(b1p, br: br1, maxX: srcW - 1, maxY: srcH - 1, x: fx1, y: fy1)
                             let di = outRow + x * 4
                             dp[di]     = UInt8(max(0, min(255, (c0.0 * invA + c1.0 * alpha) + 0.5)))
-                            dp[di + 1] = UInt8(max(0, min(255, (c0.1 * invA + c1.0 * alpha) + 0.5)))
+                            dp[di + 1] = UInt8(max(0, min(255, (c0.1 * invA + c1.1 * alpha) + 0.5)))
                             dp[di + 2] = UInt8(max(0, min(255, (c0.2 * invA + c1.2 * alpha) + 0.5)))
                             dp[di + 3] = 255
                         }

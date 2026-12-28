@@ -31,50 +31,27 @@ struct GlassLensView: View {
     @Environment(\.colorScheme) private var cs
     @AppStorage("vsr_low_power_ui") private var lowPowerUI: Bool = false
 
-    private var rimColors: [Color] {
-        let a = min(1.0, max(0.35, 0.48 + prism * 0.5))
-        return [
-            .clear,
-            Color(red: 0.32, green: 0.86, blue: 1.0).opacity(a),
-            Color(red: 0.66, green: 0.44, blue: 1.0).opacity(a),
-            Color(red: 1.0, green: 0.42, blue: 0.70).opacity(a * 0.9),
-            .clear, .clear,
-            Color(red: 1.0, green: 0.80, blue: 0.32).opacity(a * 0.85),
-            Color(red: 0.35, green: 0.96, blue: 0.74).opacity(a * 0.8),
-            .clear
-        ]
-    }
-
     var body: some View {
         if #available(iOS 26.0, *), !lowPowerUI {
+            // 纯原生官方液态玻璃：自带真实折射与边缘高光，不叠加彩色光纹与手动画的描边，保持单层干净轮廓
             Color.clear
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .overlay(
-                    // 玻璃内部色散焦散光带：先模糊再按同一胶囊裁切，外轮廓依然只有一圈
-                    Rectangle()
-                        .fill(LinearGradient(stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: Color(red: 0.35, green: 0.85, blue: 1).opacity(0.16 + 0.22 * prism), location: 0.18),
-                            .init(color: Color(red: 0.72, green: 0.45, blue: 1).opacity(0.15 + 0.25 * prism), location: 0.32),
-                            .init(color: Color(red: 1, green: 0.48, blue: 0.76).opacity(0.13 + 0.22 * prism), location: 0.44),
-                            .init(color: .clear, location: 0.58),
-                            .init(color: Color(red: 1, green: 0.86, blue: 0.38).opacity(0.11 + 0.19 * prism), location: 0.78),
-                            .init(color: .clear, location: 0.98)
-                        ], startPoint: UnitPoint(x: -0.1 + sheen * 0.3, y: 0.0), endPoint: UnitPoint(x: 1.1 + sheen * 0.3, y: 1.0)))
-                        .blur(radius: 6)
-                        .clipShape(Capsule())
-                )
-                .overlay(
-                    // 贴合玻璃外缘的彩虹色散高光弧（非闭合均匀圈，只在受光弧段发亮）
-                    Capsule()
-                        .strokeBorder(AngularGradient(colors: rimColors, center: .center, startAngle: .degrees(sheen * 28 - 30), endAngle: .degrees(330 + sheen * 28)), lineWidth: 1.3 + 0.8 * prism)
-                        .blur(radius: 0.45)
-                )
-                .shadow(color: Color.black.opacity(cs == .dark ? 0.45 : 0.10), radius: 9, x: 0, y: 3)
+                .shadow(color: Color.black.opacity(cs == .dark ? 0.34 : 0.09), radius: 10 + prism * 6, x: 0, y: 3 + prism * 2)
         } else {
+            // 降级也走中性玻璃折射高光：白/灰渐变玻璃体 + 顶部白镜面高光 + 底部折射亮线，无任何彩色
             Capsule()
-                .fill(cs == .dark ? Color(white: 0.25) : Color.white)
-                .shadow(color: Color.black.opacity(cs == .dark ? 0.35 : 0.10), radius: 6, x: 0, y: 2.5)
+                .fill(LinearGradient(colors: [
+                    cs == .dark ? Color(white: 0.28).opacity(0.82) : Color.white.opacity(0.88),
+                    cs == .dark ? Color(white: 0.20).opacity(0.80) : Color(white: 0.96).opacity(0.84)
+                ], startPoint: .top, endPoint: .bottom))
+                .overlay(
+                    Capsule().strokeBorder(LinearGradient(stops: [
+                        .init(color: Color.white.opacity(cs == .dark ? 0.55 : 0.95), location: 0.0),
+                        .init(color: Color.white.opacity(cs == .dark ? 0.14 : 0.25), location: 0.48),
+                        .init(color: Color.white.opacity(cs == .dark ? 0.38 : 0.80), location: 1.0)
+                    ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.0)
+                )
+                .shadow(color: Color.black.opacity(cs == .dark ? 0.32 : 0.10), radius: 8, x: 0, y: 2.5)
         }
     }
 }

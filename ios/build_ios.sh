@@ -72,8 +72,8 @@ cat > "$APP/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRsPro</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.3.9</string>
-    <key>CFBundleVersion</key><string>22</string>
+    <key>CFBundleShortVersionString</key><string>1.3.10</string>
+    <key>CFBundleVersion</key><string>23</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
@@ -159,8 +159,8 @@ cat > "$EXT_DIR/Info.plist" <<EXPLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>ZHYRSActivityExtension</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
-    <key>CFBundleShortVersionString</key><string>1.3.9</string>
-    <key>CFBundleVersion</key><string>22</string>
+    <key>CFBundleShortVersionString</key><string>1.3.10</string>
+    <key>CFBundleVersion</key><string>23</string>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM_NAME</string></array>
     <key>DTPlatformName</key><string>$PLATFORM_DIR</string>
