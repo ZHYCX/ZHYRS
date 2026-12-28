@@ -364,7 +364,7 @@ struct ComboTabView: View {
         guard let input = inputURL, !isRunning else { return }
         guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         isRunning = true; saved = false; percent = 0; outputURL = nil; upscaledCount = 0
-        final class OutFpsBox: @unchecked Sendable { var fps = 0.0 }
+        final class OutFpsBox: @unchecked Sendable { var fps = 0.0; var dup = 0 }
         let fpsBox = OutFpsBox()
         measuredOutFPS = 0
         stage = "正在加载 AI 超分模型…"
@@ -409,7 +409,8 @@ struct ComboTabView: View {
                 switch result {
                 case .success:
                     percent = 100; stage = "补帧超分完成"; outputURL = out; resultSeg = 1
-                    statsLine = fpsBox.fps > 0 ? String(format: "超分补帧完成：实测输出 %.0f fps，预览框已自动循环播放", fpsBox.fps) : "补帧超分完成，预览框已自动循环播放成片，可保存到相册"
+                    let dupSuffix = fpsBox.dup > 0 ? " · 已抽除重复帧 \(fpsBox.dup) 张" : ""
+                    statsLine = (fpsBox.fps > 0 ? String(format: "超分补帧完成：实测输出 %.0f fps，预览框已自动循环播放", fpsBox.fps) : "补帧超分完成，预览框已自动循环播放成片，可保存到相册") + dupSuffix
                 case .failure(let error):
                     if TaskLifecycleCenter.isUserCancellation(error) || error.localizedDescription.contains("取消") {
                         stage = "已停止"
@@ -442,6 +443,7 @@ struct ComboTabView: View {
                     frameTransformer: ft,
                     onOutputStats: { fps, _ in
                         fpsBox.fps = fps
+                        fpsBox.dup = eng.lastDupFramesRemoved
                         Task { @MainActor in measuredOutFPS = fps }
                     }
                 )

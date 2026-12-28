@@ -802,7 +802,8 @@ def main():
             out_rgb = out_img.tobytes()
             idx += 1
             try:
-                write_all_timed(enc.stdin, out_rgb, timeout_s=20.0)
+                for _rep in range(max(1, rep_times)):
+                    write_all_timed(enc.stdin, out_rgb, timeout_s=20.0)
             except BrokenPipeError:
                 raise RuntimeError("编码器异常退出 (BrokenPipe): " + " | ".join(list(enc_err_tail)[-8:])[-1500:])
 
@@ -986,6 +987,151 @@ def _grab_jpg(src: str, at_sec: float, out_jpg: str, max_w: int = 960):
     subprocess.run(cmd, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _gray_is_dup(ref: np.ndarray, cur: np.ndarray) -> bool:
+    """内置抽帧判定：亮度差 + 显著变化像素占比 + 微位移对齐测试（抗编码噪点、不误杀慢运动）"""
+    diff = np.abs(ref - cur)
+    mean0 = float(diff.mean())
+    chg = float((diff > 12).mean())
+    if mean0 >= 3.2 or chg >= 0.06:
+        return False
+    if mean0 < 1.25 and chg < 0.025:
+        return True
+    h, w = ref.shape
+    best_shift = float("inf")
+    for dy, dx in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+        ya0, ya1 = max(0, -dy), min(h, h - dy)
+        xa0, xa1 = max(0, -dx), min(w, w - dx)
+        sd = float(np.abs(ref[ya0:ya1, xa0:xa1] - cur[ya0 + dy:ya1 + dy, xa0 + dx:xa1 + dx]).mean())
+        if sd < best_shift:
+            best_shift = sd
+    return best_shift > mean0 * 0.86
+
+
+def _build_uniform_runs(unique_src_idx, unique_pts, base_fps: float, span_dur: float):
+    """把按原始时间戳分布的唯一画面映射到严格均匀 base_fps 时间槽位，返回 [(源帧序号, 重复次数), ...]。
+    运动段每个唯一画面恰好出现一次；静止段按真实时长填满对应槽位（画面一致，minterpolate 不会形变）。"""
+    from bisect import bisect_right
+    if not unique_src_idx or span_dur <= 0 or base_fps <= 0:
+        return []
+    t0 = unique_pts[0]
+    rel = [p - t0 for p in unique_pts]
+    n_slots = max(1, int(round(span_dur * base_fps)))
+    tol = 0.30 / base_fps
+    plan = []
+    last_src = -1
+    for j in range(n_slots):
+        tj = j / base_fps
+        k = bisect_right(rel, tj + tol) - 1
+        if k < 0:
+            k = 0
+        src = unique_src_idx[k]
+        if src == last_src and plan:
+            plan[-1][1] += 1
+        else:
+            plan.append([src, 1])
+            last_src = src
+    return [(a, b) for a, b in plan]
+
+
+def scan_unique_frames(input_path: str, max_duration: float, src_fps: float):
+    """轻量预扫（160×90 灰度）：纯抽重，返回 (unique_src_idx, unique_pts, scanned_total, span_seconds, base_fps, eff_dur_hint)"""
+    import statistics
+    sw, sh = 160, 90
+    frame_bytes = sw * sh
+    cmd = [FFMPEG, "-v", "info"]
+    if max_duration > 0:
+        cmd += ["-t", f"{max_duration:.3f}"]
+    cmd += ["-i", input_path, "-an", "-sn", "-dn",
+            "-vf", f"scale={sw}:{sh}:flags=area,format=gray,showinfo",
+            "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=frame_bytes * 16)
+    _running_procs.append(proc)
+    pts_lines = []
+    pts_re = re.compile(r"pts_time:([0-9.]+)")
+    def _parse_err():
+        try:
+            for ln in iter(proc.stderr.readline, b""):
+                if not ln:
+                    break
+                m = pts_re.search(ln.decode("utf-8", errors="ignore"))
+                if m:
+                    pts_lines.append(float(m.group(1)))
+        except Exception:
+            pass
+    et = threading.Thread(target=_parse_err, daemon=True)
+    et.start()
+
+    unique_src_idx = []
+    unique_pts = []
+    ref = None
+    n = 0
+    try:
+        while True:
+            raw = read_exact_fast(proc.stdout, frame_bytes, timeout_s=30.0)
+            if not raw or len(raw) < frame_bytes:
+                break
+            cur = np.frombuffer(raw, dtype=np.uint8).reshape(sh, sw).astype(np.float32)
+            if ref is None or not _gray_is_dup(ref, cur):
+                unique_src_idx.append(n)
+                ref = cur
+            n += 1
+        proc.stdout.close()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        et.join(timeout=3.0)
+    finally:
+        try:
+            if proc.stderr:
+                proc.stderr.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+        try:
+            if proc in _running_procs:
+                _running_procs.remove(proc)
+        except Exception:
+            pass
+
+    # 为每个解码帧序号建立原始 PTS 表
+    total_pts = pts_lines[:n] if len(pts_lines) >= n else None
+    for uidx in unique_src_idx:
+        if total_pts is not None and uidx < len(total_pts):
+            unique_pts.append(total_pts[uidx])
+        else:
+            unique_pts.append(uidx / max(1.0, src_fps))
+    unique_pts = [p for _, p in sorted(zip(unique_src_idx, unique_pts))]
+    unique_src_idx.sort()
+
+    # 用相邻唯一帧时间差的中位数（只看短间隔，排除长静止段）推算真实内容帧率并吸附标准帧率
+    short_gaps = []
+    for i in range(len(unique_pts) - 1):
+        dt = unique_pts[i + 1] - unique_pts[i]
+        if 1e-4 < dt < max(0.14, 3.5 / max(1.0, src_fps)):
+            short_gaps.append(dt)
+    # 3:2 等胶片下变换间隔呈 2/3 长短交替，取均值可抵消量化抖动还原真实 24/30fps 周期（中位数会偏向长档）
+    med_dt = (sum(short_gaps) / len(short_gaps)) if short_gaps else (1.0 / max(1.0, src_fps))
+    raw_fps = 1.0 / max(1e-4, med_dt)
+    base_fps = max(2.0, min(120.0, round(raw_fps, 3)))
+    for std_r in (12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0):
+        if abs(raw_fps - std_r) / std_r <= 0.03:
+            base_fps = std_r
+            break
+
+    last_frame_end = (float(n - 1) / max(1.0, src_fps) + med_dt) if n > 0 else 0.0
+    span_seconds = (unique_pts[-1] - unique_pts[0] + med_dt) if unique_pts else last_frame_end
+    if last_frame_end > span_seconds and (n - 1) / max(1.0, src_fps) - unique_pts[0] - (unique_pts[-1] - unique_pts[0] if unique_pts else 0) < 0.12:
+        span_seconds = last_frame_end
+    eff_hint = max(2.0, round(base_fps, 2))
+    return unique_src_idx, unique_pts, n, span_seconds, base_fps, eff_hint
+
+
 def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
     """一键补帧超分辨率：源帧逐帧 AI 超分到目标分辨率 -> 超分帧序列 minterpolate 光流补帧到目标帧率
     -> 单次 H.264 硬件编码 -> 无损封装原音轨。不产生中间超分视频，不二次有损压缩。"""
@@ -997,7 +1143,7 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
     factor = max(2, min(4, int(args.factor)))
     tfps = float(args.target_fps or 0.0)
     out_fps = max(1.0, min(240.0, tfps if tfps > 0 else min(240.0, src_fps * factor)))
-    if out_fps <= src_fps + 0.4:
+    if out_fps <= src_fps + 0.4 and tfps <= 0:
         boosted = min(240.0, max(src_fps * 2.0, out_fps * 2.0))
         log(f"[提示] 目标帧率 {out_fps:.1f}fps 不高于源帧率 {src_fps:.2f}fps，已自动提升至 {boosted:.1f}fps 避免原片直通无变化")
         out_fps = boosted
@@ -1088,8 +1234,25 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
         vf = (f"scale={cw}:{ch}:flags=bicubic,{interp_part},scale={sw}:{sh}:flags=lanczos,format=yuv420p"
               if (cw, ch) != (sw, sh) else f"{interp_part},format=yuv420p")
 
+    emit({"type": "stage", "stage": "内置抽帧：正在检测重复帧…"})
+    unique_src_idx, unique_pts, scanned_cnt, scan_span, det_base_fps, _ = scan_unique_frames(args.input, args.max_duration, src_fps)
+    kept_cnt = len(unique_src_idx)
+    dup_removed = max(0, scanned_cnt - kept_cnt)
+    use_dedup = (not is_pass) and dup_removed >= max(2, int(scanned_cnt * 0.005)) and kept_cnt >= 2
+    combo_in_fps = src_fps
+    combo_emit_counts = {}
+    if use_dedup:
+        combo_in_fps = det_base_fps
+        c_span = eff_dur if eff_dur > 0 else scan_span
+        c_runs = _build_uniform_runs(unique_src_idx, unique_pts, combo_in_fps, c_span)
+        for src_no, rep in c_runs:
+            combo_emit_counts[src_no] = rep
+        log(f"[内置抽帧] 预扫 {scanned_cnt} 帧，抽除重复帧 {dup_removed} 张（唯一画面 {kept_cnt} 张，有效源帧率约 {combo_in_fps:.2f}fps），仅对有效画面做 AI 超分并按真实时间轴补帧")
+    else:
+        log(f"[内置抽帧] 预扫 {scanned_cnt} 帧，无明显重复帧（候选 {dup_removed} 张），按原片直接超分补帧")
+
     enc_cmd = [FFMPEG, "-y", "-v", "warning",
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{sw}x{sh}", "-r", f"{src_fps:.6f}", "-i", "pipe:0",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{sw}x{sh}", "-r", f"{combo_in_fps:.6f}", "-i", "pipe:0",
                "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}", "-fps_mode", "cfr",
                "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
                "-tag:v", "avc1", "-movflags", "+faststart", video_only]
@@ -1114,6 +1277,7 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
 
     frame_bytes = w * h * 3
     idx = 0
+    raw_no = 0
     ok_done = False
     s_soft = min(0.85, max(0.0, args.softening))
     emit({"type": "stage", "stage": f"AI 超分中（完成后光流补帧至 {out_fps:.0f}fps）"})
@@ -1123,6 +1287,13 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
             raw = read_exact_fast(dec.stdout, frame_bytes, timeout_s=30.0)
             if not raw or len(raw) < frame_bytes:
                 break
+            cur_no = raw_no
+            raw_no += 1
+            rep_times = 1
+            if use_dedup:
+                rep_times = combo_emit_counts.get(cur_no, 0)
+                if rep_times <= 0:
+                    continue
             t_f0 = time.time()
             frame_img = Image.frombytes("RGB", (w, h), raw)
             model_img = frame_img.resize((mw, mh), Image.Resampling.BILINEAR) if (mw, mh) != (w, h) else frame_img
@@ -1259,10 +1430,11 @@ def run_combo(args, out_dir: Path, model_path: Path, mconf: dict):
     mfps, mframes = measure_output_video(args.output)
     real_fps = mfps if mfps > 0 else out_fps
     real_frames = mframes if mframes > 0 else out_frames
-    log(f"[补帧超分完成] 超分源帧 {idx} 帧，实测输出 {real_frames} 帧 @ {real_fps:.2f}fps（源 {src_fps:.2f}fps），{sw}x{sh}，耗时 {elapsed}s，音轨={'已无损合入' if muxed else '无/纯画面'}")
+    dup_note = f"，已抽除重复帧 {dup_removed} 张（有效源约 {combo_in_fps:.1f}fps）" if (use_dedup and dup_removed > 0) else ""
+    log(f"[补帧超分完成] 超分源帧 {idx} 帧，实测输出 {real_frames} 帧 @ {real_fps:.2f}fps（源 {src_fps:.2f}fps）{dup_note}，{sw}x{sh}，耗时 {elapsed}s，音轨={'已无损合入' if muxed else '无/纯画面'}")
     emit({"type": "done", "output": args.output, "frames": real_frames, "elapsed": elapsed,
           "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
-          "outWidth": sw, "outHeight": sh, "outFps": real_fps, "srcFps": src_fps})
+          "outWidth": sw, "outHeight": sh, "outFps": real_fps, "srcFps": src_fps, "dupRemoved": dup_removed if use_dedup else 0, "effSrcFps": round(combo_in_fps, 2)})
 
 
 def run_interp(args, out_dir: Path):
@@ -1273,7 +1445,7 @@ def run_interp(args, out_dir: Path):
     factor = max(2, min(4, int(args.factor)))
     tfps = float(args.target_fps or 0.0)
     out_fps = max(1.0, min(240.0, tfps if tfps > 0 else min(240.0, src_fps * factor)))
-    if out_fps <= src_fps + 0.4:
+    if out_fps <= src_fps + 0.4 and tfps <= 0:
         boosted = min(240.0, max(src_fps * 2.0, out_fps * 2.0))
         log(f"[提示] 目标帧率 {out_fps:.1f}fps 不高于源帧率 {src_fps:.2f}fps，已自动提升至 {boosted:.1f}fps 避免原片直通无变化")
         out_fps = boosted
@@ -1323,9 +1495,88 @@ def run_interp(args, out_dir: Path):
             "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
             "-tag:v", "avc1", "-progress", "pipe:1", "-nostats", video_only]
 
-    emit({"type": "stage", "stage": "原帧直通处理中" if is_pass else "目标帧率插值计算中"})
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-    _running_procs.append(proc)
+    emit({"type": "stage", "stage": "内置抽帧：正在扫描并抽取重复帧…"})
+    unique_src_idx, unique_pts, scanned_cnt, scan_span, base_fps, eff_hint = scan_unique_frames(args.input, args.max_duration, src_fps)
+    kept_cnt = len(unique_src_idx)
+    dup_removed = max(0, scanned_cnt - kept_cnt)
+    use_dedup = (not is_pass) and dup_removed >= max(2, int(scanned_cnt * 0.005)) and kept_cnt >= 2
+    feeder_err = []
+
+    if use_dedup:
+        # 目标帧率若等于原容器帧率（如 24in60 片源目标 60），且高于真实内容帧率，则按用户期望直接输出该目标帧率
+        span_dur = eff_dur if eff_dur > 0 else scan_span
+        plan_runs = _build_uniform_runs(unique_src_idx, unique_pts, base_fps, span_dur)
+        expected_kept = sum(c for _, c in plan_runs)
+        log(f"[内置抽帧] 共扫描 {scanned_cnt} 帧，抽除重复帧 {dup_removed} 张（唯一画面 {kept_cnt} 张），识别真实有效源帧率约 {base_fps:.2f}fps（原容器 {src_fps:.2f}fps）→ 按真实时间轴补至 {out_fps:.2f}fps")
+        in_w, in_h = w & ~1, h & ~1
+        enc_pipe_cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{in_w}x{in_h}", "-r", f"{base_fps:.6f}", "-i", "pipe:0",
+                        "-an", "-sn", "-dn", "-vf", vf, "-r", f"{out_fps:.6f}", "-fps_mode", "cfr",
+                        "-c:v", "h264_videotoolbox", "-b:v", str(bitrate), "-pix_fmt", "yuv420p",
+                        "-tag:v", "avc1", "-progress", "pipe:1", "-nostats", video_only]
+        proc = subprocess.Popen(enc_pipe_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        _running_procs.append(proc)
+
+        def _feed_kept():
+            fb = in_w * in_h * 3
+            dc = [FFMPEG, "-v", "error"]
+            if args.max_duration > 0:
+                dc += ["-t", f"{args.max_duration:.3f}"]
+            dc += ["-i", args.input, "-an", "-sn", "-dn", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+                   "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+            dp = subprocess.Popen(dc, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=fb * 2)
+            _running_procs.append(dp)
+            fno = 0
+            r_idx = 0
+            n_runs = len(plan_runs)
+            try:
+                while r_idx < n_runs:
+                    raw = read_exact_fast(dp.stdout, fb, timeout_s=30.0)
+                    if not raw or len(raw) < fb:
+                        break
+                    while r_idx < n_runs and plan_runs[r_idx][0] < fno:
+                        r_idx += 1
+                    if r_idx >= n_runs:
+                        break
+                    if plan_runs[r_idx][0] == fno:
+                        rep = plan_runs[r_idx][1]
+                        for _ in range(rep):
+                            write_all_timed(proc.stdin, raw, timeout_s=25.0)
+                        r_idx += 1
+                    fno += 1
+            except BrokenPipeError:
+                if proc.poll() is None:
+                    feeder_err.append("去重帧写入管道提前断开")
+            except Exception as ex:
+                feeder_err.append(str(ex))
+            finally:
+                try:
+                    dp.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    if dp.poll() is None:
+                        dp.terminate()
+                        dp.wait(timeout=5)
+                except Exception:
+                    pass
+                try:
+                    if dp in _running_procs:
+                        _running_procs.remove(dp)
+                except Exception:
+                    pass
+                try:
+                    if proc.stdin and not proc.stdin.closed:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_feed_kept, daemon=True).start()
+    else:
+        log(f"[内置抽帧] 已扫描 {scanned_cnt} 帧，未发现明显重复帧（候选 {dup_removed} 张），按原片时间轴直接光流插值")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    if not use_dedup:
+        _running_procs.append(proc)
     last_beat = [time.time()]
     last_sec = [0.0]
     last_frame = [0]
@@ -1410,6 +1661,8 @@ def run_interp(args, out_dir: Path):
         except Exception:
             pass
 
+    if feeder_err:
+        raise RuntimeError("去重帧读取失败：" + feeder_err[0])
     if proc.returncode != 0 or not os.path.exists(video_only) or os.path.getsize(video_only) < 1024:
         raise RuntimeError(f"补帧视频编码失败（退出码 {proc.returncode}）：" + " | ".join(err_tail[-6:]))
 
@@ -1455,10 +1708,12 @@ def run_interp(args, out_dir: Path):
     mfps, mframes = measure_output_video(args.output)
     real_fps = mfps if mfps > 0 else out_fps
     real_frames = mframes if mframes > 0 else out_frames
-    log(f"[补帧完成] 实测输出 {real_frames} 帧 @ {real_fps:.2f}fps（源 {src_fps:.2f}fps），耗时 {elapsed}s，音轨={'已合入' if muxed else '无/纯画面'}")
+    dup_note = f"，已抽除重复帧 {dup_removed} 张（有效源 {base_fps:.2f}fps）" if (use_dedup and dup_removed > 0) else ""
+    log(f"[补帧完成] 实测输出 {real_frames} 帧 @ {real_fps:.2f}fps（源 {src_fps:.2f}fps）{dup_note}，耗时 {elapsed}s，音轨={'已合入' if muxed else '无/纯画面'}")
     emit({"type": "done", "output": args.output, "frames": real_frames, "elapsed": elapsed,
           "sizeMB": round(os.path.getsize(args.output) / 1024.0 / 1024.0, 2),
-          "outWidth": vinfo["width"], "outHeight": vinfo["height"], "outFps": real_fps, "srcFps": src_fps})
+          "outWidth": vinfo["width"], "outHeight": vinfo["height"], "outFps": real_fps, "srcFps": src_fps,
+          "dupRemoved": dup_removed if use_dedup else 0, "effSrcFps": round(base_fps, 2) if use_dedup else src_fps})
 
 
 if __name__ == "__main__":

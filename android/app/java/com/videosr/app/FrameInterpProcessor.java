@@ -29,6 +29,7 @@ public class FrameInterpProcessor {
     private static volatile boolean cancelFlag = false;
     public static void cancel() { cancelFlag = true; }
     public static volatile double lastMeasuredSrcFps = 0, lastMeasuredOutFps = 0;
+    public static volatile int lastDupFramesRemoved = 0;
 
     public static void run(final Context ctx, final File inputFile, final String displayBaseName,
                            final int factor, final double maxDurationSec, final int modelProfile, final int motionPct,
@@ -135,9 +136,9 @@ public class FrameInterpProcessor {
             catch (Exception e1) { try { fpsF = vFmt.getInteger(MediaFormat.KEY_FRAME_RATE); } catch (Exception ignored) {} }
             double srcFps = fpsF >= 1 ? fpsF : 30.0;
             double outFpsCalc = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride)) : (factor <= 1 ? srcFps * 2.0 : Math.min(240.0, srcFps * factor));
-            if (outFpsCalc <= srcFps + 0.4) outFpsCalc = Math.min(240.0, Math.max(srcFps * 2.0, outFpsCalc * 2.0));
+            if (outFpsCalc <= srcFps + 0.4 && targetFpsOverride <= 0) outFpsCalc = Math.min(240.0, Math.max(srcFps * 2.0, outFpsCalc * 2.0));
             final double outFps = Math.min(240.0, outFpsCalc);
-            final boolean isPass = Math.abs(outFps - srcFps) < 0.4;
+            final boolean isPass = false; // 补帧不做容器帧率直通，统一走内置抽帧+运动补偿插值
             int codedW = vFmt.getInteger(MediaFormat.KEY_WIDTH) & ~1;
             int codedH = vFmt.getInteger(MediaFormat.KEY_HEIGHT) & ~1;
             boolean r90 = (rot % 180) != 0;
@@ -171,7 +172,7 @@ public class FrameInterpProcessor {
             boolean inputDone = false, decoderEos = false, eosSent = false;
             long firstPtsUs = -1, prevPtsUs = -1, lastPtsUs = -1;
             byte[] prevRgb = null;
-            int outFrames = 0, lastPrevCb = -100;
+            int outFrames = 0, lastPrevCb = -100, dupDropped = 0;
             double nextT = 0;
             long lastDrawnNs = -1, lastDrawnPtsUs = 0, firstDrawnNs = -1;
             long eosSentAtMs = 0;
@@ -223,7 +224,14 @@ public class FrameInterpProcessor {
                             long ptsUs = decInfo.presentationTimeUs;
                             if (firstPtsUs < 0) firstPtsUs = ptsUs;
 
-                            if (prevRgb != null) {
+                            lastPtsUs = ptsUs;
+                            // 内置抽帧：与上一个已保留的有效画面比对，剔除重复帧但保留原时间轴锚点
+                            boolean dropDup = !isPass && prevRgb != null
+                                    && (ptsUs - prevPtsUs) > 0 && (ptsUs - prevPtsUs) < 250_000L
+                                    && isDuplicateFrame(prevRgb, rgb, outW, outH);
+                            if (dropDup) {
+                                dupDropped++;
+                            } else if (prevRgb != null) {
                                 double relA = (prevPtsUs - firstPtsUs) / 1_000_000.0;
                                 double relB = (ptsUs - firstPtsUs) / 1_000_000.0;
                                 if (relB <= relA) relB = relA + 1.0 / srcFps;
@@ -240,14 +248,16 @@ public class FrameInterpProcessor {
                                     float[] mvs = null;
                                     boolean mvReady = false;
                                     float pairDiff = tinyMeanDiff(prevRgb, rgb, outW, outH);
+                                    boolean longHold = spanSec > 0.2;
                                     while (nextT < relB - 1e-6) {
                                         if (cancelFlag) { cb.onError("已取消补帧"); return; }
                                         if (maxDurationSec > 0 && nextT >= maxDurationSec + 1e-6) break;
                                         double alpha = Math.max(0.0, Math.min(1.0, (nextT - relA) / spanSec));
                                         byte[] outFrame;
-                                        if (alpha <= 0.001) outFrame = prevRgb;
+                                        if (longHold) outFrame = prevRgb;
+                                        else if (alpha <= 0.001) outFrame = prevRgb;
                                         else if (alpha >= 0.999) outFrame = rgb;
-                                        else if (pairDiff < 0.05f) outFrame = prevRgb;
+                                        else if (pairDiff < 0.2f) outFrame = prevRgb;
                                         else if (pairDiff > 65f) outFrame = alpha < 0.5 ? prevRgb : rgb;
                                         else {
                                             if (!mvReady) {
@@ -277,9 +287,10 @@ public class FrameInterpProcessor {
                                     if (isPass || outFrames == 0) continue;
                                 }
                             }
-                            prevRgb = rgb;
-                            prevPtsUs = ptsUs;
-                            lastPtsUs = ptsUs;
+                            if (!dropDup) {
+                                prevRgb = rgb;
+                                prevPtsUs = ptsUs;
+                            }
                         }
                     } else {
                         decoder.releaseOutputBuffer(outIdx, false);
@@ -291,12 +302,19 @@ public class FrameInterpProcessor {
 
                 if (decoderEos && !eosSent) {
                     if (prevRgb != null && lastPtsUs >= firstPtsUs) {
-                        // 写出最后一帧保持时长完整
-                        long finNs = (long) Math.round((lastPtsUs - firstPtsUs + 1000000.0 / outFps) * 1000L);
-                        if (finNs <= lastDrawnNs) finNs = lastDrawnNs + Math.max(100_000L, (long) (1e9 / outFps));
-                        if (firstDrawnNs < 0) firstDrawnNs = finNs; lastDrawnNs = finNs; lastDrawnPtsUs = finNs / 1000L;
-                        gl.drawFrame(prevRgb, finNs);
-                        outFrames++;
+                        // 片尾若存在被抽除的重复定格段，用最后一张有效画面按目标帧率铺满剩余槽位，保持完整时长与时间戳连续
+                        double relEnd = Math.min(maxDurationSec > 0 ? maxDurationSec : Double.MAX_VALUE, (lastPtsUs - firstPtsUs) / 1_000_000.0);
+                        int guard = 0, maxGuard = (int) Math.ceil(outFps * 2) + 4;
+                        while (nextT <= relEnd + 1e-6 && guard++ < maxGuard) {
+                            long ptsNs = (long) Math.round(nextT * 1_000_000_000L);
+                            if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + Math.max(100_000L, (long) (1e9 / outFps));
+                            if (firstDrawnNs < 0) firstDrawnNs = ptsNs;
+                            lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
+                            gl.drawFrame(prevRgb, ptsNs);
+                            outFrames++;
+                            nextT += 1.0 / Math.max(1.0, outFps);
+                            pump.pump(false);
+                        }
                         prevRgb = null;
                     }
                     encoder.signalEndOfInputStream();
@@ -315,8 +333,14 @@ public class FrameInterpProcessor {
             extractor.release();
 
             lastMeasuredSrcFps = srcFps;
+            lastDupFramesRemoved = dupDropped;
             long spanNs = lastDrawnNs - firstDrawnNs;
             lastMeasuredOutFps = (outFrames > 1 && spanNs > 0) ? (outFrames - 1) * 1e9 / spanNs : outFps;
+            if (dupDropped > 0) {
+                cb.onLog(String.format(Locale.US, "内置抽帧：已自动抽取并剔除重复帧 %d 张，按原始时间轴直接衔接有效画面插值", dupDropped));
+            } else {
+                cb.onLog("内置抽帧：已自动扫描，源片无明显重复帧，直接进入运动补偿插值");
+            }
             cb.onLog(String.format(Locale.US, "成片实测输出帧率 %.2f fps（源 %.2f fps），共写入 %d 帧", lastMeasuredOutFps, srcFps, outFrames));
 
             if (outFile.length() >= 1024 && outFrames > 0) {
@@ -641,6 +665,46 @@ public class FrameInterpProcessor {
             }
         }
         return Bitmap.createBitmap(pix, tw, th, Bitmap.Config.ARGB_8888);
+    }
+
+    /** 内置抽帧重复判定：亮度均值差 + 显著变化像素占比 + 微位移对齐测试（抗压缩噪点、不误杀慢速运动） */
+    public static boolean isDuplicateFrame(byte[] refRgb, byte[] candRgb, int w, int h) {
+        if (refRgb == null || candRgb == null || w < 4 || h < 4) return false;
+        int stepY = Math.max(1, h / 90), stepX = Math.max(1, w / 160);
+        int sh = Math.max(1, Math.round(w / 480.0f));
+        double d0 = 0, chg = 0, cnt = 0;
+        for (int y = 0; y < h; y += stepY) {
+            int row = y * w;
+            for (int x = 0; x < w; x += stepX) {
+                int i = (row + x) * 3;
+                int la = ((refRgb[i] & 255) * 77 + (refRgb[i + 1] & 255) * 150 + (refRgb[i + 2] & 255) * 29) >> 8;
+                int lb = ((candRgb[i] & 255) * 77 + (candRgb[i + 1] & 255) * 150 + (candRgb[i + 2] & 255) * 29) >> 8;
+                int d = Math.abs(la - lb);
+                d0 += d; if (d > 12) chg += 1; cnt += 1;
+            }
+        }
+        if (cnt <= 0) return false;
+        double mean0 = d0 / cnt, chgFrac = chg / cnt;
+        if (mean0 >= 3.2 || chgFrac >= 0.06) return false;
+        if (mean0 < 1.25 && chgFrac < 0.025) return true;
+        int[][] dirs = {{-sh, 0}, {sh, 0}, {0, -sh}, {0, sh}};
+        double bestShift = Double.MAX_VALUE;
+        for (int[] dir : dirs) {
+            int dx = dir[0], dy = dir[1];
+            double sd = 0, sc = 0;
+            for (int y = 0; y < h; y += stepY) {
+                int yy = Math.max(0, Math.min(h - 1, y + dy));
+                for (int x = 0; x < w; x += stepX) {
+                    int xx = Math.max(0, Math.min(w - 1, x + dx));
+                    int i0 = (y * w + x) * 3, i1 = (yy * w + xx) * 3;
+                    int la = ((refRgb[i0] & 255) * 77 + (refRgb[i0 + 1] & 255) * 150 + (refRgb[i0 + 2] & 255) * 29) >> 8;
+                    int lb = ((candRgb[i1] & 255) * 77 + (candRgb[i1 + 1] & 255) * 150 + (candRgb[i1 + 2] & 255) * 29) >> 8;
+                    sd += Math.abs(la - lb); sc += 1;
+                }
+            }
+            if (sc > 0) bestShift = Math.min(bestShift, sd / sc);
+        }
+        return bestShift > mean0 * 0.86;
     }
 
     static float tinyMeanDiff(byte[] a, byte[] b, int w, int h) {

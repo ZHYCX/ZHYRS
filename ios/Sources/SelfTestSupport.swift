@@ -18,14 +18,15 @@ enum VSRReleaseSelfTest {
             let outURL = URL(fileURLWithPath: outPath)
             try? FileManager.default.removeItem(at: outURL)
             let eng = FrameInterpolator()
+            let maxDurSelf: Double = args.firstIndex(of: "-selftest_maxdur").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 3.0
             do {
-                try await eng.run(input: URL(fileURLWithPath: inPath), output: outURL, factor: 2, maxDuration: 3.0,
+                try await eng.run(input: URL(fileURLWithPath: inPath), output: outURL, factor: 2, maxDuration: maxDurSelf,
                                   flowAccuracy: .medium, motionStrength: 1.0, targetFPSOverride: 60, targetShortEdge: 0,
                                   onMeta: { m in b.src = m.sourceFPS; b.dst = m.targetFPS },
                                   onStage: { _ in }, onLog: { print("[SELFTEST_LOG]", $0); lb.lines.append($0) },
                                   onProgress: { _, _, _, _ in }, onPreview: { _ in },
                                   onOutputStats: { fps, n in b.measured = fps; b.n = n })
-                let rep: [String: Any] = ["ok": true, "sourceFPS": b.src, "targetFPS": b.dst, "measuredFPS": b.measured, "outFrames": b.n, "output": outURL.path]
+                let rep: [String: Any] = ["ok": true, "sourceFPS": b.src, "targetFPS": b.dst, "measuredFPS": b.measured, "outFrames": b.n, "dupRemoved": eng.lastDupFramesRemoved, "output": outURL.path]
                 try JSONSerialization.data(withJSONObject: rep).write(to: URL(fileURLWithPath: outPath + ".json"))
                 try? lb.lines.joined(separator: "\n").write(toFile: outPath + ".log", atomically: true, encoding: .utf8)
             } catch {

@@ -38,6 +38,7 @@ protocol ZHYRSFrameTransformer: AnyObject {
 /// 视频补帧引擎：Vision 光流（硬件加速）+ 双向运动补偿扭曲混合插值 + 硬件编码
 final class FrameInterpolator {
     private var cancelled = false
+    private(set) var lastDupFramesRemoved = 0
     func cancel() { cancelled = true }
 
     struct Meta {
@@ -85,7 +86,7 @@ final class FrameInterpolator {
             w = max(2, dims.outW & ~1); h = max(2, dims.outH & ~1)
         }
         var targetFPS = targetFPSOverride != nil ? max(1.0, min(240.0, targetFPSOverride!)) : (factor == 1 ? sourceFPS : min(240.0, sourceFPS * Double(factor)))
-        if targetFPS <= sourceFPS + 0.4 {
+        if targetFPS <= sourceFPS + 0.4, targetFPSOverride == nil {
             let boosted = min(240.0, max(sourceFPS * 2.0, targetFPS * 2.0))
             targetFPS = boosted
             onLog("[补帧] 目标帧率不高于源帧率（\(String(format: "%.1f", sourceFPS))fps），已自动提升到 \(String(format: "%.1f", targetFPS))fps 做真实光流补帧")
@@ -165,7 +166,8 @@ final class FrameInterpolator {
         var sessionStartPTS = CMTime.zero
         guard reader.startReading() else { throw FrameInterpError.readerFailed(reader.error?.localizedDescription ?? "解码启动失败") }
 
-        let isPassthrough = abs(targetFPS - sourceFPS) < 0.4
+        // 补帧不再按容器帧率直通（容器 60fps 可能只有 24fps 有效内容）；始终进入内置抽帧与运动插值管线
+        let isPassthrough = false
         if isPassthrough {
             onStage("原帧率直通编码中（1× 不空算光流）")
         } else {
@@ -467,8 +469,85 @@ final class FrameInterpolator {
                 return estimateBlockFlow(pA, pB)
             }
 
+            // 内置抽帧去重：对源解码帧（超分前）做小图亮度 + 微位移对齐检测，剔除编码重复的帧
+            let dedupRefSmall = makeSmallBuf(), dedupCandSmall = makeSmallBuf()
+            var dedupRefValid = false, dedupRefPts: Double = 0, firstUniqueT: Double = 0, lastUniqueT: Double = 0
+            var dedupAcceptedCount = 0, dedupRemovedCount = 0, consecDupSkipped = 0
+            let maxConsecSkips = max(6, Int((sourceFPS * 0.22).rounded())) // 长静止画面每 ~0.22s 留一张锚点帧，保证停顿时长与音画同步
+
+            func fillLuma(_ p: CVPixelBuffer, into luma: inout [Float]) {
+                CVPixelBufferLockBaseAddress(p, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(p, .readOnly) }
+                guard let base = CVPixelBufferGetBaseAddress(p)?.assumingMemoryBound(to: UInt8.self) else { return }
+                let bpr = CVPixelBufferGetBytesPerRow(p)
+                luma.withUnsafeMutableBufferPointer { lp in
+                    let lbase = lp.baseAddress!
+                    for y in 0..<flowInH {
+                        let row = base + y * bpr
+                        var off = y * flowInW
+                        for x in 0..<flowInW {
+                            let i = x * 4
+                            lbase[off] = Float(row[i]) * 0.114 + Float(row[i + 1]) * 0.587 + Float(row[i + 2]) * 0.299
+                            off += 1
+                        }
+                    }
+                }
+            }
+            var lumaA = [Float](repeating: 0, count: flowInW * flowInH)
+            var lumaB = [Float](repeating: 0, count: flowInW * flowInH)
+            func isDupSmall(_ sa: CVPixelBuffer, _ sb: CVPixelBuffer) -> Bool {
+                fillLuma(sa, into: &lumaA); fillLuma(sb, into: &lumaB)
+                let stepY = max(1, flowInH / 90), stepX = max(1, flowInW / 160)
+                let sh = max(1, Int((Double(flowInW) / 480.0).rounded()))
+                var d0: Double = 0, chg: Double = 0, cnt: Double = 0
+                lumaA.withUnsafeBufferPointer { pa in
+                    lumaB.withUnsafeBufferPointer { pb in
+                        let aP = pa.baseAddress!, bP = pb.baseAddress!
+                        var y = 0
+                        while y < flowInH {
+                            var x = 0
+                            while x < flowInW {
+                                let d = abs(aP[y * flowInW + x] - bP[y * flowInW + x])
+                                d0 += Double(d); if d > 12 { chg += 1 }; cnt += 1
+                                x += stepX
+                            }
+                            y += stepY
+                        }
+                    }
+                }
+                guard cnt > 0 else { return false }
+                let mean0 = d0 / cnt
+                if mean0 >= 3.2 || (chg / cnt) >= 0.06 { return false }
+                if mean0 < 1.25 && (chg / cnt) < 0.025 { return true }
+                // 微位移对齐测试：若平移 1~2 像素后差异显著变小，说明是真实缓慢运动而非重帧
+                var bestShift = Double.greatestFiniteMagnitude
+                let dirs = [(-sh, 0), (sh, 0), (0, -sh), (0, sh)]
+                for (dx, dy) in dirs {
+                    var sd: Double = 0, sc: Double = 0
+                    lumaA.withUnsafeBufferPointer { pa in
+                        lumaB.withUnsafeBufferPointer { pb in
+                            let aP = pa.baseAddress!, bP = pb.baseAddress!
+                            var y = 0
+                            while y < flowInH {
+                                let yy = max(0, min(flowInH - 1, y + dy))
+                                var x = 0
+                                while x < flowInW {
+                                    let xx = max(0, min(flowInW - 1, x + dx))
+                                    sd += Double(abs(aP[y * flowInW + x] - bP[yy * flowInW + xx])); sc += 1
+                                    x += stepX
+                                }
+                                y += stepY
+                            }
+                        }
+                    }
+                    if sc > 0 { bestShift = min(bestShift, sd / sc) }
+                }
+                return bestShift > mean0 * 0.86
+            }
+
             var q: [(t: Double, pb: CVPixelBuffer)] = []
             var eof = false
+            var lastDecodedT: Double = 0
             var firstT: Double? = nil
             var nextOut = 0
             var lastFlowKey = ""
@@ -481,25 +560,45 @@ final class FrameInterpolator {
                 pairStatic = false; pairSceneCut = false
                 let cont: Bool = try autoreleasepool {
                     while !eof && q.count < 2 {
-                        guard let sample = vOut.copyNextSampleBuffer() else { eof = true; break }
-                        guard let rawPB = CMSampleBufferGetImageBuffer(sample) else { continue }
-                        let pb: CVPixelBuffer
-                        if let ft = frameTransformer {
-                            guard let tpb = try ft.transform(pb: rawPB) else { continue }
-                            pb = tpb
-                        } else {
-                            pb = rawPB
+                        let item: (t: Double, pb: CVPixelBuffer)? = try autoreleasepool { () -> (t: Double, pb: CVPixelBuffer)? in
+                            guard let sample = vOut.copyNextSampleBuffer() else { eof = true; return nil }
+                            guard let rawPB = CMSampleBufferGetImageBuffer(sample) else { return nil }
+                            let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                            let tv = t.isFinite ? t : (dedupRefValid ? dedupRefPts + 1.0 / sourceFPS : 0)
+                            if tv > lastDecodedT { lastDecodedT = tv }
+                            if dedupRefValid && (tv - dedupRefPts) < 0.30 && consecDupSkipped < maxConsecSkips,
+                               let refS = dedupRefSmall, let candS = dedupCandSmall {
+                                fillSmall(rawPB, into: candS)
+                                if isDupSmall(refS, candS) {
+                                    dedupRemovedCount += 1
+                                    consecDupSkipped += 1
+                                    return nil
+                                }
+                            }
+                            if let refS = dedupRefSmall { fillSmall(rawPB, into: refS) }
+                            dedupRefValid = true; dedupRefPts = tv; consecDupSkipped = 0
+                            if dedupAcceptedCount == 0 { firstUniqueT = tv }
+                            dedupAcceptedCount += 1; lastUniqueT = tv
+                            let pb: CVPixelBuffer
+                            if let ft = frameTransformer {
+                                guard let tpb = try ft.transform(pb: rawPB) else { return nil }
+                                pb = tpb
+                            } else {
+                                pb = rawPB
+                            }
+                            return (tv, pb)
                         }
-                        let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-                        let tv = t.isFinite ? t : (q.last?.t ?? 0) + 1.0 / sourceFPS
-                        if firstT == nil { firstT = tv }
-                        q.append((tv, pb))
+                        if let it = item {
+                            if firstT == nil { firstT = it.t }
+                            q.append(it)
+                        }
                     }
                     guard let f0 = firstT, !q.isEmpty else { return true }
                     let relT = Double(nextOut) / targetFPS
                     if maxDuration > 0, relT >= maxDuration { return true }
                     let targetAbs = f0 + relT
-                    if eof && targetAbs > (q.last?.t ?? f0) + 1e-4 { return true }
+                    let tailEndT = q.count == 1 ? max(lastDecodedT, q.last?.t ?? f0) + 1.0 / sourceFPS : (q.last?.t ?? f0) + 1e-4
+                    if eof && targetAbs > tailEndT { return true }
 
                     while q.count >= 2 && q[1].t <= targetAbs { q.removeFirst() }
                     let fa = q[0]
@@ -510,7 +609,9 @@ final class FrameInterpolator {
                         alpha = max(0.0, min(1.0, (targetAbs - fa.t) / dt))
                     }
 
-                    if alpha <= 0.001 {
+                    let pairHoldSec = (fb != nil && q.count >= 2) ? (q[1].t - fa.t) : 0
+                    if alpha <= 0.001 || (pairHoldSec > 0.22 && pairHoldSec.isFinite) {
+                        // 超过 0.22s 的静止保持段：保持原画面直到下一有效帧时间点，不做跨静止长段形变
                         copyFrameToBuf(fa.pb)
                     } else if alpha >= 0.999, let fbn = fb {
                         copyFrameToBuf(fbn)
@@ -520,7 +621,7 @@ final class FrameInterpolator {
                         if flowKey != lastFlowKey {
                             lastFlowKey = flowKey
                             let md = tinyMeanDiff()
-                            if md < 0.05 {
+                            if md < 0.2 {
                                 cachedFlow = nil; pairStatic = true; dupSkipped += 1
                             } else if md > 48.0 {
                                 cachedFlow = nil; pairSceneCut = true
@@ -560,7 +661,14 @@ final class FrameInterpolator {
                 }
                 if !cont { break }
             }
-            if dupSkipped > 0 { onLog("[补帧] 已智能跳过 \(dupSkipped) 次重复/近似帧光流计算（动画保持帧提速）") }
+            if dupSkipped > 0 { onLog("[补帧] 已智能跳过 \(dupSkipped) 次重复/近似帧光流计算") }
+            lastDupFramesRemoved = dedupRemovedCount
+            if dedupRemovedCount > 0 {
+                let effFps = lastUniqueT > firstUniqueT && dedupAcceptedCount > 1 ? Double(dedupAcceptedCount - 1) / (lastUniqueT - firstUniqueT) : sourceFPS
+                onLog("[内置抽帧] 已自动抽取并剔除重复帧 \(dedupRemovedCount) 张（保留 \(q.count) 个独立画面节点，原约 \(q.count + dedupRemovedCount) 帧），按原始时间轴直接衔接有效画面插值")
+            } else {
+                onLog("[内置抽帧] 已自动扫描全片，未发现明显重复帧，直接进入运动补偿插值")
+            }
         }
 
         if reader.status == .failed {
@@ -662,7 +770,7 @@ final class FrameInterpolator {
             measuredFPS = Double(nf)
         }
         if measuredFPS > 0 {
-            onLog(String(format: "[验证] 成片轨道实测帧率 %.2f fps（源 %.2f fps），共写入 %d 帧", measuredFPS, sourceFPS, outIdx))
+            onLog(String(format: "[验证] 成片轨道实测帧率 %.2f fps（源 %.2f fps），共写入 %d 帧", measuredFPS, sourceFPS, outIdx) + (lastDupFramesRemoved > 0 ? "，已抽除重复帧 \(lastDupFramesRemoved) 张" : ""))
             onOutputStats?(measuredFPS, outIdx)
         }
         onLog("[完成] 补帧完成，共输出 \(outIdx) 帧，文件大小 \(String(format: "%.1f", Double(outBytes) / 1048576.0)) MB")

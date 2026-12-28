@@ -1827,14 +1827,22 @@ public class MainActivity extends Activity {
     private void writeSelftestResult(String outP, int frames, String destPath) {
         try {
             java.io.File srcF = new java.io.File(outP), dstF = new java.io.File(destPath);
+            if (!srcF.exists()) {
+                android.util.Log.i("FrameInterpSelfTest", "RESULT_MP4_IN_GALLERY " + destPath);
+                String js = String.format(Locale.US, "{\"ok\":true,\"sourceFPS\":%.4f,\"measuredFPS\":%.4f,\"outFrames\":%d,\"dupRemoved\":%d,\"galleryPath\":\"%s\"}",
+                        FrameInterpProcessor.lastMeasuredSrcFps, FrameInterpProcessor.lastMeasuredOutFps, frames, FrameInterpProcessor.lastDupFramesRemoved, outP);
+                android.util.Log.i("FrameInterpSelfTest", "RESULT " + js);
+                try { java.io.FileWriter fw = new java.io.FileWriter(destPath + ".json"); fw.write(js); fw.close(); } catch (Exception ignored) {}
+                return;
+            }
             java.io.FileInputStream in = new java.io.FileInputStream(srcF);
             java.io.FileOutputStream out = new java.io.FileOutputStream(dstF);
             byte[] buf = new byte[65536]; int r;
             while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
             in.close(); out.close();
             dstF.setReadable(true, false);
-            String json = String.format(Locale.US, "{\"ok\":true,\"sourceFPS\":%.4f,\"measuredFPS\":%.4f,\"outFrames\":%d,\"output\":\"%s\"}",
-                    FrameInterpProcessor.lastMeasuredSrcFps, FrameInterpProcessor.lastMeasuredOutFps, frames, destPath);
+            String json = String.format(Locale.US, "{\"ok\":true,\"sourceFPS\":%.4f,\"measuredFPS\":%.4f,\"outFrames\":%d,\"dupRemoved\":%d,\"output\":\"%s\"}",
+                    FrameInterpProcessor.lastMeasuredSrcFps, FrameInterpProcessor.lastMeasuredOutFps, frames, FrameInterpProcessor.lastDupFramesRemoved, destPath);
             android.util.Log.i("FrameInterpSelfTest", "RESULT " + json);
             java.io.FileWriter fw = new java.io.FileWriter(destPath + ".json");
             fw.write(json); fw.close();
@@ -1887,7 +1895,8 @@ public class MainActivity extends Activity {
                             intStartBtn.setText("开始补帧"); styleMainBtn(intStartBtn, true, false);
                             intStageTv.setText("补帧完成 · 已存相册"); intProgress.setProgress(1000); intPctTv.setText("100%");
                             double mfps = FrameInterpProcessor.lastMeasuredOutFps, sfps = FrameInterpProcessor.lastMeasuredSrcFps;
-                            intStatsTv.setText(String.format(Locale.US, "源 %.1f → 实测 %.1f fps · 共 %d 帧 · %.1f MB", sfps, mfps, frames, mb));
+                            int dupN = FrameInterpProcessor.lastDupFramesRemoved;
+                            intStatsTv.setText(String.format(Locale.US, "源 %.1f → 实测 %.1f fps · 共 %d 帧 · %.1f MB%s", sfps, mfps, frames, mb, dupN > 0 ? " · 抽除重帧 " + dupN + " 张" : ""));
                             intDoneRow.setVisibility(View.VISIBLE);
                             if (intResultSegRow != null) intResultSegRow.setVisibility(View.VISIBLE);
                             setIntResultMode(1);

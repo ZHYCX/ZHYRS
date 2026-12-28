@@ -419,6 +419,7 @@ final class MacPythonTaskRunner: ObservableObject {
     @Published var srImage: NSImage? = nil
     @Published var outputURL: URL? = nil
     @Published var outputFPS: Double = 0
+    @Published var dupFramesRemoved: Int = 0
     @Published var outputFrames: Int = 0
     @Published var banner: String = ""
     @Published var bannerIsError: Bool = false
@@ -695,6 +696,7 @@ final class MacPythonTaskRunner: ObservableObject {
         case "done":
             didReceiveDone = true
             if let of = obj["outFps"] as? Double { DispatchQueue.main.async { self.outputFPS = of } }
+            DispatchQueue.main.async { self.dupFramesRemoved = (obj["dupRemoved"] as? Int) ?? 0 }
             if let fr = obj["frames"] as? Int { DispatchQueue.main.async { self.outputFrames = fr } }
             if let p = obj["output"] as? String, FileManager.default.fileExists(atPath: p) {
                 // 立即把成片帧/成品图读出来显示

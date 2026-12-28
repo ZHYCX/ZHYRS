@@ -98,7 +98,7 @@ private struct MacRunnerProgressCard: View {
     private var statsText: String {
         if runner.outRes.isEmpty { return "准备就绪后即可开始" }
         if isVideoDone && runner.outputFPS > 0 {
-            return "输出 \(runner.outRes) · 实测 \(String(format: "%.1f", runner.outputFPS)) fps · 共 \(runner.outputFrames) 帧 · 耗时 \(String(format: "%.1f", runner.elapsed)) 秒"
+            return "输出 \(runner.outRes) · 实测 \(String(format: "%.1f", runner.outputFPS)) fps · 共 \(runner.outputFrames) 帧 · 耗时 \(String(format: "%.1f", runner.elapsed)) 秒" + (runner.dupFramesRemoved > 0 ? " · 抽除重帧 \(runner.dupFramesRemoved)" : "")
         }
         if runner.modeIsImageLike {
             return "输出 \(runner.outRes) · 已用时 \(String(format: "%.1f", runner.elapsed)) 秒"

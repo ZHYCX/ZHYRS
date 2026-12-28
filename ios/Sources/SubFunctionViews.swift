@@ -841,7 +841,7 @@ struct InterpolationTabView: View {
         guard let input = inputURL, !isRunning else { return }
         guard !lifecycle.isBusy else { errorMsg = TaskLifecycleError.concurrentTask.localizedDescription; return }
         isRunning = true; saved = false; percent = 0; outputURL = nil; measuredOutFPS = 0; resultSeg = 1
-        final class OutFpsBox: @unchecked Sendable { var fps = 0.0 }
+        final class OutFpsBox: @unchecked Sendable { var fps = 0.0; var dup = 0 }
         let fpsBox = OutFpsBox()
         let factor = max(2, self.factor)
         let maxDur: [Double] = [3, 5, 10, 0]
@@ -873,7 +873,8 @@ struct InterpolationTabView: View {
                 switch result {
                 case .success:
                     percent = 100; stage = "补帧完成"; outputURL = out; resultSeg = 1
-                    statsLine = fpsBox.fps > 0 ? String(format: "补帧完成：源 %.1f fps → 实测输出 %.1f fps，预览框已自动循环播放", sourceFPS, fpsBox.fps) : "补帧完成，预览框已自动播放成片，可保存到相册"
+                    let dupSuffix = fpsBox.dup > 0 ? " · 已抽除重复帧 \(fpsBox.dup) 张" : ""
+                    statsLine = (fpsBox.fps > 0 ? String(format: "补帧完成：源 %.1f fps → 实测输出 %.1f fps，预览框已自动循环播放", sourceFPS, fpsBox.fps) : "补帧完成，预览框已自动播放成片，可保存到相册") + dupSuffix
                 case .failure(let error):
                     if TaskLifecycleCenter.isUserCancellation(error) || error.localizedDescription != "已取消补帧" && error.localizedDescription == "已取消" {
                         stage = "已停止"
@@ -918,6 +919,7 @@ struct InterpolationTabView: View {
                     onPreview: { img in Task { @MainActor in if isRunning { preview = img } } },
                     onOutputStats: { fps, _ in
                         fpsBox.fps = fps
+                        fpsBox.dup = engine.lastDupFramesRemoved
                         Task { @MainActor in measuredOutFPS = fps }
                     }
                 )

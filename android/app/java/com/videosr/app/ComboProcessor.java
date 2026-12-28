@@ -90,9 +90,9 @@ public class ComboProcessor {
             final double srcFps = fpsF >= 1 ? fpsF : 30.0;
             double outFpsCalc = targetFpsOverride > 0 ? Math.max(1.0, Math.min(240.0, targetFpsOverride))
                     : (factor <= 1 ? srcFps * 2.0 : Math.min(240.0, srcFps * factor));
-            if (outFpsCalc <= srcFps + 0.4) outFpsCalc = Math.min(240.0, Math.max(srcFps * 2.0, outFpsCalc * 2.0));
+            if (outFpsCalc <= srcFps + 0.4 && targetFpsOverride <= 0) outFpsCalc = Math.min(240.0, Math.max(srcFps * 2.0, outFpsCalc * 2.0));
             final double outFps = Math.min(240.0, outFpsCalc);
-            final boolean isPass = Math.abs(outFps - srcFps) < 0.4;
+            final boolean isPass = false;
 
             int codedW = vFmt.getInteger(MediaFormat.KEY_WIDTH) & ~1;
             int codedH = vFmt.getInteger(MediaFormat.KEY_HEIGHT) & ~1;
@@ -169,6 +169,9 @@ public class ComboProcessor {
             boolean inputDone = false, decoderEos = false, eosSent = false;
             long firstPtsUs = -1, prevPtsUs = -1, lastDrawnNs = -1, lastDrawnPtsUs = 0;
             byte[] prevSr = null;
+            byte[] lastModelIn = null;
+            long lastUniquePtsUs = -1, lastDecPtsUs = -1;
+            int dupDropped = 0;
             int outFrames = 0, srCount = 0;
             double nextT = 0;
             long eosSentAtMs = 0, lastBeatMs = System.currentTimeMillis();
@@ -219,74 +222,83 @@ public class ComboProcessor {
                             byte[] modelInRgb = FrameInterpProcessor.yuvToOutRgb(img, finalModelW, finalModelH, rot);
                             img.close();
 
-                            byte[] srRgb = SRNative.processVideoFrame(modelInRgb, finalModelW, finalModelH,
-                                    finalModelW, finalModelH, finalOutW, finalOutH, softening);
-                            if (srRgb == null || srRgb.length != finalOutW * finalOutH * 3) {
-                                cb.onLog("提示：第 " + (srCount + 1) + " 帧 AI 推理返回异常，本帧使用原图等比放大保底继续");
-                                srRgb = scaleRgbBilinear(modelInRgb, finalModelW, finalModelH, finalOutW, finalOutH);
-                            }
-                            srCount++;
-                            lastBeatMs = System.currentTimeMillis();
+                            lastDecPtsUs = ptsUs;
+                            boolean dropDup = !isPass && lastModelIn != null
+                                    && (ptsUs - lastUniquePtsUs) > 0 && (ptsUs - lastUniquePtsUs) < 250_000L
+                                    && FrameInterpProcessor.isDuplicateFrame(lastModelIn, modelInRgb, finalModelW, finalModelH);
+                            if (dropDup) {
+                                dupDropped++;
+                            } else {
+                                lastModelIn = modelInRgb; lastUniquePtsUs = ptsUs;
+                                byte[] srRgb = SRNative.processVideoFrame(modelInRgb, finalModelW, finalModelH,
+                                        finalModelW, finalModelH, finalOutW, finalOutH, softening);
+                                if (srRgb == null || srRgb.length != finalOutW * finalOutH * 3) {
+                                    cb.onLog("提示：第 " + (srCount + 1) + " 帧 AI 推理返回异常，本帧使用原图等比放大保底继续");
+                                    srRgb = scaleRgbBilinear(modelInRgb, finalModelW, finalModelH, finalOutW, finalOutH);
+                                }
+                                srCount++;
+                                lastBeatMs = System.currentTimeMillis();
 
-                            // 预览（源图缩略图 + 超分后缩略图）
-                            if (srCount == 1 || srCount % 2 == 0) {
-                                try {
-                                    Bitmap p0 = FrameInterpProcessor.makeThumb(srRgb, finalOutW, finalOutH, 640);
-                                    cb.onPreview(p0, p0, null, null, srCount, finalOutW, finalOutH);
-                                } catch (Throwable ignored) {}
-                            }
+                                // 预览（源图缩略图 + 超分后缩略图）
+                                if (srCount == 1 || srCount % 2 == 0) {
+                                    try {
+                                        Bitmap p0 = FrameInterpProcessor.makeThumb(srRgb, finalOutW, finalOutH, 640);
+                                        cb.onPreview(p0, p0, null, null, srCount, finalOutW, finalOutH);
+                                    } catch (Throwable ignored) {}
+                                }
 
-                            if (prevSr != null) {
-                                double relA = (prevPtsUs - firstPtsUs) / 1_000_000.0;
-                                double relB = (ptsUs - firstPtsUs) / 1_000_000.0;
-                                if (relB <= relA) relB = relA + 1.0 / srcFps;
-                                double spanSec = Math.min(1.0, Math.max(1e-4, relB - relA));
+                                if (prevSr != null) {
+                                    double relA = (prevPtsUs - firstPtsUs) / 1_000_000.0;
+                                    double relB = (ptsUs - firstPtsUs) / 1_000_000.0;
+                                    if (relB <= relA) relB = relA + 1.0 / srcFps;
+                                    double spanSec = Math.min(1.0, Math.max(1e-4, relB - relA));
 
-                                if (isPass) {
-                                    long ptsNs = (long) Math.round(relA * 1_000_000_000L);
-                                    if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + 100_000L;
-                                    lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
-                                    gl.drawFrame(prevSr, ptsNs);
-                                    outFrames++;
-                                    pump.pump(false);
-                                } else {
-                                    float[] mvs = null;
-                                    boolean mvReady = false;
-                                    while (nextT < relB - 1e-6) {
-                                        if (cancelFlag) throw new InterruptedException("已取消补帧超分");
-                                        if (maxDurationSec > 0 && nextT >= maxDurationSec + 1e-6) break;
-                                        double alpha = Math.max(0.0, Math.min(1.0, (nextT - relA) / spanSec));
-                                        byte[] outFrame;
-                                        float pd = FrameInterpProcessor.tinyMeanDiff(prevSr, srRgb, finalOutW, finalOutH);
-                                        if (alpha <= 0.001 || pd < 0.05f) outFrame = prevSr;
-                                        else if (alpha >= 0.999) outFrame = srRgb;
-                                        else if (pd > 65f) outFrame = alpha < 0.5 ? prevSr : srRgb;
-                                        else {
-                                            if (!mvReady) {
-                                                mvReady = true;
-                                                mvs = FrameInterpProcessor.estimateMotion(prevSr, srRgb, finalOutW, finalOutH, mvBlock, mvSearch);
-                                            }
-                                            outFrame = FrameInterpProcessor.blendMotion(prevSr, srRgb, finalOutW, finalOutH, alpha, mvs, mvBlock, motionPct / 100.0);
-                                        }
-                                        long ptsNs = (long) Math.round(nextT * 1_000_000_000L);
-                                        if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + (long) (1e9 / Math.max(1.0, outFps) / 2.0);
+                                    if (isPass) {
+                                        long ptsNs = (long) Math.round(relA * 1_000_000_000L);
+                                        if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + 100_000L;
                                         lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
-                                        gl.drawFrame(outFrame, ptsNs);
+                                        gl.drawFrame(prevSr, ptsNs);
                                         outFrames++;
-                                        lastBeatMs = System.currentTimeMillis();
                                         pump.pump(false);
-                                        nextT += 1.0 / Math.max(1.0, outFps);
+                                    } else {
+                                        float[] mvs = null;
+                                        boolean mvReady = false;
+                                        while (nextT < relB - 1e-6) {
+                                            if (cancelFlag) throw new InterruptedException("已取消补帧超分");
+                                            if (maxDurationSec > 0 && nextT >= maxDurationSec + 1e-6) break;
+                                            double alpha = Math.max(0.0, Math.min(1.0, (nextT - relA) / spanSec));
+                                            byte[] outFrame;
+                                            float pd = FrameInterpProcessor.tinyMeanDiff(prevSr, srRgb, finalOutW, finalOutH);
+                                            if (spanSec > 0.2 || alpha <= 0.001 || pd < 0.2f) outFrame = prevSr;
+                                            else if (alpha >= 0.999) outFrame = srRgb;
+                                            else if (pd > 65f) outFrame = alpha < 0.5 ? prevSr : srRgb;
+                                            else {
+                                                if (!mvReady) {
+                                                    mvReady = true;
+                                                    mvs = FrameInterpProcessor.estimateMotion(prevSr, srRgb, finalOutW, finalOutH, mvBlock, mvSearch);
+                                                }
+                                                outFrame = FrameInterpProcessor.blendMotion(prevSr, srRgb, finalOutW, finalOutH, alpha, mvs, mvBlock, motionPct / 100.0);
+                                            }
+                                            long ptsNs = (long) Math.round(nextT * 1_000_000_000L);
+                                            if (ptsNs <= lastDrawnNs) ptsNs = lastDrawnNs + (long) (1e9 / Math.max(1.0, outFps) / 2.0);
+                                            lastDrawnNs = ptsNs; lastDrawnPtsUs = ptsNs / 1000L;
+                                            gl.drawFrame(outFrame, ptsNs);
+                                            outFrames++;
+                                            lastBeatMs = System.currentTimeMillis();
+                                            pump.pump(false);
+                                            nextT += 1.0 / Math.max(1.0, outFps);
+                                        }
                                     }
                                 }
-                            }
-                            prevSr = srRgb; prevPtsUs = ptsUs;
+                                prevSr = srRgb; prevPtsUs = ptsUs;
 
-                            double pct = estTotal > 0 ? Math.min(96.5, outFrames * 96.5 / estTotal) : Math.min(96.5, srCount * 1.5);
-                            double elapsed = (System.currentTimeMillis() - tStart) / 1000.0;
-                            double speed = elapsed > 0 ? srCount / elapsed : 0;
-                            double eta = speed > 0 && estSrcTotal > srCount ? (estSrcTotal - srCount) / speed : 0;
-                            cb.onProgress(pct, srCount, Math.max(srCount, estSrcTotal), speed, eta, (long) elapsed,
-                                    String.format(Locale.US, "AI超分+补帧中 · 源帧%d 输出%d", srCount, outFrames));
+                                double pct = estTotal > 0 ? Math.min(96.5, outFrames * 96.5 / estTotal) : Math.min(96.5, srCount * 1.5);
+                                double elapsed = (System.currentTimeMillis() - tStart) / 1000.0;
+                                double speed = elapsed > 0 ? srCount / elapsed : 0;
+                                double eta = speed > 0 && estSrcTotal > srCount ? (estSrcTotal - srCount) / speed : 0;
+                                cb.onProgress(pct, srCount, Math.max(srCount, estSrcTotal), speed, eta, (long) elapsed,
+                                        String.format(Locale.US, "AI超分+补帧中 · 源帧%d 输出%d", srCount, outFrames));
+                            }
                         }
                     }
                     if (eos) decoderEos = true;
@@ -294,7 +306,7 @@ public class ComboProcessor {
 
                 if (decoderEos && prevSr != null && !eosSent) {
                     // 尾部最后一帧写出（直通或与前一帧按目标帧率铺满剩余时间）
-                    double relLast = (prevPtsUs - firstPtsUs) / 1_000_000.0;
+                    double relLast = (Math.max(prevPtsUs, lastDecPtsUs) - firstPtsUs) / 1_000_000.0;
                     long endLimitNs = (long) ((maxDurationSec > 0 ? maxDurationSec : relLast + 1.0 / srcFps) * 1_000_000_000L);
                     while (nextT <= relLast + 1e-6) {
                         if (cancelFlag) throw new InterruptedException("已取消补帧超分");
@@ -355,6 +367,7 @@ public class ComboProcessor {
             outFile.delete();
             double elapsed = (System.currentTimeMillis() - tStart) / 1000.0;
             delivered = true;
+            if (dupDropped > 0) cb.onLog(String.format(Locale.US, "内置抽帧：超分前已抽除重复帧 %d 张，仅对有效画面做 AI 超分并插值", dupDropped));
             cb.onLog(String.format(Locale.US, "全部完成！输出 %d 帧 @ %.1ffps，已保存到相册 Movies/VideoSR", outFrames, outFps));
             cb.onDone(galleryItem, "Movies/VideoSR/" + fileName, outFrames, elapsed, sizeMB);
         } catch (Throwable e) {
